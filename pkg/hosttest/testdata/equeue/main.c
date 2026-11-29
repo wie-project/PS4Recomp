@@ -142,14 +142,22 @@ static void test_timer(void) {
     const OrbisKernelEqueue eq = new_queue();
     OrbisKernelEvent ev[4];
     // A 10 ms periodic timer: data counts its expirations, EV_CLEAR resets them.
-    CHECK(sceKernelAddTimerEvent(eq, 42, 10000, UD(0xdeadbeef)) == 0);
+    // A late wakeup counts every period that passed, so the bounds come from the measured time.
     const double t0 = now_s();
+    CHECK(sceKernelAddTimerEvent(eq, 42, 10000, UD(0xdeadbeef)) == 0);
+    const double t1 = now_s();
     CHECK(wait_q(eq, ev, 4, 200000) == 1);
-    CHECK(now_s() - t0 >= 0.009);
-    CHECK(ev[0].ident == 42 && ev[0].filter == ORBIS_KERNEL_EVFILT_TIMER && ev[0].data == 1 &&
-          ev[0].udata == UD(0xdeadbeef) && (ev[0].flags & ORBIS_KERNEL_EV_CLEAR));
+    double t2 = now_s();
+    CHECK(t2 - t0 >= 0.0099);
+    int64_t total = ev[0].data;
+    CHECK(ev[0].ident == 42 && ev[0].filter == ORBIS_KERNEL_EVFILT_TIMER && total >= 1 &&
+          total <= (int64_t)((t2 - t0) / 0.010) && ev[0].udata == UD(0xdeadbeef) && (ev[0].flags & ORBIS_KERNEL_EV_CLEAR));
     usleep(55000);
-    CHECK(poll_q(eq, ev, 4) == 1 && ev[0].data >= 4 && ev[0].data <= 7);
+    const double t3 = now_s();
+    CHECK(poll_q(eq, ev, 4) == 1);
+    t2 = now_s();
+    total += ev[0].data;
+    CHECK(total >= (int64_t)((t3 - t1) / 0.010) && total <= (int64_t)((t2 - t0) / 0.010));
     CHECK(sceKernelDeleteTimerEvent(eq, 42) == 0);
     CHECK(sceKernelDeleteTimerEvent(eq, 42) == E(ORBIS_KERNEL_ERROR_ENOENT));
     CHECK(wait_q(eq, ev, 4, 30000) == -1);
