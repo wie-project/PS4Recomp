@@ -378,3 +378,14 @@ Hogwarts Legacy binds 1x1 RGBA8 T#s to depth-compare instructions. No authoritat
 - **Implementation**: a shader with `OpImageTexelPointer` is converted for MSL 3.1, which has texture atomics; all others keep their version. R32Uint / R32Sint storage textures are made with `MTLTextureUsageShaderAtomic`. `MTLTexture.usage` does not report that bit, so the cache entry remembers it.
 - **Limits**: an atomic on an integer view of a target of another format has no such usage.
 - **Test**: `gcn_tess_gs_smoke` (`TestImageAtomic`, run on the GPU), `TestMetalRenderedVolume` (the texture is not remade).
+
+### 6.19 Redundant `v_readfirstlane` in Loops
+- **Files**:
+  - `3rdparty/gcn-recompiler/src/shader_recompiler/ir/passes/uniform_readfirstlane_pass.cpp` (new)
+  - `3rdparty/gcn-recompiler/src/shader_recompiler/ir/passes/wave_uniformity.h` (`uniform_phis`)
+  - `3rdparty/gcn-recompiler/src/shader_recompiler/recompiler.cpp`
+  - `tests/gnm_metal_test/wave_waterfall.mm` (`go test ./pkg/runtime -run TestGcnWaveWaterfall`)
+- **Rationale**: one `v_readfirstlane` in a divergent loop makes `PredicateWave64Pass` run the loop in lock step over the whole workgroup, with two threadgroup barriers per branch. The tile lighting of Hogwarts Legacy (`CS 0x2002a2e800` and its variants, Unreal Engine 4) reads its light index that way, although the index comes from a read-only buffer addressed by the workgroup id and the loop counter. `WaveUniformity` did not see it, as it takes every phi for divergent.
+- **Implementation**: `UniformReadFirstLanePass` runs on the unstructured SSA program. The phi of a loop header counts as uniform when the loop is natural, has one entry edge, is entered with a uniform value, and all back edges bring the same uniform value; a value computed from it counts only inside that loop, as lanes leave it in different iterations. A `v_readfirstlane` of such a value is replaced by the value. Only wave64 compute shaders that run as 32-wide subgroups are affected.
+- **Limits**: with EXEC empty at the read, GCN returns lane 0's register, which can be older; no active lane can use it. LDS reads stay divergent (`CS 0x200286a000`, `0x2000c71000`).
+- **Result** (Hogwarts Legacy, M4 Max, 1920x1080): 68 threadgroup barriers -> 0 in the translated `0x2002a2e800`.

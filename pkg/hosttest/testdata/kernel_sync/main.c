@@ -423,6 +423,15 @@ static void test_event_flag(void) {
     const double t0 = mono_s();
     CHECK(sceKernelWaitEventFlag(ef, 0x1, SCE_KERNEL_EVF_WAITMODE_AND, &res, &timeout) == E_ETIMEDOUT);
     CHECK(timeout == 0 && res == 0x30 && mono_s() - t0 >= 0.02);
+    // Waiting with timeout 0 in a loop sleeps, instead of keeping a core busy; polling does not sleep.
+    const double t1 = mono_s();
+    const clock_t c1 = clock();
+    for (int i = 0; i < 500; i++) {
+        timeout = 0;
+        CHECK(sceKernelWaitEventFlag(ef, 0x1, SCE_KERNEL_EVF_WAITMODE_AND, &res, &timeout) == E_ETIMEDOUT && timeout == 0);
+    }
+    const double wall = mono_s() - t1, cpu = (double)(clock() - c1) / CLOCKS_PER_SEC;
+    CHECK(wall >= 500 * 100e-6 && cpu < 0.5 * wall);
     // A wait that succeeds at once leaves the timeout alone.
     timeout = 1234;
     CHECK(sceKernelWaitEventFlag(ef, 0x10, SCE_KERNEL_EVF_WAITMODE_AND, &res, &timeout) == 0 && timeout == 1234);

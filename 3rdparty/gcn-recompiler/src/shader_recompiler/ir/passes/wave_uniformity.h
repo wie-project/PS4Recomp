@@ -38,9 +38,12 @@ public:
     // waves, so with it IsUniform says "the same in every lane of each wave".
     // `wave_gotos` (with scalar_state): the structurizer's goto variables that hold one value per
     // wave (predicate_wave64_pass.cpp masks their writes per wave).
+    // `uniform_phis` (uniform_readfirstlane_pass.cpp): phis that count as uniform. IsUniform then
+    // only speaks of lanes that execute the value's block together.
     explicit WaveUniformity(const Info& info_, bool scalar_state_ = false,
-                            const std::unordered_set<u32>* wave_gotos_ = nullptr)
-        : info{info_}, scalar_state{scalar_state_}, wave_gotos{wave_gotos_},
+                            const std::unordered_set<u32>* wave_gotos_ = nullptr,
+                            const std::unordered_set<const IR::Inst*>* uniform_phis_ = nullptr)
+        : info{info_}, scalar_state{scalar_state_}, wave_gotos{wave_gotos_}, uniform_phis{uniform_phis_},
           writes_memory{WritesMemory(info_)} {}
 
     // The shader may write memory a buffer binding reads: a buffer it writes (other than the
@@ -115,6 +118,9 @@ private:
     std::optional<bool> OwnUniformity(const IR::Inst& inst) const {
         if (inst.MayHaveSideEffects()) {
             return false;
+        }
+        if (uniform_phis && inst.GetOpcode() == IR::Opcode::Phi) {
+            return uniform_phis->contains(&inst);
         }
         if (scalar_state) {
             switch (inst.GetOpcode()) {
@@ -227,6 +233,7 @@ private:
     const Info& info;
     const bool scalar_state;
     const std::unordered_set<u32>* wave_gotos;
+    const std::unordered_set<const IR::Inst*>* uniform_phis;
     const bool writes_memory; // WritesMemory(info)
     std::unordered_map<IR::Inst*, bool> known;
     std::vector<Frame> stack;

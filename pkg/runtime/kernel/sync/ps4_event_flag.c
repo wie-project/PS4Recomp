@@ -323,6 +323,13 @@ static int32_t evf_wait(OrbisKernelEventFlag id, uint64_t bitPattern, uint32_t w
 
 int32_t sceKernelWaitEventFlag(OrbisKernelEventFlag id, uint64_t bitPattern, uint32_t waitMode, uint64_t *resultPattern,
                                OrbisKernelUseconds *timeout) {
+    if (timeout && *timeout == 0) {
+        // A loop around a wait with timeout 0 (Wwise's audio thread) would keep a host core busy and
+        // throttle the whole chip. The bit ends the wait early; sceKernelPollEventFlag never waits.
+        // shortcut: how long the console sleeps here is not known, raise it when that is measured.
+        OrbisKernelUseconds brief = 100;
+        return evf_wait(id, bitPattern, waitMode, resultPattern, &brief);
+    }
     return evf_wait(id, bitPattern, waitMode, resultPattern, timeout);
 }
 

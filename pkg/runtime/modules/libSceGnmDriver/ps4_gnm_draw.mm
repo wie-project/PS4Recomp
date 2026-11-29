@@ -2785,6 +2785,9 @@ uint64_t g_works_at_commit = 0;
 // CommitAtJobStart commits the main command buffer once this much work is encoded since the last
 // commit. Measured on Driveclub: 100 was faster than one commit per frame; 50 was not measurably better.
 constexpr uint64_t kCommitWorks = 100;
+// The same while the GPU has nothing left to run: it waits for the encoder then. (Hogwarts Legacy
+// submits its most expensive passes only once the GPU finished the ones before them.)
+constexpr uint64_t kCommitWorksIdleGpu = 16;
 
 void Commit() {
     FlushPendingTess();
@@ -7460,8 +7463,8 @@ bool BeginPass(const PassKey& key, const ClearReq& clr, id<MTLTexture> const* ho
         id<MTLTexture> t0 = key.color[0] ? key.color[0] : key.depth;
         int ncol = 0;
         for (int i = 0; i < 8; ++i) ncol += key.color[i] != nil;
-        label = [NSString stringWithFormat:@"pass %llu: %d color%s %lux%lu fmt %lu depth %s%s",
-                                           (unsigned long long)S.n_passes, ncol, ncol == 1 ? "" : "s",
+        label = [NSString stringWithFormat:@"pass 0x%llx: %d color%s %lux%lu fmt %lu depth %s%s",
+                                           (unsigned long long)(key.color[0] ? key.color_addr[0] : key.depth_addr), ncol, ncol == 1 ? "" : "s",
                                            (unsigned long)(t0 ? t0.width : key.width),
                                            (unsigned long)(t0 ? t0.height : key.height),
                                            (unsigned long)(key.color[0] ? key.color[0].pixelFormat : 0),
@@ -11392,7 +11395,7 @@ bool Draw(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
 }
 
 // At the start of a draw or dispatch job, before its preparation: once kCommitWorks draws and
-// dispatches are encoded since the last commit and no render pass is open (none is split), commit
+// dispatches (fewer while the GPU is idle) are encoded since the last commit and no render pass is open (none is split), commit
 // them, so the GPU starts on them while the encoder goes on with the frame (otherwise the GPU waits
 // for the frame's last commit). Never later in a job: what a job prepares before its commands (arena
 // memory, texture uses, guest windows) belongs to the command buffer being recorded, and a commit in
@@ -11403,8 +11406,13 @@ bool Draw(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
 void CommitAtJobStart() {
     static const bool each = getenv("PS4_GNM_COMMIT_EACH") != nullptr;
     if (!MainCmdOpen()) return;
+    const uint64_t works = S.n_draws + S.n_dispatches - g_works_at_commit;
+    const auto gpu_idle = [] {
+        std::lock_guard<std::mutex> lk(S.fence_mu);
+        return S.completed_seq >= S.committed_seq;
+    };
     if (each || (S.be->OpenEncoder() != GnmEncoder::Render &&
-                 S.n_draws + S.n_dispatches - g_works_at_commit >= kCommitWorks))
+                 (works >= kCommitWorks || (works >= kCommitWorksIdleGpu && gpu_idle()))))
         Commit();
 }
 
@@ -15330,6 +15338,7 @@ template <class Describe> void PresentStats(Describe&& describe) {
                 (unsigned long long)fw_t, (unsigned long long)fw_w, (unsigned long long)(skip_now - skip0),
                 (unsigned long long)(pend_now - pend0));
         fw_s0 = fw_s, fw_t0 = fw_t, fw_w0 = fw_w, skip0 = skip_now, pend0 = pend_now;
+        S.be->PrintEncoderTimes(300);
         fprintf(stderr, "[gnm-draw] indirect fallbacks: %s in 300 presents\n", TakeIndirectFallbacks().c_str());
         if (g_async_compute)
             fprintf(stderr, "[gnm-draw] async compute: %s in 300 presents\n", TakeAsyncComputeLine().c_str());
