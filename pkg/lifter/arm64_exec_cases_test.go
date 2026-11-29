@@ -10,6 +10,18 @@ import (
 	"golang.org/x/arch/x86/x86asm"
 )
 
+// LEA takes no segment base, and a 16-bit destination keeps its upper bits.
+func TestExecLeaSegmentAndWidth(t *testing.T) {
+	runExecCases(t, []execCase{
+		{
+			name:  "lea ax, fs:[2*ecx+8]",
+			code:  []string{"6467668d044d08000000"},
+			regs:  map[x86asm.Reg]uint64{x86asm.RAX: 0x12345678abcdef00, x86asm.RCX: 0xffffffff},
+			flags: fCF | fZF | fOF,
+		},
+	})
+}
+
 // Shifts and rotates by CL and by an immediate: the count is masked to 5 bits (6 for 64-bit
 // operands), a masked count of 0 leaves every flag unchanged (and still zero-extends a 32-bit
 // register), CF is the last bit shifted out, OF is defined for a count of 1. Flags x86 leaves

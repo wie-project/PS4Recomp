@@ -486,6 +486,15 @@ func (d *Disassembler) disasmFunction(entryAddr uint64) (*Function, []uint64, er
 		known := len(d.pendingData)
 		fn, calls, err := d.disasmFunctionOnce(entryAddr)
 		if err != nil || !decodedOverlaps(fn, d.pendingData[known:]) {
+			if err == nil && len(d.pendingData) > 0 && len(calls) > 0 {
+				filtered := calls[:0]
+				for _, c := range calls {
+					if !pendingRangeHas(d.pendingData, c) {
+						filtered = append(filtered, c)
+					}
+				}
+				calls = filtered
+			}
 			return fn, calls, err
 		}
 		// The diagnostics of a discarded decode are not counted.

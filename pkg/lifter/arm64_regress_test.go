@@ -548,6 +548,8 @@ func TestRegressAddressingForms(t *testing.T) {
 	}
 	requireInOrder(t, "lea rax, [edi+eax]", liftBlock(t, "67488d0407")[0],
 		"mov x16, x24", "add x16, x16, x19", "mov w16, w16", "mov x19, x16")
+	requireInOrder(t, "lea rax, [eip+0x23]", liftBlock(t, "67488d0523000000")[0],
+		"movz x16, #0x102b...", "mov w16, w16", "mov x19, x16")
 	forbid(t, "nop [rax+rax]", liftBlock(t, "0f1f440000")[0], "b _recomp_unsupported_instruction")
 }
 

@@ -575,16 +575,12 @@ func defMemSz(inst disasm.Instruction) int {
 //     RIP-relative operand and the displacement does not fit the 32-bit path;
 //   - GS: the guest GS base is not kept anywhere.
 //
-// NOP and the prefetches do not access memory and are exempt; so is LEA with addr32, which
-// only computes the address and truncates it to 32 bits (lifted in the LEA case).
+// NOP and the prefetches do not access memory and are exempt; so is LEA, which only computes
+// the address (with addr32 truncated to 32 bits, see the LEA case).
 func unsupportedAddressing(inst x86asm.Inst) string {
 	switch inst.Op {
-	case x86asm.NOP, x86asm.PREFETCHT0, x86asm.PREFETCHNTA, x86asm.PREFETCHT1, x86asm.PREFETCHT2, x86asm.PREFETCHW:
+	case x86asm.LEA, x86asm.NOP, x86asm.PREFETCHT0, x86asm.PREFETCHNTA, x86asm.PREFETCHT1, x86asm.PREFETCHT2, x86asm.PREFETCHW:
 		return ""
-	case x86asm.LEA:
-		if inst.AddrSize == 32 {
-			return ""
-		}
 	}
 	for _, a := range inst.Args {
 		if a == nil {
@@ -1187,6 +1183,11 @@ func (l *Arm64Lifter) liftInstructionInternal(inst disasm.Instruction, nextPC ui
 		if !ok {
 			lines = append(lines, "    brk #0 // unmapped lea dst")
 			return lines, nil
+		}
+		// LEA uses only the offset, with no segment base.
+		mem.Segment = 0
+		if mem.Base == x86asm.EIP {
+			mem.Base = x86asm.RIP
 		}
 		lines = append(lines, computeEffAddr(mem, nextPC, "x16")...)
 		// With addr32 the address is (base + index*scale + disp) mod 2^32: the low 32 bits of
