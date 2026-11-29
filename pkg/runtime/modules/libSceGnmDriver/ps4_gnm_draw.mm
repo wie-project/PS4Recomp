@@ -7460,8 +7460,8 @@ bool BeginPass(const PassKey& key, const ClearReq& clr, id<MTLTexture> const* ho
         id<MTLTexture> t0 = key.color[0] ? key.color[0] : key.depth;
         int ncol = 0;
         for (int i = 0; i < 8; ++i) ncol += key.color[i] != nil;
-        label = [NSString stringWithFormat:@"pass %llu: %d color%s %lux%lu fmt %lu depth %s%s",
-                                           (unsigned long long)S.n_passes, ncol, ncol == 1 ? "" : "s",
+        label = [NSString stringWithFormat:@"pass 0x%llx: %d color%s %lux%lu fmt %lu depth %s%s",
+                                           (unsigned long long)(key.color[0] ? key.color_addr[0] : key.depth_addr), ncol, ncol == 1 ? "" : "s",
                                            (unsigned long)(t0 ? t0.width : key.width),
                                            (unsigned long)(t0 ? t0.height : key.height),
                                            (unsigned long)(key.color[0] ? key.color[0].pixelFormat : 0),
@@ -15330,6 +15330,7 @@ template <class Describe> void PresentStats(Describe&& describe) {
                 (unsigned long long)fw_t, (unsigned long long)fw_w, (unsigned long long)(skip_now - skip0),
                 (unsigned long long)(pend_now - pend0));
         fw_s0 = fw_s, fw_t0 = fw_t, fw_w0 = fw_w, skip0 = skip_now, pend0 = pend_now;
+        S.be->PrintEncoderTimes(300);
         fprintf(stderr, "[gnm-draw] indirect fallbacks: %s in 300 presents\n", TakeIndirectFallbacks().c_str());
         if (g_async_compute)
             fprintf(stderr, "[gnm-draw] async compute: %s in 300 presents\n", TakeAsyncComputeLine().c_str());

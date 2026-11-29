@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "ps4_gnm_backend.h"
+#include "ps4_gnm_encoder_times.h"
 
 namespace ps4gnm {
 
@@ -105,7 +106,9 @@ public:
     bool AccessFenceOtherQueue(uint64_t id) const override;
     bool IsResident(id<MTLAllocation>) const override { return true; }
     GnmBackendStats Stats() const override;
-
+    void PrintEncoderTimes(uint64_t frames) override {
+        if (times_) times_->Print(frames);
+    }
 
 private:
     // One command buffer being recorded and its open encoder. (Not named Target: the Target()
@@ -116,6 +119,7 @@ private:
         id<MTLComputeCommandEncoder> cenc = nil;
         id<MTLBlitCommandEncoder> blit = nil;
         uint64_t fence = 0;          // the open encoder's AccessFence id, 0: none
+        std::shared_ptr<EncoderTimes::Cmd> times; // PS4_GNM_ENCODER_TIMES
         std::vector<uint64_t> waited; // AccessFence ids the open encoder waited for
     };
     TargetState& Cur() { return t_[(int)cur_]; }
@@ -127,6 +131,8 @@ private:
     static void OpSampler(GnmBackend* b, GnmStage st, uint32_t slot, __unsafe_unretained id<MTLSamplerState> s);
     static void OpUse(GnmBackend* b, GnmStage st, __unsafe_unretained id<MTLResource> buf, bool written);
 
+    std::shared_ptr<EncoderTimes> times_; // PS4_GNM_ENCODER_TIMES
+    void FinishTimes(TargetState& x, id<MTLCommandBuffer> cb); // before its commit
     id<MTLDevice> dev_ = nil;
     id<MTLCommandQueue> queue_ = nil, async_queue_ = nil;
     TargetState t_[3];

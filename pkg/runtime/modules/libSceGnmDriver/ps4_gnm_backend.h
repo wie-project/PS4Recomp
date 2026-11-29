@@ -358,6 +358,7 @@ public:
     // the kind of each command buffer part from the part at the same position of the previous
     // frame (the allocator trim); Metal 3 does nothing.
     virtual void NoteFrameEnd() {}
+    virtual void PrintEncoderTimes(uint64_t) {} // PS4_GNM_ENCODER_TIMES, Metal 3
 
 protected:
     GnmBindOps ops_{};

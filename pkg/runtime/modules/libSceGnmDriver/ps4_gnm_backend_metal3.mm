@@ -70,6 +70,7 @@ static id<MTLCommandQueue> NewLoggingQueue(id<MTLDevice> dev) {
 // Init: S.queue = [S.dev newCommandQueueWithMaxCommandBufferCount:kMaxCommandBuffers]; label "gnm"
 bool Metal3Backend::Init(id<MTLDevice> dev, std::string* why) {
     dev_ = dev;
+    times_ = EncoderTimes::Make(dev);
     queue_ = NewLoggingQueue(dev);
     if (!queue_) {
         if (why) *why = "newCommandQueueWithMaxCommandBufferCount failed";
@@ -98,6 +99,7 @@ void Metal3Backend::BeginCmd(GnmCmdTarget t, NSString* label, bool encoder_statu
         x.cmd = [q commandBuffer];
     }
     x.cmd.label = label;
+    if (times_) x.times = times_->Begin();
     if (t == GnmCmdTarget::Upload)
         [x.cmd addCompletedHandler:^(id<MTLCommandBuffer> done) {
             if (done.status == MTLCommandBufferStatusError)
@@ -116,6 +118,7 @@ void Metal3Backend::CommitUpload() {
         EndEncoder();
         UseTarget(prev);
     }
+    FinishTimes(u, u.cmd);
     [u.cmd commit];
     u.cmd = nil;
     commits_.fetch_add(1, std::memory_order_relaxed);
@@ -128,6 +131,7 @@ void Metal3Backend::Commit(uint64_t seq, GnmCompletionFn done, void* ctx) {
     RetireFences();
     TargetState& m = t_[(int)GnmCmdTarget::Main];
     id<MTLCommandBuffer> cb = m.cmd;
+    FinishTimes(m, cb);
     m.cmd = nil;
     main_cbs_++;
     CommitOn(0, cb, seq, done, ctx);
@@ -139,6 +143,7 @@ void Metal3Backend::CommitAsync(uint64_t seq, GnmCompletionFn done, void* ctx) {
     RetireFences();
     TargetState& a = t_[(int)GnmCmdTarget::AsyncCompute];
     id<MTLCommandBuffer> cb = a.cmd;
+    FinishTimes(a, cb);
     a.cmd = nil;
     CommitOn(1, cb, seq, done, ctx);
 }
@@ -234,6 +239,7 @@ bool Metal3Backend::BeginRender(const GnmPassDesc& d) {
     if (d.default_samples) rp.defaultRasterSampleCount = d.default_samples;
     if (d.num_sample_positions) [rp setSamplePositions:d.sample_positions count:d.num_sample_positions];
     if (d.visibility) rp.visibilityResultBuffer = d.visibility; // reset when the encoder is made (the default)
+    if (x.times) EncoderTimes::Attach(*x.times, rp, d.label);
     x.renc = [x.cmd renderCommandEncoderWithDescriptor:rp];
     if (!x.renc) return false;
     if (d.label) x.renc.label = d.label;
@@ -244,13 +250,24 @@ bool Metal3Backend::BeginRender(const GnmPassDesc& d) {
 // ComputeEncoder (:5745-5747) and EncodeGpuUploadAt's side encoder (:5258)
 void Metal3Backend::BeginCompute(bool serial) {
     TargetState& x = Cur();
-    x.cenc = serial ? [x.cmd computeCommandEncoder] : [x.cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    if (x.times) {
+        MTLComputePassDescriptor* d = [MTLComputePassDescriptor computePassDescriptor];
+        d.dispatchType = serial ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent;
+        EncoderTimes::Attach(*x.times, d);
+        x.cenc = [x.cmd computeCommandEncoderWithDescriptor:d];
+    } else
+        x.cenc = serial ? [x.cmd computeCommandEncoder] : [x.cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
     NoteEncoderOpened(x.cenc ? GnmEncoder::Compute : GnmEncoder::None);
 }
 
 void Metal3Backend::BeginCopies() {
     TargetState& x = Cur();
-    x.blit = [x.cmd blitCommandEncoder];
+    if (x.times) {
+        MTLBlitPassDescriptor* d = [MTLBlitPassDescriptor blitPassDescriptor];
+        EncoderTimes::Attach(*x.times, d);
+        x.blit = [x.cmd blitCommandEncoderWithDescriptor:d];
+    } else
+        x.blit = [x.cmd blitCommandEncoder];
     NoteEncoderOpened(x.blit ? GnmEncoder::Copy : GnmEncoder::None);
 }
 
@@ -271,8 +288,17 @@ void Metal3Backend::EndEncoder() {
     NoteEncoderEnded();
 }
 
+void Metal3Backend::FinishTimes(TargetState& x, id<MTLCommandBuffer> cb) {
+    if (!x.times) return;
+    std::shared_ptr<EncoderTimes> t = times_; // the handler may run after the backend is gone
+    std::shared_ptr<EncoderTimes::Cmd> c = std::move(x.times);
+    x.times = nullptr;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer>) { t->Finish(c); }];
+}
+
 void Metal3Backend::SetEncoderLabel(NSString* label) {
     TargetState& x = Cur();
+    if (x.times && (x.renc || x.cenc || x.blit)) x.times->labels.back() = label.UTF8String;
     if (x.renc) x.renc.label = label;
     else if (x.cenc) x.cenc.label = label;
     else if (x.blit) x.blit.label = label;
