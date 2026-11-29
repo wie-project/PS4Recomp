@@ -42,8 +42,33 @@ bool recomp_pc_in_guest_code(uint64_t pc);
 bool recomp_spin_pause_impl(GuestContext *ctx);
 // The sleeping half of the PAUSE throttle; the bridge saves the vector registers around this call.
 void recomp_spin_pause_sleep(void);
-// Reports guest longjmp / C++ throw (unsupported by the assembly backend) and aborts.void shim_guest_nonlocal_jump(GuestContext *ctx);
-void shim_guest_cxa_throw(GuestContext *ctx);
+// Guest longjmp: resumes the matching setjmp recorded by _recomp_guest_setjmp, or reports and
+// aborts when there is none.
+void shim_guest_nonlocal_jump(GuestContext *ctx);
+
+// A point where guest code resumes after a non-local transfer (an exception landing pad):
+// guest address, entry of the recompiled function the code belongs to, recompiled code.
+typedef struct RecompResumePoint {
+  uint64_t guest;
+  uint64_t fn;
+  uintptr_t host;
+} RecompResumePoint;
+// Registers a chunk's resume points, an array ended by an entry with guest 0. Called while the
+// dispatch table is built, before guest code runs; the array must outlive the process.
+void recomp_register_resume_points(const RecompResumePoint *points);
+// The recompiled code of the resume point at guest address guest, 0 when there is none.
+uintptr_t recomp_resume_point(uint64_t guest);
+typedef struct RecompResumeTarget {
+  uintptr_t pc;
+  uintptr_t sp;
+} RecompResumeTarget;
+// _recomp_ret_mismatch: a RET left guest frames behind. ctx holds the guest GPRs (rsp: the RSP
+// after the RET), host_sp is the host frame the RET left sp at, host_fp the frame of the
+// recomp_enter_guest that runs this guest code, ret_addr the address the RET returns to.
+// Returns the recompiled code of ret_addr and the host frame of the activation whose entry RSP
+// is the first at or above ctx->rsp; reports and aborts when either is missing.
+RecompResumeTarget recomp_resolve_nonlocal_ret(GuestContext *ctx, uintptr_t host_sp, uintptr_t host_fp,
+                                               uint64_t ret_addr);
 void recomp_free_runtime(GuestContext *ctx);
 GuestContext *recomp_create_thread_context(GuestContext *parent, uint64_t stack_size);
 // A thread context that runs on the guest's own stack [stack_addr, stack_addr + stack_size)

@@ -128,6 +128,13 @@ void guest_lifted_fcos(void);
 #define RES_LIFTED_VAESKEYGENASSIST 0x1003400ULL
 #define RES_LIFTED_FCOS 0x1003800ULL
 uint64_t host_enter_guest_d8_d15(GuestContext *ctx, uint64_t fn);
+// The recompiled x86 functions of boundary_test.go nonlocalCode (chunk 900): their dispatch
+// entries and resume points (exception landing pads).
+void recomp_init_dispatch_chunk_900(void);
+#define ADDR_NL_CATCH 0x700000ULL
+#define ADDR_NL_LANDING_PAD 0x700015ULL
+#define ADDR_NL_COLD_CALLER 0x7000c0ULL
+#define ADDR_NL_NO_PAD 0x700180ULL
 
 static GuestContext *g_proc;
 static int g_failures;
@@ -556,6 +563,41 @@ void shim_test_rip(GuestContext *ctx) {
 }
 
 // ctx->rip names the shim (its stub's guest address) while the shim runs.
+// A RET to a frame further up the guest stack (libunwind's jumpto installing a landing pad):
+// boundary_test.go nonlocalCode function 0x700000 saves rbx, calls 0x700040, which calls
+// 0x700080, which points RSP at 0x700000's frame and RETs to its landing pad 0x700015 with
+// rax 0x40 and rbx 0x1111 (the "restored" register); the landing pad adds them, restores rbx
+// and returns. The host frames of the two functions left behind are discarded with them: many
+// rounds return to C with the guest and host stacks where they were.
+static void test_landing_pad(void) {
+  expect("landing pad resume point", recomp_resume_point(ADDR_NL_LANDING_PAD) != 0, 1);
+  expect("no resume point in a function body", recomp_resume_point(ADDR_NL_CATCH), 0);
+  const uint64_t rsp = g_proc->rsp;
+  for (int i = 0; i < 100000; i++) {
+    g_proc->rbx = 0xb0b0 + (uint64_t)i;
+    g_proc->rax = 0;
+    recomp_call_guest(g_proc, ADDR_NL_CATCH);
+    if (g_proc->rax != 0x1151 || g_proc->rbx != 0xb0b0 + (uint64_t)i || g_proc->rsp != rsp) {
+      expect("landing pad rax", g_proc->rax, 0x1151);
+      expect("landing pad rbx", g_proc->rbx, 0xb0b0 + (uint64_t)i);
+      expect("landing pad rsp", g_proc->rsp, rsp);
+      return;
+    }
+  }
+}
+
+// A function entered by a tail call from a frame that was not left (0x700100 pushes rbx and
+// jumps to 0x700140, which pops it and RETs: the RSP at that RET is not the one 0x700140 was
+// entered with) returns to the caller of 0x700100 like an ordinary return.
+static void test_cold_return(void) {
+  const uint64_t rsp = g_proc->rsp;
+  g_proc->rbx = 0xc01d;
+  recomp_call_guest(g_proc, ADDR_NL_COLD_CALLER);
+  expect("cold return rax", g_proc->rax, 0x78);
+  expect("cold return rbx", g_proc->rbx, 0xc01d);
+  expect("cold return rsp", g_proc->rsp, rsp);
+}
+
 static void test_rip(void) {
   recomp_call_guest(g_proc, ADDR_RIP);
   expect("ctx->rip in the shim", g_shim_rip, STUB_ADDR(STUB_TEST_RIP));
@@ -778,6 +820,7 @@ int main(int argc, char **argv) {
   recomp_register_fn(ADDR_LIFTED_VPCMPISTRI, (recomp_fn_t)guest_lifted_vpcmpistri);
   recomp_register_fn(ADDR_LIFTED_VAESKEYGENASSIST, (recomp_fn_t)guest_lifted_vaeskeygenassist);
   recomp_register_fn(ADDR_LIFTED_FCOS, (recomp_fn_t)guest_lifted_fcos);
+  recomp_init_dispatch_chunk_900();
 
   const char *c = argv[1];
   if (strcmp(c, "fiber") == 0) {
@@ -817,6 +860,14 @@ int main(int argc, char **argv) {
     test_signal_in_helper();
   } else if (strcmp(c, "exception-fiber") == 0) {
     test_exception_fiber();
+  } else if (strcmp(c, "landing-pad") == 0) {
+    test_landing_pad();
+  } else if (strcmp(c, "cold-return") == 0) {
+    test_cold_return();
+  } else if (strcmp(c, "ret-no-resume-point") == 0) {
+    // recomp_resolve_nonlocal_ret reports and aborts; boundary_test.go checks the report.
+    recomp_call_guest(g_proc, ADDR_NL_NO_PAD);
+    fail("the RET to a non-resume point returned");
   } else if (strcmp(c, "longjmp") == 0) {
     // shim_guest_nonlocal_jump reports and aborts; boundary_test.go checks the report.
     recomp_call_guest(g_proc, ADDR_LONGJMP);

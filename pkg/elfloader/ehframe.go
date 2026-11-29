@@ -40,9 +40,9 @@ func attachUnwind(l *LoadedELF, file *elf.File) {
 		// If PT_GNU_EH_FRAME does not start with a GNU .eh_frame_hdr (common in stripped
 		// Orbis companion PRXs where PT_GNU_EH_FRAME points only to the binary search table
 		// or raw unwind metadata), .eh_frame precedes prog.Vaddr and ends with a terminator.
-		if start, end, bounds, lsdaBounds := scanBackwardEHFrame(l.MemoryImage, prog.Vaddr); len(bounds) > 0 {
+		if start, end, bounds, pads := scanBackwardEHFrame(l.MemoryImage, prog.Vaddr); len(bounds) > 0 {
 			l.FuncBounds = normalizeBounds(bounds)
-			l.LSDABounds = normalizeBounds(lsdaBounds)
+			l.LandingPads = normalizePads(pads)
 			l.UnwindRanges = mergeRanges(append(l.UnwindRanges, l.ExecRanges...))
 			l.DataRanges = mergeRanges([]AddrRange{
 				{Start: start, End: end},
@@ -77,9 +77,9 @@ func attachUnwind(l *LoadedELF, file *elf.File) {
 	}
 	if sec, ok := l.Sections[".eh_frame"]; ok && sec != nil && sec.Size >= 8 && sec.Addr != 0 {
 		limit := sec.Addr + sec.Size
-		if end, bounds, lsdaBounds := WalkEHFrame(l.MemoryImage, sec.Addr, limit); len(bounds) > 0 {
+		if end, bounds, pads := WalkEHFrame(l.MemoryImage, sec.Addr, limit); len(bounds) > 0 {
 			l.FuncBounds = normalizeBounds(bounds)
-			l.LSDABounds = normalizeBounds(lsdaBounds)
+			l.LandingPads = normalizePads(pads)
 			l.UnwindRanges = mergeRanges(append(l.UnwindRanges, l.ExecRanges...))
 			l.DataRanges = mergeRanges([]AddrRange{{Start: sec.Addr, End: end}})
 			l.EHFrameAddr = sec.Addr
@@ -91,7 +91,7 @@ func attachUnwind(l *LoadedELF, file *elf.File) {
 // scanBackwardEHFrame locates the start of the .eh_frame stream that immediately precedes limit.
 // In ELF/PRX modules with stripped section headers, .eh_frame is placed directly ahead of
 // the PT_GNU_EH_FRAME table and ends at limit with a 4-byte zero terminator.
-func scanBackwardEHFrame(img []byte, limit uint64) (start uint64, end uint64, bounds []AddrRange, lsdaBounds []AddrRange) {
+func scanBackwardEHFrame(img []byte, limit uint64) (start uint64, end uint64, bounds []AddrRange, pads []uint64) {
 	if limit > uint64(len(img)) {
 		limit = uint64(len(img))
 	}
@@ -116,14 +116,14 @@ func scanBackwardEHFrame(img []byte, limit uint64) (start uint64, end uint64, bo
 				start = pos
 				end = walkEnd
 				bounds = b
-				lsdaBounds = lb
+				pads = lb
 			}
 		}
 		if pos < 4 {
 			break
 		}
 	}
-	return start, end, bounds, lsdaBounds
+	return start, end, bounds, pads
 }
 
 // parseEHFrameWindow reads unwind info from a PT_GNU_EH_FRAME mapping.
@@ -208,12 +208,12 @@ func parseEHFrameHdr(l *LoadedELF, hdrVA, hdrSize uint64, pcrelBias int64) bool 
 	if hdrVA > frameVA && hdrVA < limit {
 		limit = hdrVA
 	}
-	end, bounds, lsdaBounds := WalkEHFrame(img, frameVA, limit)
+	end, bounds, pads := WalkEHFrame(img, frameVA, limit)
 	if len(bounds) == 0 || end <= frameVA {
 		return false
 	}
 	l.FuncBounds = normalizeBounds(bounds)
-	l.LSDABounds = normalizeBounds(lsdaBounds)
+	l.LandingPads = normalizePads(pads)
 	hdrEnd := hdrVA + hdrSize
 	if hdrEnd > uint64(len(img)) {
 		hdrEnd = uint64(len(img))
@@ -238,8 +238,9 @@ type cieInfo struct {
 }
 
 // WalkEHFrame reads CIE/FDE records in [frameVA, limit). end is the address
-// just past the terminator, or the end of the last valid record.
-func WalkEHFrame(img []byte, frameVA, limit uint64) (end uint64, bounds []AddrRange, lsdaBounds []AddrRange) {
+// just past the terminator, or the end of the last valid record. pads are the landing pads
+// of the call-site tables in the FDEs' LSDAs (unsorted, possibly repeated).
+func WalkEHFrame(img []byte, frameVA, limit uint64) (end uint64, bounds []AddrRange, pads []uint64) {
 	if frameVA >= uint64(len(img)) || limit > uint64(len(img)) || frameVA >= limit {
 		return frameVA, nil, nil
 	}
@@ -250,26 +251,26 @@ func WalkEHFrame(img []byte, frameVA, limit uint64) (end uint64, bounds []AddrRa
 		length32 := readU32(img, int(pos))
 		body := pos + 4
 		if length32 == 0 {
-			return body, bounds, lsdaBounds
+			return body, bounds, pads
 		}
 		if length32 == 0xffffffff {
 			if pos+12 > limit {
-				return pos, bounds, lsdaBounds
+				return pos, bounds, pads
 			}
 			longLen := readU64(img, int(pos+4))
 			recEnd := pos + 12 + longLen
 			if longLen == 0 || recEnd < pos || recEnd > limit {
-				return pos, bounds, lsdaBounds
+				return pos, bounds, pads
 			}
 			pos = recEnd
 			continue
 		}
 		recEnd := body + uint64(length32)
 		if recEnd < body || recEnd > limit {
-			return pos, bounds, lsdaBounds
+			return pos, bounds, pads
 		}
 		if body+4 > recEnd {
-			return pos, bounds, lsdaBounds
+			return pos, bounds, pads
 		}
 		id := uint64(readU32(img, int(body)))
 		if id == 0 {
@@ -294,7 +295,7 @@ func WalkEHFrame(img []byte, frameVA, limit uint64) (end uint64, bounds []AddrRa
 					if augLen, augDataOff, ok := readULEB(img, fdeOff, int(recEnd)); ok && augLen > 0 && augDataOff < int(recEnd) {
 						lsdaVal, _, ok := (ehDec{img: img, hdr: frameVA}).read(augDataOff, info.lsdaEnc)
 						if ok && lsdaVal != 0 {
-							lsdaBounds = append(lsdaBounds, AddrRange{Start: start, End: start + size})
+							pads = appendLandingPads(pads, img, lsdaVal, start)
 						}
 					}
 				}
@@ -302,7 +303,87 @@ func WalkEHFrame(img []byte, frameVA, limit uint64) (end uint64, bounds []AddrRa
 		}
 		pos = recEnd
 	}
-	return pos, bounds, lsdaBounds
+	return pos, bounds, pads
+}
+
+// appendLandingPads appends the landing pads of the LSDA at lsdaVA (the GCC/Itanium
+// .gcc_except_table layout libc++abi's personality routine reads) of the function at
+// funcStart: LPStart (the function start unless encoded), the type table offset, and the
+// call-site table, whose nonzero landing pad fields are offsets from LPStart. A malformed
+// table adds nothing past the bad entry.
+func appendLandingPads(pads []uint64, img []byte, lsdaVA, funcStart uint64) []uint64 {
+	if lsdaVA >= uint64(len(img)) {
+		return pads
+	}
+	dec := ehDec{img: img}
+	off := int(lsdaVA)
+	lpStartEnc := img[off]
+	off++
+	lpStart := funcStart
+	if lpStartEnc != dwEHPEOmit {
+		v, next, ok := dec.read(off, lpStartEnc)
+		if !ok {
+			return pads
+		}
+		lpStart, off = v, next
+	}
+	if off >= len(img) {
+		return pads
+	}
+	ttypeEnc := img[off]
+	off++
+	if ttypeEnc != dwEHPEOmit {
+		var ok bool
+		if _, off, ok = readULEB(img, off, len(img)); !ok {
+			return pads
+		}
+	}
+	if off >= len(img) {
+		return pads
+	}
+	// Call-site fields are offsets: only the value format of the encoding applies.
+	csEnc := img[off] & 0x0f
+	off++
+	tableLen, off, ok := readULEB(img, off, len(img))
+	if !ok || tableLen > uint64(len(img)-off) {
+		return pads
+	}
+	tableEnd := off + int(tableLen)
+	for off < tableEnd {
+		var lp uint64
+		if _, off, ok = dec.read(off, csEnc); !ok { // start
+			return pads
+		}
+		if _, off, ok = dec.read(off, csEnc); !ok { // length
+			return pads
+		}
+		if lp, off, ok = dec.read(off, csEnc); !ok {
+			return pads
+		}
+		if _, off, ok = readULEB(img, off, tableEnd); !ok { // action
+			return pads
+		}
+		if lp != 0 {
+			pads = append(pads, lpStart+lp)
+		}
+	}
+	return pads
+}
+
+// normalizePads sorts pads and drops repeats.
+func normalizePads(pads []uint64) []uint64 {
+	slices.Sort(pads)
+	return slices.Compact(pads)
+}
+
+// LandingPadsIn returns the exception landing pads in [start, end), sorted.
+func (l *LoadedELF) LandingPadsIn(start, end uint64) []uint64 {
+	if l == nil || len(l.LandingPads) == 0 || start >= end {
+		return nil
+	}
+	lo, _ := slices.BinarySearch(l.LandingPads, start)
+	hi, _ := slices.BinarySearch(l.LandingPads, end)
+	return l.LandingPads[lo:hi]
 }
 
 func cieRecordEnd(img []byte, cieVA, limit uint64) uint64 {

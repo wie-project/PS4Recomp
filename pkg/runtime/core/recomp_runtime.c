@@ -1018,12 +1018,9 @@ void recomp_free_runtime(GuestContext *ctx) {
   free(ctx);
 }
 
-// Guest non-local control transfers (longjmp, C++ exception unwinding: libunwind's jumpto)
-// restore the target frame's registers and RET to an address that is not the caller's. The
-// ARM64 assembly backend returns through the host return address of each guest call (contract
-// at recomp_enter_guest), so such a RET would continue after the call that started the
-// transfer. Neither TLOU nor Uncharted 4 imports longjmp, setjmp, __cxa_throw or _Unwind_*;
-// libc.prx reaches them only on error paths. These shims stop there with a report.
+// Guest longjmp restores the registers of a setjmp and RETs to its return address, which the
+// recompiled code reaches only through the host frame of the setjmp call:
+// _recomp_guest_setjmp records it, shim_guest_nonlocal_jump resumes it.
 static uint64_t guest_return_address(GuestContext *ctx) {
   return ctx->rsp + 8 <= ctx->mem_size ? *(uint64_t *)(ctx->mem_base + ctx->rsp) : 0;
 }
@@ -1084,18 +1081,108 @@ void shim_guest_nonlocal_jump(GuestContext *ctx) {
   recomp_guest_do_longjmp(ctx, &target, val);
 }
 
-// __cxa_throw(void *object, std::type_info *type, void (*dtor)(void *)); __cxa_rethrow(void).
-void shim_guest_cxa_throw(GuestContext *ctx) {
-  const char *type = "?";
-  const uint64_t ti = ctx->rdi && ctx->rsi ? ctx->rsi : 0; // __cxa_rethrow has no type argument
-  if (ti && ti + 16 <= ctx->mem_size) {
-    const uint64_t name = *(uint64_t *)(ctx->mem_base + ti + 8); // Itanium type_info::__name
-    if (name && name < ctx->mem_size) type = (const char *)(ctx->mem_base + name);
+// ---- Resume points of non-local transfers ----------------------------------------------
+// The chunks register their exception landing pads while the dispatch table is built; the
+// first lookup merges them into one table sorted by guest address. A landing pad decoded in
+// more than one recompiled function (overlapping extents) resumes in the code of the function
+// with the greatest entry at or below it: the one whose unwind extent holds it.
+#define RESUME_CHUNKS_MAX 4096
+static const RecompResumePoint *s_resume_chunks[RESUME_CHUNKS_MAX];
+static size_t s_resume_chunk_count;
+static RecompResumePoint *s_resume_table;
+static size_t s_resume_count;
+static pthread_once_t s_resume_once = PTHREAD_ONCE_INIT;
+
+void recomp_register_resume_points(const RecompResumePoint *points) {
+  if (!points || !points->guest) return;
+  if (s_resume_chunk_count == RESUME_CHUNKS_MAX) {
+    fprintf(stderr, "FATAL: more than %d chunks register resume points\n", RESUME_CHUNKS_MAX);
+    abort();
   }
-  fprintf(stderr,
-          "\nFATAL: guest C++ exception (type %.80s) thrown from 0x%llx: exception unwinding is not "
-          "supported by the ARM64 assembly backend\n",
-          type, (unsigned long long)guest_return_address(ctx));
+  s_resume_chunks[s_resume_chunk_count++] = points;
+}
+
+static int resume_point_cmp(const void *a, const void *b) {
+  const RecompResumePoint *x = a, *y = b;
+  if (x->guest != y->guest) return x->guest < y->guest ? -1 : 1;
+  // The function that holds the landing pad (greatest entry at or below it) first.
+  const bool xin = x->fn <= x->guest, yin = y->fn <= y->guest;
+  if (xin != yin) return xin ? -1 : 1;
+  if (x->fn != y->fn) return x->fn > y->fn ? -1 : 1;
+  return 0;
+}
+
+static void resume_table_build(void) {
+  size_t n = 0;
+  for (size_t c = 0; c < s_resume_chunk_count; c++) {
+    for (const RecompResumePoint *p = s_resume_chunks[c]; p->guest; p++) n++;
+  }
+  if (!n) return;
+  s_resume_table = malloc(n * sizeof *s_resume_table);
+  if (!s_resume_table) {
+    fprintf(stderr, "FATAL: out of memory for %zu resume points\n", n);
+    abort();
+  }
+  n = 0;
+  for (size_t c = 0; c < s_resume_chunk_count; c++) {
+    for (const RecompResumePoint *p = s_resume_chunks[c]; p->guest; p++) s_resume_table[n++] = *p;
+  }
+  qsort(s_resume_table, n, sizeof *s_resume_table, resume_point_cmp);
+  size_t out = 0;
+  for (size_t i = 0; i < n; i++) {
+    if (out && s_resume_table[out - 1].guest == s_resume_table[i].guest) continue;
+    s_resume_table[out++] = s_resume_table[i];
+  }
+  s_resume_count = out;
+}
+
+uintptr_t recomp_resume_point(uint64_t guest) {
+  pthread_once(&s_resume_once, resume_table_build);
+  size_t lo = 0, hi = s_resume_count;
+  while (lo < hi) {
+    const size_t mid = lo + (hi - lo) / 2;
+    if (s_resume_table[mid].guest < guest) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo < s_resume_count && s_resume_table[lo].guest == guest ? s_resume_table[lo].host : 0;
+}
+
+// The host frames of the active guest functions of one host entry run contiguously from the
+// frame a RET left sp at up to host_fp, each {host return address, guest RSP at entry}, the
+// entry RSPs increasing upwards (lifter.FunctionPrologue; contract at recomp_enter_guest).
+RecompResumeTarget recomp_resolve_nonlocal_ret(GuestContext *ctx, uintptr_t host_sp, uintptr_t host_fp,
+                                               uint64_t ret_addr) {
+  const uint64_t rsp = ctx->rsp;
+  ctx->rip = ret_addr;
+  uintptr_t frame = 0;
+  int skipped = 0;
+  uint64_t prev = 0;
+  for (uintptr_t p = host_sp; p + 16 <= host_fp; p += 16) {
+    const uint64_t entry_rsp = ((const uint64_t *)p)[1];
+    if (entry_rsp < prev) break; // not a guest frame: the walk left the guest frames
+    if (entry_rsp >= rsp) {
+      frame = p;
+      break;
+    }
+    prev = entry_rsp;
+    skipped++;
+  }
+  const uintptr_t pc = frame ? recomp_resume_point(ret_addr) : 0;
+  if (frame && pc) return (RecompResumeTarget){pc, frame};
+  if (!frame) {
+    fprintf(stderr,
+            "\nFATAL: guest RET to 0x%llx with RSP 0x%llx: no active guest function of this host entry "
+            "owns that stack frame (%d frames walked)\n",
+            (unsigned long long)ret_addr, (unsigned long long)rsp, skipped);
+  } else {
+    fprintf(stderr,
+            "\nFATAL: guest RET to 0x%llx with RSP 0x%llx leaves %d guest frames, but 0x%llx is no resume "
+            "point (exception landing pad) of the recompiled code\n",
+            (unsigned long long)ret_addr, (unsigned long long)rsp, skipped, (unsigned long long)ret_addr);
+  }
   recomp_dump_guest_context(ctx);
   fflush(stderr);
   abort();

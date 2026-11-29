@@ -280,6 +280,48 @@ func (l *Arm64Lifter) branchTo(fn *disasm.Function, target uint64) []string {
 	return append(lines, "    ldr x30, [sp], #16", "    b _recomp_indirect_jump")
 }
 
+// FunctionPrologue is the first instruction of every recompiled function. It pushes the
+// function's 16-byte host frame: the host return address (x30) and the guest RSP at entry
+// (x26), which points at the guest return address. A RET checks that RSP against it to tell
+// an ordinary return from a non-local transfer (liftRet).
+const FunctionPrologue = "    stp x30, x26, [sp, #-16]!"
+
+// liftRet lowers RET (and RET imm16). An ordinary return pops the host frame and returns
+// through its host return address: the RSP the function was entered with is the RSP at the
+// RET. Any other RSP means the guest switched stacks before the RET (libunwind's jumpto
+// resuming a landing pad, a longjmp, a function entered by a tail call from a frame that
+// was not left, such as a cold part); _recomp_ret_mismatch sorts these out (contract at
+// _recomp_ret_mismatch in the trampoline). No flags are touched: guest code may return values
+// in them.
+func (l *Arm64Lifter) liftRet(inst disasm.Instruction, fn *disasm.Function, lines []string) []string {
+	var entry uint64
+	if fn != nil {
+		entry = fn.EntryAddr
+	}
+	mismatch := "L_fn_0x" + hexStr(entry) + "_ret_mismatch_0x" + hexStr(inst.Address)
+	var imm16 uint64
+	if imm, ok := inst.Inst.Args[0].(x86asm.Imm); ok {
+		imm16 = uint64(uint16(imm))
+	}
+	pop := 8 + imm16
+	lines = append(lines,
+		"    ldp x30, x17, [sp], #16",
+		"    sub x17, x17, x26",
+		"    cbnz x17, "+mismatch)
+	if pop <= 0xfff {
+		lines = append(lines, "    add x26, x26, #"+strconv.FormatUint(pop, 10))
+	} else {
+		lines = append(lines, loadImm64("x16", pop)...)
+		lines = append(lines, "    add x26, x26, x16")
+	}
+	// _recomp_ret_mismatch takes the bytes RET imm16 releases past the return address in x16.
+	return append(lines,
+		"    ret",
+		mismatch+":",
+		"    movz x16, #0x"+hexStr(imm16),
+		"    b _recomp_ret_mismatch")
+}
+
 // fallsThrough reports whether control can continue after inst at the next instruction. The
 // set matches disasm.blockSuccessors: RET, LRET, UD2, HLT, JMP and INT end control flow, except
 // INT 0x41 (the Orbis debugger break), which the INT lowering below turns into a no-op.
@@ -1368,11 +1410,7 @@ func (l *Arm64Lifter) liftInstructionInternal(inst disasm.Instruction, nextPC ui
 		return lines, nil
 
 	case x86asm.RET:
-		lines = append(lines, "    ldr x16, [x28, x26]")
-		lines = append(lines, "    add x26, x26, #8")
-		lines = append(lines, "    ldr x30, [sp], #16")
-		lines = append(lines, "    ret")
-		return lines, nil
+		return l.liftRet(inst, fn, lines), nil
 
 	case x86asm.PUSH:
 		if reg, ok := args[0].(x86asm.Reg); ok {

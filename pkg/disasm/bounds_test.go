@@ -296,3 +296,39 @@ func TestFuncSymbolSizeStillBoundsDecode(t *testing.T) {
 		t.Fatalf("STT_FUNC size 4: %d instructions ending at 0x%x, want 4 ending at 0x44", total, lastEnd)
 	}
 }
+
+// TestLandingPadsStartBlocks: an exception landing pad is reached only by the unwinder (no
+// branch leads to it), yet it is decoded and starts a block, in both the branch-following
+// decoder and the linear one (a symbol size), where it splits the run it falls in.
+func TestLandingPadsStartBlocks(t *testing.T) {
+	img := make([]byte, 0x100)
+	// 0x40: call 0x60; ret; 0x46: nop (landing pad); mov rax, rax; ret
+	copy(img[0x40:], []byte{0xe8, 0x1b, 0x00, 0x00, 0x00, 0xc3, 0x90, 0x48, 0x89, 0xc0, 0xc3})
+	img[0x60] = 0xc3
+	for _, linear := range []bool{false, true} {
+		loaded := imageELF(img, []elfloader.AddrRange{{Start: 0x40, End: 0x4b}, {Start: 0x60, End: 0x61}})
+		loaded.LandingPads = []uint64{0x47}
+		if linear {
+			sym := elfloader.Symbol{Name: "f", Address: 0x40, Size: 0xb, Type: elf.STT_FUNC}
+			loaded.SymbolByAddr[0x40] = sym
+		} else {
+			loaded.LandingPads = []uint64{0x46}
+		}
+		d, err := NewDisassembler(loaded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fn, _, err := d.DisasmFunction(0x40)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pad := loaded.LandingPads[0]
+		b := fn.Blocks[pad]
+		if b == nil {
+			t.Fatalf("linear=%v: no block at the landing pad 0x%x; blocks %v", linear, pad, fn.BlockOrder)
+		}
+		if last := b.Insts[len(b.Insts)-1]; last.Address != 0x4a || last.Inst.Op != x86asm.RET {
+			t.Fatalf("linear=%v: landing pad block ends with 0x%x %s", linear, last.Address, last.Inst)
+		}
+	}
+}

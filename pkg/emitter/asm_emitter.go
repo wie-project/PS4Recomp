@@ -473,6 +473,12 @@ func (e *AsmEmitter) emitSingleAsmChunk(d *disasm.Disassembler, path string, chu
 	w.WriteString("\n.p2align 2\n\n")
 
 	var num [16]byte
+	// Exception landing pads among the blocks: the chunk's resume points.
+	var resume []resumePoint
+	var pads []uint64
+	if e.elf != nil {
+		pads = e.elf.LandingPads
+	}
 	for _, addr := range chunkAddrs {
 		if shim, isShimmed := e.shimMap[addr]; isShimmed {
 			// Forward directly to host shim via bridge
@@ -494,7 +500,9 @@ func (e *AsmEmitter) emitSingleAsmChunk(d *disasm.Disassembler, path string, chu
 		w.WriteString(hexAddr)
 		w.WriteString("\n_fn_0x")
 		w.WriteString(hexAddr)
-		w.WriteString(":\n    str x30, [sp, #-16]!\n")
+		w.WriteString(":\n")
+		w.WriteString(lifter.FunctionPrologue)
+		w.WriteByte('\n')
 
 		for bi, blockAddr := range fn.BlockOrder {
 			block := fn.Blocks[blockAddr]
@@ -507,6 +515,9 @@ func (e *AsmEmitter) emitSingleAsmChunk(d *disasm.Disassembler, path string, chu
 			w.WriteString("_loc_0x")
 			w.Write(strconv.AppendUint(num[:0], blockAddr, 16))
 			w.WriteString(":\n")
+			if _, isPad := slices.BinarySearch(pads, blockAddr); isPad {
+				resume = append(resume, resumePoint{guest: blockAddr, fn: addr})
+			}
 			l.ResetFlags()
 
 			var lastInst disasm.Instruction
@@ -559,14 +570,49 @@ func (e *AsmEmitter) emitSingleAsmChunk(d *disasm.Disassembler, path string, chu
 		}
 		w.WriteString("    ldr x30, [sp], #16\n    ret\n\n")
 	}
+	writeResumeTable(w, chunkIdx, resume)
 
 	// Chunk registration function in C (for dispatch table)
 	regFileName := strings.TrimSuffix(path, ".s") + "_reg.c"
-	if err := e.emitChunkRegistration(regFileName, chunkIdx, chunkAddrs); err != nil {
+	if err := e.emitChunkRegistration(regFileName, chunkIdx, chunkAddrs, len(resume) > 0); err != nil {
 		return err
 	}
 
 	return writeFileIfChanged(path, buf.Bytes())
+}
+
+// resumePoint is an exception landing pad at guest address guest, a block of the recompiled
+// function at fn.
+type resumePoint struct{ guest, fn uint64 }
+
+// writeResumeTable emits the chunk's resume points as the RecompResumePoint array
+// _recomp_resume_chunk_<idx> (guest address, function entry, recompiled code of the block),
+// ended by a zero entry, for recomp_register_resume_points. Nothing when there are none.
+func writeResumeTable(w *bytes.Buffer, chunkIdx int, points []resumePoint) {
+	if len(points) == 0 {
+		return
+	}
+	var gbuf, fbuf [16]byte
+	idx := strconv.Itoa(chunkIdx)
+	w.WriteString(".section __DATA,__const\n.p2align 3\n.globl _recomp_resume_chunk_")
+	w.WriteString(idx)
+	w.WriteString("\n_recomp_resume_chunk_")
+	w.WriteString(idx)
+	w.WriteString(":\n")
+	for _, p := range points {
+		guest := strconv.AppendUint(gbuf[:0], p.guest, 16)
+		fn := strconv.AppendUint(fbuf[:0], p.fn, 16)
+		w.WriteString("    .quad 0x")
+		w.Write(guest)
+		w.WriteString(", 0x")
+		w.Write(fn)
+		w.WriteString(", L_fn_0x")
+		w.Write(fn)
+		w.WriteString("_loc_0x")
+		w.Write(guest)
+		w.WriteByte('\n')
+	}
+	w.WriteString("    .quad 0, 0, 0\n")
 }
 
 // guestTextSection holds all code that runs with the guest registers pinned in host registers:
@@ -609,7 +655,7 @@ func fnSymbol(addr uint64) string {
 	return "_fn_0x" + string(strconv.AppendUint(num[:0], addr, 16))
 }
 
-func (e *AsmEmitter) emitChunkRegistration(path string, chunkIdx int, chunkAddrs []uint64) error {
+func (e *AsmEmitter) emitChunkRegistration(path string, chunkIdx int, chunkAddrs []uint64, hasResume bool) error {
 	var buf bytes.Buffer
 	w := &buf
 
@@ -623,9 +669,20 @@ func (e *AsmEmitter) emitChunkRegistration(path string, chunkIdx int, chunkAddrs
 		w.WriteString("(GuestContext *ctx);\n")
 	}
 
+	if hasResume {
+		w.WriteString("extern const RecompResumePoint recomp_resume_chunk_")
+		w.WriteString(strconv.Itoa(chunkIdx))
+		w.WriteString("[];\n")
+	}
+
 	w.WriteString("\nvoid recomp_init_dispatch_chunk_")
 	w.WriteString(strconv.Itoa(chunkIdx))
 	w.WriteString("(void) {\n")
+	if hasResume {
+		w.WriteString("    recomp_register_resume_points(recomp_resume_chunk_")
+		w.WriteString(strconv.Itoa(chunkIdx))
+		w.WriteString(");\n")
+	}
 	for _, addr := range chunkAddrs {
 		b := strconv.AppendUint(num[:0], addr, 16)
 		w.WriteString("    recomp_register_fn(0x")

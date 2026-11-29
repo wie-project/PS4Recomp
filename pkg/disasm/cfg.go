@@ -628,6 +628,9 @@ func (d *Disassembler) disasmLinearFunction(entryAddr uint64, size uint64) (*Fun
 		}
 	}
 
+	// Exception landing pads are entered by the unwinder, not by a branch: each starts a block.
+	pads := d.elf.LandingPadsIn(entryAddr, fnEnd)
+
 	// A switch whose bounds check is in another block is proven through the block graph
 	// (proveLinearTables). A newly proven table can change the leaders, and so the graph, so
 	// the blocks are built again until no further table is proven.
@@ -636,10 +639,10 @@ func (d *Disassembler) disasmLinearFunction(entryAddr uint64, size uint64) (*Fun
 	var proven map[uint64]ResolvedJumpTable
 	leaders := make(map[uint64]bool, len(insts)/4+1)
 	for {
-		calls, withheld := d.linearBlocks(fn, insts, relocLeaders, leaders, &proven, false)
+		calls, withheld := d.linearBlocks(fn, insts, relocLeaders, pads, leaders, &proven, false)
 		if !d.proveLinearTables(fn, &proven) {
 			if withheld {
-				calls, _ = d.linearBlocks(fn, insts, relocLeaders, leaders, &proven, true)
+				calls, _ = d.linearBlocks(fn, insts, relocLeaders, pads, leaders, &proven, true)
 			}
 			discoveredCalls = append(discoveredCalls, calls...)
 			break
@@ -659,8 +662,9 @@ func (d *Disassembler) disasmLinearFunction(entryAddr uint64, size uint64) (*Fun
 // proven uses that table; any other indirect jmp is resolved from its own straight-line run,
 // and a table proven there is added to proven (allocated on first use). The targets of a table
 // that is not proven are used only with unproven set; withheld reports that some were left out.
-// leaders is scratch space.
-func (d *Disassembler) linearBlocks(fn *Function, insts []Instruction, relocLeaders []uint64, leaders map[uint64]bool,
+// relocLeaders and pads (the function's exception landing pads) start blocks. leaders is
+// scratch space.
+func (d *Disassembler) linearBlocks(fn *Function, insts []Instruction, relocLeaders, pads []uint64, leaders map[uint64]bool,
 	proven *map[uint64]ResolvedJumpTable, unproven bool) (calls []uint64, withheld bool) {
 	entryAddr, fnEnd := fn.EntryAddr, fn.EndAddr
 	clear(fn.Blocks)
@@ -670,6 +674,9 @@ func (d *Disassembler) linearBlocks(fn *Function, insts []Instruction, relocLead
 	clear(leaders)
 	leaders[entryAddr] = true
 	for _, t := range relocLeaders {
+		leaders[t] = true
+	}
+	for _, t := range pads {
 		leaders[t] = true
 	}
 	for i, inst := range insts {
@@ -901,6 +908,12 @@ func (d *Disassembler) disasmBranchFollowing(entryAddr uint64) (*Function, []uin
 	fnEnd := d.functionEnd(entryAddr, 0)
 	inside := func(addr uint64) bool {
 		return addr >= entryAddr && addr < fnEnd && d.inCode(addr)
+	}
+	// Exception landing pads are entered by the unwinder, not by a branch: they are roots.
+	for _, pad := range d.elf.LandingPadsIn(entryAddr, fnEnd) {
+		if inside(pad) {
+			enqueueBlock(pad)
+		}
 	}
 	var blockStart uint64
 	// A direct transfer past the function is a tail call, not another block.

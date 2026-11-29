@@ -345,6 +345,9 @@ func (l *LoadedELF) ApplyBias(delta uint64) error {
 		l.FuncBounds[i].Start += delta
 		l.FuncBounds[i].End += delta
 	}
+	for i := range l.LandingPads {
+		l.LandingPads[i] += delta
+	}
 	for i := range l.UnwindRanges {
 		l.UnwindRanges[i].Start += delta
 		l.UnwindRanges[i].End += delta
@@ -446,6 +449,7 @@ func MergeImages(dst, src *LoadedELF) error {
 		}
 		return 0
 	})
+	dst.LandingPads = normalizePads(append(dst.LandingPads, src.LandingPads...))
 	dst.UnwindRanges = mergeRanges(append(dst.UnwindRanges, src.UnwindRanges...))
 	dst.DataRanges = mergeRanges(append(dst.DataRanges, src.DataRanges...))
 	dst.Relocations = append(dst.Relocations, src.Relocations...)

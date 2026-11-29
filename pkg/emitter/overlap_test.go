@@ -32,6 +32,10 @@ int main(int argc, char **argv) {
 const overlapThunk = `
 .text
 .p2align 2
+// The guest function returns with the RSP it was entered with: never reached.
+.globl _recomp_ret_mismatch
+_recomp_ret_mismatch:
+    brk #0
 .globl _run_guest
 _run_guest:
     stp x29, x30, [sp, #-96]!

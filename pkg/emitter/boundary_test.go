@@ -44,11 +44,12 @@ var boundaryStubs = [][2]string{
 var boundaryOutputChecks = map[string][]string{
 	"profile": {"[stall-profile] samples in recompiled guest code: PC only (no frame chain)\n",
 		"[stall-profile]   Thread1001: busy 100%", ": guest_spin 100%\n"},
-	"longjmp":          {"FATAL: guest longjmp(env=0x1000700, val=1) called from 0x0: non-local jumps are not supported"},
-	"unresolved-named": {"Called unimplemented function 'sceRazorCpuInit' (NID: kgOk-kzW+8M, Lib: libSceFoo) at RIP=0x540030 "},
-	"unresolved-plt":   {"Called unimplemented function NID 'AbCdEfGhIjK' (Lib: libSceFoo) at RIP=0x540000 "},
-	"unresolved-got":   {"Called unimplemented function NID 'AbCdEfGhIjK' (Lib: libSceFoo) at RIP=0x560000 "},
-	"crash":            {"In recompiled guest code (guest_crash+0x", "RBX=0xd001 RCX=", " R12=0xd00c R13=0xd00d R14=0xd00e R15=0xd00f "},
+	"longjmp":             {"FATAL: guest longjmp(env=0x1000700, val=1) called from 0x0: non-local jumps are not supported"},
+	"ret-no-resume-point": {"FATAL: guest RET to 0x700188 with RSP 0x", " leaves 1 guest frames, but 0x700188 is no resume point"},
+	"unresolved-named":    {"Called unimplemented function 'sceRazorCpuInit' (NID: kgOk-kzW+8M, Lib: libSceFoo) at RIP=0x540030 "},
+	"unresolved-plt":      {"Called unimplemented function NID 'AbCdEfGhIjK' (Lib: libSceFoo) at RIP=0x540000 "},
+	"unresolved-got":      {"Called unimplemented function NID 'AbCdEfGhIjK' (Lib: libSceFoo) at RIP=0x560000 "},
+	"crash":               {"In recompiled guest code (guest_crash+0x", "RBX=0xd001 RCX=", " R12=0xd00c R13=0xd00d R14=0xd00e R15=0xd00f "},
 }
 
 // boundaryStubAddr is the guest address of boundaryStubs[i] (harness.c: STUB_ADDR).
@@ -86,6 +87,86 @@ var liftedHelperFns = []struct {
 	{"_guest_lifted_fcos", []byte{0xd9, 0xff}, 0x500400, 0x1003800},                                     // fcos
 }
 
+// liftedRet is an x86 RET at guest address addr as the lifter lowers it.
+func liftedRet(t *testing.T, addr uint64) string {
+	t.Helper()
+	lines, err := lifter.NewArm64Lifter(nil).LiftInstructionToBuf(disasm.Instruction{Address: addr,
+		Inst: x86asm.Inst{Op: x86asm.RET, Len: 1}}, addr+1, &disasm.Function{EntryAddr: addr}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Join(lines, "\n")
+}
+
+// nonlocalCode is x86 code at 0x700000 that returns to frames further up the guest stack
+// (harness.c test_landing_pad, test_cold_return, "ret-no-resume-point"). Each function has an
+// unwind extent; 0x700015 is the landing pad of 0x700000.
+//
+//	0x700000: push rbx; mov ebx, 0x1111; mov rdi, rsp; call 0x700040; mov eax, 1; pop rbx; ret
+//	0x700015: add eax, ebx; pop rbx; ret                      (landing pad, no branch to it)
+//	0x700040: push rbp; push r12; mov ebx, 0x2222; call 0x700080; pop r12; pop rbp; ret
+//	0x700080: lea rax, [rdi-8]; mov rcx, 0x700015; mov [rax], rcx; mov rsp, rax;
+//	          mov ebx, 0x1111; mov eax, 0x40; ret             (jumpto: RSP = rdi, RIP = pad)
+//	0x7000c0: call 0x700100; add eax, 1; ret
+//	0x700100: push rbx; mov ebx, 7; jmp 0x700140              (tail call, frame not left)
+//	0x700140: pop rbx; mov eax, 0x77; ret
+//	0x700180: mov rdi, rsp; call 0x7001c0; ret
+//	0x7001c0: call 0x700200; ret
+//	0x700200: lea rax, [rdi-8]; mov rcx, 0x700188; mov [rax], rcx; mov rsp, rax; ret
+//	          (to 0x700188, which is no landing pad)
+var nonlocalCode = []struct {
+	addr uint64
+	code []byte
+}{
+	{0x700000, []byte{0x53, 0xbb, 0x11, 0x11, 0, 0, 0x48, 0x89, 0xe7, 0xe8, 0x32, 0, 0, 0, 0xb8, 1, 0, 0, 0, 0x5b, 0xc3,
+		0x01, 0xd8, 0x5b, 0xc3}},
+	{0x700040, []byte{0x55, 0x41, 0x54, 0xbb, 0x22, 0x22, 0, 0, 0xe8, 0x33, 0, 0, 0, 0x41, 0x5c, 0x5d, 0xc3}},
+	{0x700080, []byte{0x48, 0x8d, 0x47, 0xf8, 0x48, 0xc7, 0xc1, 0x15, 0, 0x70, 0, 0x48, 0x89, 0x08, 0x48, 0x89, 0xc4,
+		0xbb, 0x11, 0x11, 0, 0, 0xb8, 0x40, 0, 0, 0, 0xc3}},
+	{0x7000c0, []byte{0xe8, 0x3b, 0, 0, 0, 0x83, 0xc0, 0x01, 0xc3}},
+	{0x700100, []byte{0x53, 0xbb, 0x07, 0, 0, 0, 0xe9, 0x35, 0, 0, 0}},
+	{0x700140, []byte{0x5b, 0xb8, 0x77, 0, 0, 0, 0xc3}},
+	{0x700180, []byte{0x48, 0x89, 0xe7, 0xe8, 0x38, 0, 0, 0, 0xc3}},
+	{0x7001c0, []byte{0xe8, 0x3b, 0, 0, 0, 0xc3}},
+	{0x700200, []byte{0x48, 0x8d, 0x47, 0xf8, 0x48, 0xc7, 0xc1, 0x88, 0x01, 0x70, 0, 0x48, 0x89, 0x08, 0x48, 0x89, 0xc4,
+		0xc3}},
+}
+
+// writeNonlocalChunk recompiles nonlocalCode with the disassembler, lifter and chunk emitter
+// as chunk 900 (code_900.s and code_900_reg.c in dir, the registration with the resume point
+// table) and returns the two files.
+func writeNonlocalChunk(t *testing.T, dir string) []string {
+	t.Helper()
+	img := make([]byte, 0x701000)
+	var bounds []elfloader.AddrRange
+	known := map[uint64]bool{}
+	var addrs []uint64
+	for _, f := range nonlocalCode {
+		copy(img[f.addr:], f.code)
+		bounds = append(bounds, elfloader.AddrRange{Start: f.addr, End: f.addr + uint64(len(f.code))})
+		known[f.addr] = true
+		addrs = append(addrs, f.addr)
+	}
+	loaded := &elfloader.LoadedELF{
+		MemoryImage:  img,
+		ExecRanges:   []elfloader.AddrRange{{Start: 0x700000, End: uint64(len(img))}},
+		FuncBounds:   bounds,
+		LandingPads:  []uint64{0x700015},
+		SymbolByAddr: map[uint64]elfloader.Symbol{},
+		SymbolByName: map[string]elfloader.Symbol{},
+	}
+	d, err := disasm.NewDisassembler(loaded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	em := NewAsmEmitter(loaded, d, lifter.NewArm64Lifter(known))
+	code := filepath.Join(dir, "code_900.s")
+	if err := em.emitSingleAsmChunk(d, code, 900, addrs, 64); err != nil {
+		t.Fatal(err)
+	}
+	return []string{code, filepath.Join(dir, "code_900_reg.c")}
+}
+
 func writeLiftedHelperFns(t *testing.T, path string) {
 	t.Helper()
 	var b strings.Builder
@@ -105,7 +186,7 @@ func writeLiftedHelperFns(t *testing.T, path string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		fmt.Fprintf(&b, ".globl %s\n%s:\n    str x30, [sp, #-16]!\n", f.sym, f.sym)
+		fmt.Fprintf(&b, ".globl %s\n%s:\n%s\n", f.sym, f.sym, lifter.FunctionPrologue)
 		for v := 0; v < 32; v++ {
 			fmt.Fprintf(&b, "    movi v%d.16b, #0x%x\n", v, 0x40+v)
 		}
@@ -118,7 +199,7 @@ func writeLiftedHelperFns(t *testing.T, path string) {
 			fmt.Fprintf(&b, "    stp q%d, q%d, [x16, #%d]\n", v, v+1, v*16)
 		}
 		b.WriteString("    add x16, x16, #512\n    stp x21, x0, [x16]\n")
-		b.WriteString("    ldr x16, [x28, x26]\n    add x26, x26, #8\n    ldr x30, [sp], #16\n    ret\n\n")
+		b.WriteString(liftedRet(t, addr+0x80) + "\n")
 	}
 	fns := b.String()
 	// _guest_helper_loop: rbx, rbp, r12-r15 = 0xf001, 0xf002, 0xf00c-0xf00f, then the lifted
@@ -134,7 +215,7 @@ func writeLiftedHelperFns(t *testing.T, path string) {
 		t.Fatal(err)
 	}
 	b.Reset()
-	b.WriteString(guestTextSection + "\n.p2align 2\n\n.globl _guest_helper_loop\n_guest_helper_loop:\n    str x30, [sp, #-16]!\n")
+	b.WriteString(guestTextSection + "\n.p2align 2\n\n.globl _guest_helper_loop\n_guest_helper_loop:\n" + lifter.FunctionPrologue + "\n")
 	for r, v := range map[int]int{20: 0xf001, 25: 0xf002, 12: 0xf00c, 13: 0xf00d, 14: 0xf00e, 15: 0xf00f} {
 		fmt.Fprintf(&b, "    movz x%d, #0x%x\n", r, v)
 	}
@@ -147,7 +228,7 @@ func writeLiftedHelperFns(t *testing.T, path string) {
 	b.WriteString("    ldr x0, [x28, x16]\n    add x0, x0, #1\n    str x0, [x28, x16]\nLhelper_rcx_ok:\n")
 	li("x16", 0x1000800)
 	b.WriteString("    ldr x0, [x28, x16]\n    cbz x0, Lhelper_loop\n")
-	b.WriteString("    ldr x16, [x28, x26]\n    add x26, x26, #8\n    ldr x30, [sp], #16\n    ret\n")
+	b.WriteString(liftedRet(t, 0x500280) + "\n")
 	// _guest_helper_window: 200 times the same vpcmpistri, with a SIGUSR1 delivered right after
 	// the helper returned, before the lifted code loads rcx from ctx (the stub below sends it
 	// with raw syscalls, so it arrives at a PC in guest code).
@@ -158,7 +239,7 @@ func writeLiftedHelperFns(t *testing.T, path string) {
 			win = append(win, "    bl   _test_signal_self")
 		}
 	}
-	b.WriteString(".globl _guest_helper_window\n_guest_helper_window:\n    str x30, [sp, #-16]!\n")
+	b.WriteString(".globl _guest_helper_window\n_guest_helper_window:\n" + lifter.FunctionPrologue + "\n")
 	for r, v := range map[int]int{20: 0xf001, 25: 0xf002, 12: 0xf00c, 13: 0xf00d, 14: 0xf00e, 15: 0xf00f} {
 		fmt.Fprintf(&b, "    movz x%d, #0x%x\n", r, v)
 	}
@@ -168,7 +249,7 @@ func writeLiftedHelperFns(t *testing.T, path string) {
 	li("x16", 0x1000808)
 	b.WriteString("    ldr x0, [x28, x16]\n    add x0, x0, #1\n    str x0, [x28, x16]\nLhelper_window_ok:\n")
 	b.WriteString("    subs x9, x9, #1\n    b.ne Lhelper_window\n")
-	b.WriteString("    ldr x16, [x28, x26]\n    add x26, x26, #8\n    ldr x30, [sp], #16\n    ret\n\n")
+	b.WriteString(liftedRet(t, 0x500380) + "\n\n")
 	// pthread_kill(pthread_self(), SIGUSR1) as the __pthread_kill syscall (what pthread_kill
 	// makes) on the thread's Mach port, which harness.c stores in g_signal_self_port: the signal
 	// goes to this thread, and it is delivered on the return from the syscall, here in guest
@@ -244,6 +325,7 @@ func buildBoundaryHarness(t *testing.T) string {
 	td, _ := filepath.Abs("testdata/boundary")
 	args = append(args, filepath.Join(td, "harness.c"), filepath.Join(td, "stubs.c"), filepath.Join(td, "guest.s"),
 		tramp, stubPath, modPath, strings.TrimSuffix(modPath, ".c")+"_synth.s", lifted, strings.TrimSuffix(lifted, ".s")+"_loop.s")
+	args = append(args, writeNonlocalChunk(t, dir)...)
 	for _, s := range boundaryRuntimeSources {
 		args = append(args, filepath.Join(rt, s))
 	}
@@ -278,6 +360,9 @@ func TestGuestStateBoundary(t *testing.T) {
 		{"stall-profile-in-guest-code", "profile", []string{"PS4_STALL_PROFILE=20"}, false},
 		{"crash-in-guest-code", "crash", nil, true},
 		{"guest-longjmp-stops", "longjmp", nil, true},
+		{"ret-to-landing-pad", "landing-pad", nil, false},
+		{"ret-from-tail-called-frame", "cold-return", nil, false},
+		{"ret-to-no-resume-point-reports", "ret-no-resume-point", nil, true},
 		{"module-info-segments-and-handles", "module-info", nil, false},
 		{"unresolved-import-plt-reports", "unresolved-plt", nil, true},
 		{"unresolved-import-named-reports", "unresolved-named", nil, true},

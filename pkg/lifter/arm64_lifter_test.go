@@ -122,10 +122,17 @@ func TestArm64LifterBasic(t *testing.T) {
 			expected: []string{"eor v0.16b, v0.16b, v1.16b"},
 		},
 		{
-			name:     "ret",
-			bytes:    []byte{0xc3}, // ret
+			name:  "ret",
+			bytes: []byte{0xc3}, // ret
+			pc:    0x1000,
+			expected: []string{"ldp x30, x17, [sp], #16", "sub x17, x17, x26", "add x26, x26, #8", "ret",
+				"movz x16, #0x0", "b _recomp_ret_mismatch"},
+		},
+		{
+			name:     "ret imm16",
+			bytes:    []byte{0xc2, 0x10, 0x00}, // ret 0x10
 			pc:       0x1000,
-			expected: []string{"ldr x16, [x28, x26]", "add x26, x26, #8", "ret"},
+			expected: []string{"cbnz x17, L_fn_0x0_ret_mismatch_0x1000", "add x26, x26, #24", "movz x16, #0x10"},
 		},
 		{
 			name:     "sbb eax, eax",

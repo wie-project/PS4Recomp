@@ -3,6 +3,7 @@ package elfloader
 import (
 	"encoding/binary"
 	"os"
+	"slices"
 	"testing"
 )
 
@@ -105,9 +106,9 @@ func TestUnwindOnEbootFromEnv(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("entry=%#x unwind=%d data=%d exec=%d image=%dMB",
-		loaded.EntryPoint, len(loaded.FuncBounds), len(loaded.DataRanges), len(loaded.ExecRanges),
-		len(loaded.MemoryImage)>>20)
+	t.Logf("entry=%#x unwind=%d landing pads=%d data=%d exec=%d image=%dMB",
+		loaded.EntryPoint, len(loaded.FuncBounds), len(loaded.LandingPads), len(loaded.DataRanges),
+		len(loaded.ExecRanges), len(loaded.MemoryImage)>>20)
 	for i, r := range loaded.DataRanges {
 		t.Logf("data[%d] %#x-%#x (%dKB)", i, r.Start, r.End, (r.End-r.Start)>>10)
 	}
@@ -142,5 +143,68 @@ func TestApplyBiasShiftsUnwind(t *testing.T) {
 	}
 	if l.DataRanges[0].Start != 0x6800 || l.DataRanges[0].End != 0x6900 {
 		t.Fatalf("data = %+v", l.DataRanges)
+	}
+}
+
+// TestLSDALandingPads: the call-site table of an FDE's LSDA names the function's landing pads
+// (LPStart defaults to the function start; zero landing pad fields are call sites without
+// one), in both ULEB128 and udata4 call-site encodings; WalkEHFrame returns them and
+// LandingPadsIn selects a function's.
+func TestLSDALandingPads(t *testing.T) {
+	const (
+		fn1   = 0x40
+		fn2   = 0x80
+		frame = 0x100
+		lsda1 = 0x200
+		lsda2 = 0x240
+	)
+	img := make([]byte, 0x300)
+	cie := []byte{
+		0, 0, 0, 0, // length patched
+		0, 0, 0, 0, // CIE id
+		1,
+		'z', 'L', 'R', 0,
+		1,    // code alignment
+		0x78, // data alignment -8
+		16,   // return register
+		2,    // augmentation length
+		0x1b, // LSDA: pcrel | sdata4
+		0x1b, // FDE: pcrel | sdata4
+	}
+	binary.LittleEndian.PutUint32(cie[0:], uint32(len(cie)-4))
+	copy(img[frame:], cie)
+	pos := frame + len(cie)
+	addFDE := func(fn, size, lsda int) {
+		fde := make([]byte, 21)
+		binary.LittleEndian.PutUint32(fde[0:], uint32(len(fde)-4))
+		binary.LittleEndian.PutUint32(fde[4:], uint32(pos+4-frame))
+		binary.LittleEndian.PutUint32(fde[8:], uint32(int32(fn-(pos+8))))
+		binary.LittleEndian.PutUint32(fde[12:], uint32(size))
+		fde[16] = 4 // augmentation length: the LSDA pointer
+		binary.LittleEndian.PutUint32(fde[17:], uint32(int32(lsda-(pos+17))))
+		copy(img[pos:], fde)
+		pos += len(fde)
+	}
+	addFDE(fn1, 0x30, lsda1)
+	addFDE(fn2, 0x40, lsda2)
+	// fn1: LPStart omitted, a type table, ULEB128 call sites: [0,4) -> 0x20, [4,8) none,
+	// [8,0xc) -> 0x28.
+	copy(img[lsda1:], []byte{0xff, 0x9b, 0x10, 0x01, 12, 0, 4, 0x20, 1, 4, 4, 0, 0, 8, 4, 0x28, 0})
+	// fn2: udata4 call sites: [0,0x10) -> 0x30.
+	copy(img[lsda2:], []byte{0xff, 0xff, 0x03, 13, 0, 0, 0, 0, 0x10, 0, 0, 0, 0x30, 0, 0, 0, 0})
+
+	end, bounds, pads := WalkEHFrame(img, frame, uint64(len(img)))
+	if end != uint64(pos+4) || len(bounds) != 2 {
+		t.Fatalf("end = %#x, bounds = %+v", end, bounds)
+	}
+	l := &LoadedELF{LandingPads: normalizePads(pads)}
+	if want := []uint64{fn1 + 0x20, fn1 + 0x28, fn2 + 0x30}; !slices.Equal(l.LandingPads, want) {
+		t.Fatalf("landing pads = %#x, want %#x", l.LandingPads, want)
+	}
+	if got := l.LandingPadsIn(fn2, fn2+0x40); !slices.Equal(got, []uint64{fn2 + 0x30}) {
+		t.Fatalf("LandingPadsIn(fn2) = %#x", got)
+	}
+	if got := l.LandingPadsIn(fn1, fn1+0x28); !slices.Equal(got, []uint64{fn1 + 0x20}) {
+		t.Fatalf("LandingPadsIn(fn1, end at a pad) = %#x", got)
 	}
 }

@@ -396,19 +396,25 @@ func TestVideoOutAndEqueueShims(t *testing.T) {
 	}
 }
 
-// Guest longjmp and C++ throws cannot work with the assembly backend's structured returns;
-// libc's exports bind to the shims that report them (by name and by NID).
+// Guest longjmp binds to the shim that resumes a recorded setjmp (by name and by NID). C++
+// throws bind to nothing: libc's __cxa_throw runs recompiled, its unwinder's final RET goes
+// through _recomp_ret_mismatch.
 func TestNonLocalTransfersAreShimmed(t *testing.T) {
 	for name, want := range map[string]string{
-		"longjmp":       "shim_guest_nonlocal_jump",
-		"_longjmp":      "shim_guest_nonlocal_jump",
-		"siglongjmp":    "shim_guest_nonlocal_jump",
-		"__cxa_throw":   "shim_guest_cxa_throw",
-		"__cxa_rethrow": "shim_guest_cxa_throw",
+		"longjmp":    "shim_guest_nonlocal_jump",
+		"_longjmp":   "shim_guest_nonlocal_jump",
+		"siglongjmp": "shim_guest_nonlocal_jump",
 	} {
 		for _, sym := range []string{name, elfloader.CalculateNID(name) + "#D#A"} {
 			if got, ok := LookupShim(sym); !ok || got != want {
 				t.Errorf("LookupShim(%q) = %q, %v; want %q", sym, got, ok, want)
+			}
+		}
+	}
+	for _, name := range []string{"__cxa_throw", "__cxa_rethrow", "_Unwind_RaiseException", "_Unwind_Resume"} {
+		for _, sym := range []string{name, elfloader.CalculateNID(name) + "#D#A"} {
+			if got, ok := LookupShim(sym); ok {
+				t.Errorf("LookupShim(%q) = %q; want the recompiled libc export", sym, got)
 			}
 		}
 	}
@@ -431,8 +437,8 @@ func TestNonLocalTransfersAreShimmed(t *testing.T) {
 			}
 		case elfloader.CalculateNID("__cxa_throw"):
 			found++
-			if e.shimMap[sym.Address] != "shim_guest_cxa_throw" {
-				t.Errorf("libc.prx __cxa_throw at 0x%x: shim %q", sym.Address, e.shimMap[sym.Address])
+			if shim, ok := e.shimMap[sym.Address]; ok {
+				t.Errorf("libc.prx __cxa_throw at 0x%x: shim %q", sym.Address, shim)
 			}
 		}
 	}

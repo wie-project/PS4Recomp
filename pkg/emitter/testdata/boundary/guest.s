@@ -1,8 +1,8 @@
 // Guest functions for the guest-state boundary tests (boundary_test.go), written the way the
 // assembly emitter lays recompiled code out: guest registers pinned (rax x19, rbx x20, rcx x21,
 // rdx x22, rsi x23, rdi x24, rbp x25, rsp x26, r8-r15 x8-x15, FS x27, memory x28), one 16-byte
-// host stack slot per active function for x30, x86 calls push a return address on the guest
-// stack. The shim stubs (_stub_*) are generated with the emitter's writeShimStub.
+// host frame per active function for x30 and the guest RSP at entry, x86 calls push a return
+// address on the guest stack. The shim stubs (_stub_*) are generated with the emitter's writeShimStub.
 // Addresses are the guest data layout of harness.c.
 .section __TEXT,__recomp_guest,regular,pure_instructions
 .p2align 2
@@ -54,19 +54,25 @@
     movk \reg, #(((\val) >> 16) & 0xffff), lsl #16
 .endm
 
+// The host frame of a recompiled function: host return address, guest RSP at entry
+// (lifter.FunctionPrologue).
 .macro GUEST_FN name
 .globl \name
 .p2align 2
 \name:
-    str  x30, [sp, #-16]!
+    stp  x30, x26, [sp, #-16]!
 .endm
 
-// x86 RET as the lifter emits it.
+// x86 RET as the lifter emits it (lifter liftRet).
 .macro GUEST_RET
-    ldr  x16, [x28, x26]
+    ldp  x30, x17, [sp], #16
+    sub  x17, x17, x26
+    cbnz x17, 9f
     add  x26, x26, #8
-    ldr  x30, [sp], #16
     ret
+9:
+    movz x16, #0
+    b    _recomp_ret_mismatch
 .endm
 
 // x86 CALL of a shim: push a return address, branch to the shim stub.

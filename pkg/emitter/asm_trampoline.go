@@ -72,8 +72,10 @@ const trampolineAsm = `// ARM64 assembly bridge between the host C runtime and r
 //   of ymm0-15 v16-v31; the flags in NZCV; MXCSR.RC/FZ in FPCR (RMode, FZ).
 // x0-x7, x16 and x17 are scratch, x18 is never touched, x29 is not maintained (guest code
 // builds no frame records, so a frame-pointer walk from guest code finds only the host frames
-// below recomp_enter_guest; the stall profiler records just the PC there). Each active guest
-// function keeps its host return address (x30) in a 16-byte slot on the host stack.
+// below recomp_enter_guest; the stall profiler records just the PC there) and stays at the
+// frame of the innermost recomp_enter_guest. Each active guest function keeps its host return
+// address (x30) and its entry RSP in a 16-byte frame on the host stack (see "Host frames of
+// guest functions" below).
 // Code that runs in this state (recompiled functions, shim stubs, the indirect-branch entry
 // points below) is in the __TEXT,__recomp_guest section: a host PC there means the pinned
 // registers are the guest registers; anywhere else the GuestContext holds what the last
@@ -111,9 +113,13 @@ const trampolineAsm = `// ARM64 assembly bridge between the host C runtime and r
 // thread. The runtime must point the TCB slot of a guest thread at the GuestContext of the
 // endpoint it switches to, before the switch.
 //
-// Not supported: guest non-local transfers (longjmp, C++ unwinding) RET to another frame,
-// but each guest RET returns through its own host frame; libc's longjmp and __cxa_throw
-// are shims that report and abort (shim_guest_nonlocal_jump, shim_guest_cxa_throw).
+// Host frames of guest functions: each recompiled function pushes 16 bytes on entry, its host
+// return address and the guest RSP it was entered with (lifter.FunctionPrologue). While its
+// body runs, sp stays at that frame, so the frames of the active guest functions of one host
+// entry are contiguous from sp up to x29 (the frame of recomp_enter_guest). A RET whose RSP
+// is not the entry RSP goes to _recomp_ret_mismatch, which resumes a guest non-local transfer
+// (C++ exception unwinding) in the frame it targets. libc's longjmp is a shim that resumes a
+// setjmp recorded by _recomp_guest_setjmp (shim_guest_nonlocal_jump).
 // Helpers the lifter calls inside one instruction (recomp_vpcmpistri, recomp_vpcmpe_stri,
 // recomp_vaeskeygenassist, recomp_x87_fcos below) keep every vector register.
 // --------------------------------------------------------------------------------------
@@ -577,4 +583,63 @@ _recomp_guest_do_longjmp:
 
     mov  sp, x16
     ret
+
+// ---- Returns to another frame ---------------------------------------------------------
+// _recomp_ret_mismatch: a RET found the guest RSP (x26) different from the RSP its function
+// was entered with (the second word of its host frame). Entry: the RET has popped its host
+// frame (sp is past it, x30 holds its host return address), x26 points at the guest return
+// address, x16 = the bytes RET imm16 releases past it; the guest registers are live.
+//
+// When the host frame now at sp belongs to an activation whose entry RSP is at or above the
+// RSP after the RET, no guest frame is left behind: this is an ordinary return through x30
+// (a function entered by a tail call from a frame that was not left, such as a cold part
+// jumped to from its function's body). So is the return of the outermost guest function
+// (sp at x29, the frame of recomp_enter_guest; guest code keeps x29 at it).
+// Otherwise the guest switched to a frame further up (libunwind's jumpto installing a landing
+// pad): recomp_resolve_nonlocal_ret finds the host frame of the activation that owns the new
+// RSP and the recompiled code of the return address, which must be a registered resume point
+// (an exception landing pad); execution continues there with that frame, the frames below it
+// discarded. It reports and aborts when there is none.
+GUEST_SECTION
+.globl _recomp_ret_mismatch
+_recomp_ret_mismatch:
+    ldr  x0, [x28, x26]          // the guest return address
+    add  x26, x26, #8
+    add  x26, x26, x16           // RSP after the RET
+    mov  x16, sp
+    sub  x17, x29, x16
+    cbz  x17, 1f
+    ldr  x17, [sp, #8]           // entry RSP of the activation at sp
+    sub  x17, x17, x26
+    tbnz x17, #63, Lret_nonlocal
+1:
+    ret
+
+Lret_nonlocal:
+    // The resolver is C: keep the guest registers it may clobber (x8-x15, all vector
+    // registers) below sp, where the frames being discarded were, and the GPRs in ctx.
+    SAVE_Q0_31
+    stp  x8,  x9,  [sp, #-64]!
+    stp  x10, x11, [sp, #16]
+    stp  x12, x13, [sp, #32]
+    stp  x14, x15, [sp, #48]
+    HELPER_SAVE_GPRS
+    b    Lret_nonlocal_host
+
+HOST_SECTION
+Lret_nonlocal_host:
+    mov  x3, x0                  // the guest return address
+    mov  x0, x16                 // ctx (its rsp: the RSP after the RET)
+    add  x1, sp, #576            // the host frame the RET left sp at
+    mov  x2, x29
+    bl   _recomp_resolve_nonlocal_ret
+    mov  x16, x0                 // recompiled code of the resume point
+    mov  x17, x1                 // host frame of the activation that owns it
+    ldp  x10, x11, [sp, #16]
+    ldp  x12, x13, [sp, #32]
+    ldp  x14, x15, [sp, #48]
+    ldp  x8,  x9,  [sp], #64
+    LOAD_Q0_31
+    mov  sp, x17
+    br   x16
 `

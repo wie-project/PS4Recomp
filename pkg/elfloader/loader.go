@@ -138,9 +138,10 @@ type LoadedELF struct {
 
 	// FuncBounds are half-open function extents from .eh_frame, sorted by Start.
 	FuncBounds []AddrRange
-	// LSDABounds are half-open function extents from .eh_frame that contain an LSDA
-	// (Language Specific Data Area) with landing pads for exception handling.
-	LSDABounds []AddrRange
+	// LandingPads are the C++ exception landing pads named by the call-site tables of the
+	// FDEs' LSDAs (Language Specific Data Areas), sorted and unique. The unwinder resumes guest
+	// code at them, so each starts a basic block of its function.
+	LandingPads []uint64
 	// UnwindRanges are executable ranges covered by unwind information.
 	UnwindRanges []AddrRange
 	// DataRanges are half-open non-code intervals inside the image (.eh_frame
@@ -157,24 +158,6 @@ type LoadedELF struct {
 	// Seg0Addr and Seg0Size store the start virtual address and extent of segment 0 (the code segment).
 	Seg0Addr uint64
 	Seg0Size uint64
-}
-
-// FunctionHasLSDA reports whether any function extent in [fnStart, fnEnd) has an LSDA
-// (exception landing pads for C++ catch/cleanup).
-func (l *LoadedELF) FunctionHasLSDA(fnStart, fnEnd uint64) bool {
-	if l == nil || len(l.LSDABounds) == 0 {
-		return false
-	}
-	low, high := 0, len(l.LSDABounds)
-	for low < high {
-		mid := int(uint(low+high) >> 1)
-		if l.LSDABounds[mid].End <= fnStart {
-			low = mid + 1
-		} else {
-			high = mid
-		}
-	}
-	return low < len(l.LSDABounds) && l.LSDABounds[low].Start < fnEnd
 }
 
 // LoadELF reads and parses a 64-bit ELF binary. PS4 SELF/FSELF containers are unwrapped first.
