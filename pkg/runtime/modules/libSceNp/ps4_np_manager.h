@@ -54,6 +54,14 @@ typedef struct OrbisNpContentRestriction {
 // SignedOut and is reported to the state callbacks at the next sceNpCheckCallback.
 void ps4_np_manager_notify_user_event(int32_t eventType, int32_t userId);
 
+// shadPS4 NpManager::RegisterNpCallback / DeregisterNpCallback: library work (a push-event
+// pump) that sceNpCheckCallback runs on the calling guest thread after the state callbacks,
+// in key order. A key that is already registered keeps its first callback (std::map emplace).
+#define PS4_NP_MANAGER_MAX_NP_CALLBACKS 8
+typedef void (*Ps4NpLibCallback)(GuestContext *ctx);
+void ps4_np_manager_register_np_callback(const char *key, Ps4NpLibCallback cb);
+void ps4_np_manager_deregister_np_callback(const char *key);
+
 void shim_sceNpCreateRequest(GuestContext *ctx);
 void shim_sceNpCreateAsyncRequest(GuestContext *ctx);
 void shim_sceNpCheckNpAvailability(GuestContext *ctx);

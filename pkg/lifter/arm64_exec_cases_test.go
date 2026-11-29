@@ -795,3 +795,20 @@ func TestExecPcmpistriEqualAny(t *testing.T) {
 	}
 	runExecCases(t, cases)
 }
+
+// TestExecLeaAddr32 checks LEA with the address-size prefix: the address wraps at 4 GiB and the
+// upper halves of the base and index registers do not count.
+func TestExecLeaAddr32(t *testing.T) {
+	regs := map[x86asm.Reg]uint64{
+		x86asm.RCX: 0xdead_beef_8080_8081, // the upper half is ignored
+		x86asm.RDX: 0x1234_5678_f000_0000,
+		x86asm.RAX: 0xffff_ffff_ffff_ffff,
+	}
+	runExecCases(t, []execCase{
+		{name: "lea eax, [ecx+0xfefefeff]", regs: regs, code: []string{"678d81fffefefe"}},
+		{name: "lea rax, [ecx+0xfefefeff]", regs: regs, code: []string{"67488d81fffefefe"}},
+		{name: "lea rax, [edx+ecx*4]", regs: regs, code: []string{"67488d048a"}},
+		{name: "lea ax, [ecx+0x10]", regs: regs, code: []string{"66678d4110"}},
+		{name: "lea eax, [ecx-1]", regs: map[x86asm.Reg]uint64{x86asm.RCX: 0x5_0000_0000}, code: []string{"678d41ff"}},
+	})
+}

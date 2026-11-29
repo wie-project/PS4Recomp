@@ -13,7 +13,7 @@ import "testing"
 func TestNet(t *testing.T) {
 	bin := buildHostCFlags(t, "net",
 		[]string{kernelInclude, threadingInclude, syncInclude,
-			"-I../runtime/modules/libSceNetCtl"},
+			netCtlInclude},
 		"../runtime/modules/libSceNet/ps4_net.c",
 		"../runtime/modules/libSceNet/ps4_net_core.c",
 		"../runtime/modules/libSceNet/ps4_net_host.c",

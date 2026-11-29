@@ -731,6 +731,31 @@ static inline uint64_t recomp_shim_call_guest(GuestContext *ctx, uint64_t func, 
   return ret;
 }
 
+// recomp_shim_call_guest for a callback with more arguments (SysV order): args[0..5] go in
+// rdi, rsi, rdx, rcx, r8 and r9, args[6..] on the stack, args[6] in the slot right above the
+// return address. `rsp` (16-byte aligned) is where the stack arguments are written; the caller
+// keeps (nargs - 6) * 8 bytes from rsp up free for them, below anything it placed there.
+static inline uint64_t recomp_shim_call_guest_n(GuestContext *ctx, uint64_t func, uint64_t rsp, const uint64_t *args,
+                                                int nargs) {
+  uint64_t gprs[17]; // rax .. r15, rip
+  xmm_reg_t xmm[8];
+  memcpy(gprs, &ctx->rax, sizeof(gprs));
+  memcpy(xmm, ctx->xmm, sizeof(xmm));
+  uint64_t *const regs[6] = {&ctx->rdi, &ctx->rsi, &ctx->rdx, &ctx->rcx, &ctx->r8, &ctx->r9};
+  for (int i = 0; i < nargs && i < 6; i++) {
+    *regs[i] = args[i];
+  }
+  for (int i = 6; i < nargs; i++) {
+    MEM_U64(rsp + (uint64_t)(i - 6) * 8) = args[i];
+  }
+  ctx->rsp = rsp;
+  recomp_call_guest(ctx, func);
+  const uint64_t ret = ctx->rax;
+  memcpy(&ctx->rax, gprs, sizeof(gprs));
+  memcpy(ctx->xmm, xmm, sizeof(xmm));
+  return ret;
+}
+
 // Exception unwinding helpers
 #define RECOMP_POP_UNWIND() do { if (__cur_unwind_frame) ctx->unwind_frame = __cur_unwind_frame->prev; } while (0)
 void recomp_unwind_to(GuestContext *ctx, uint64_t target_ip);

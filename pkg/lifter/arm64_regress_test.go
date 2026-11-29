@@ -531,7 +531,9 @@ func TestRegressX87UnusedTrap(t *testing.T) {
 
 // FS:[base+index*scale+disp] ignored base and index (0 sites); the address is now computed as
 // usual and the FS base (x27) added. Forms computeEffAddr cannot express trap (0 sites each):
-// addr32, GS. MOV moffs64 (A0-A3) is lowered apart from it (TestRegressMovMoffs).
+// a memory access with addr32, GS. LEA with addr32 accesses no memory and is lowered as the
+// address truncated to 32 bits (a strlen in Hogwarts Legacy CUSA12824, TestExecLeaAddr32). MOV
+// moffs64 (A0-A3) is lowered apart from it (TestRegressMovMoffs).
 func TestRegressAddressingForms(t *testing.T) {
 	requireInOrder(t, "mov rax, fs:[rax+8]", liftBlock(t, "64488b4008")[0],
 		"mov x16, x19", "add x16, x16, #8", "add x16, x16, x27", "ldr x19, [x28, x16]")
@@ -541,10 +543,11 @@ func TestRegressAddressingForms(t *testing.T) {
 	for _, tc := range []struct{ name, hex string }{
 		{"mov rax, gs:[0]", "65488b042500000000"},
 		{"mov eax, [edi]", "678b07"},
-		{"lea rax, [edi+eax]", "67488d0407"},
 	} {
 		requireInOrder(t, tc.name, liftBlock(t, tc.hex)[0], "b _recomp_unsupported_instruction")
 	}
+	requireInOrder(t, "lea rax, [edi+eax]", liftBlock(t, "67488d0407")[0],
+		"mov x16, x24", "add x16, x16, x19", "mov w16, w16", "mov x19, x16")
 	forbid(t, "nop [rax+rax]", liftBlock(t, "0f1f440000")[0], "b _recomp_unsupported_instruction")
 }
 

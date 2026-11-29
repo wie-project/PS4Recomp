@@ -25,6 +25,9 @@ const (
 	syncInclude      = "-I../runtime/kernel/sync"
 )
 
+// netCtlInclude puts the libSceNetCtl header (which libSceHttp uses) on the include path.
+const netCtlInclude = "-I../runtime/modules/libSceNetCtl"
+
 // shadNetInclude puts the shadNet client headers on the include path.
 const shadNetInclude = "-I../runtime/modules/shadnet"
 

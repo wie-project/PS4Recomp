@@ -148,6 +148,7 @@ static void config_member(void *user, const char *key, Ps4JsonKind kind, const c
     else if (strcmp(key, "npid") == 0) copy_cstr(c->npid, sizeof(c->npid), value);
     else if (strcmp(key, "password") == 0) copy_cstr(c->password, sizeof(c->password), value);
     else if (strcmp(key, "token") == 0) copy_cstr(c->token, sizeof(c->token), value);
+    else if (strcmp(key, "webapi_server") == 0) copy_cstr(c->webapi_server, sizeof(c->webapi_server), value);
 }
 
 void ps4_np_handler_load_config(Ps4ShadNetConfig *out) {
@@ -758,6 +759,113 @@ static void protocol_mismatch(ShadNetClient *c, ShadNetState st) {
     }
 }
 
+//=============================================================================
+// WebAPI push events (np_handler_web_api.cpp)
+//=============================================================================
+
+static pthread_mutex_t g_push_sinks_mutex = PTHREAD_MUTEX_INITIALIZER;
+static Ps4NpPushEventSink g_push_sinks[PS4_NP_HANDLER_MAX_PUSH_SINKS];
+
+bool ps4_np_handler_add_push_event_sink(Ps4NpPushEventSink sink) {
+    bool added = false;
+    pthread_mutex_lock(&g_push_sinks_mutex);
+    for (int i = 0; i < PS4_NP_HANDLER_MAX_PUSH_SINKS && !added; i++) {
+        if (g_push_sinks[i] == sink) {
+            added = true;
+        } else if (!g_push_sinks[i]) {
+            g_push_sinks[i] = sink;
+            added = true;
+        }
+    }
+    pthread_mutex_unlock(&g_push_sinks_mutex);
+    return added;
+}
+
+// shadPS4 SetNpOnlineId: at most 16 characters, zero-filled.
+static void set_online_id(OrbisNpOnlineId *dst, const char *src, size_t len) {
+    memset(dst, 0, sizeof(*dst));
+    memcpy(dst->data, src, len < ORBIS_NP_ONLINEID_MAX_LENGTH ? len : ORBIS_NP_ONLINEID_MAX_LENGTH);
+}
+
+void ps4_np_handler_dispatch_push_event(const Ps4NpPushEvent *in) {
+    Ps4NpPushEvent ev = *in;
+    // Account ids for pFrom / pTo: the recipient defaults to the user, the sender to the
+    // "fromAccountId" extended data.
+    if (ev.to_account_id == 0) ev.to_account_id = ps4_np_handler_account_id(ev.target_user_id);
+    if (ev.from_account_id == 0) {
+        for (uint32_t i = 0; i < ev.extd_data_count; i++) {
+            const Ps4NpPushEventKeyValue *kv = &ev.extd_data[i];
+            if (kv->key_len == 13 && memcmp(kv->key, "fromAccountId", 13) == 0) {
+                char num[32];
+                const size_t n = kv->value_len < sizeof(num) - 1 ? kv->value_len : sizeof(num) - 1;
+                memcpy(num, kv->value, n);
+                num[n] = '\0';
+                ev.from_account_id = strtoull(num, NULL, 10);
+                break;
+            }
+        }
+    }
+    if (ev.to_account_id != 0 && !ev.has_to) {
+        // e.g. friend list events carry no recipient NP id; the recipient is still the user.
+        ev.has_to = true;
+        ev.to_online_id = ps4_np_handler_np_id(ev.target_user_id).handle;
+    }
+    Ps4NpPushEventSink sinks[PS4_NP_HANDLER_MAX_PUSH_SINKS];
+    pthread_mutex_lock(&g_push_sinks_mutex);
+    memcpy(sinks, g_push_sinks, sizeof(sinks));
+    pthread_mutex_unlock(&g_push_sinks_mutex);
+    for (int i = 0; i < PS4_NP_HANDLER_MAX_PUSH_SINKS && sinks[i]; i++) sinks[i](&ev);
+}
+
+// NpHandler::OnWebApiPushEvent. shadPS4 also records session invitations here for its
+// invitation prompt and the system-service event; this runtime has no invitation UI yet, so
+// they reach the titles through the WebAPI push callbacks only.
+static void on_webapi_push_event(void *user, const ShadNetWebApiPushEvent *n) {
+    const int32_t user_id = cb_user(user);
+    fprintf(stderr, "[NpHandler] user %d WebApiPushEvent svc='%.*s' type='%.*s' bytes=%u\n", user_id,
+            (int)n->np_service_name.len, (const char *)n->np_service_name.data, (int)n->data_type.len,
+            (const char *)n->data_type.data, n->data.len);
+    Ps4NpPushEventKeyValue local[8];
+    Ps4NpPushEventKeyValue *kvs = local;
+    if (n->extd_data_count > sizeof(local) / sizeof(local[0])) {
+        kvs = malloc(n->extd_data_count * sizeof(*kvs));
+        if (!kvs) {
+            fprintf(stderr, "[NpHandler] out of memory, WebApiPushEvent dropped\n");
+            return;
+        }
+    }
+    for (uint32_t i = 0; i < n->extd_data_count; i++) {
+        kvs[i].key = (const char *)n->extd_data[i].key.data;
+        kvs[i].key_len = n->extd_data[i].key.len;
+        kvs[i].value = (const char *)n->extd_data[i].value.data;
+        kvs[i].value_len = n->extd_data[i].value.len;
+    }
+    Ps4NpPushEvent ev = {
+        .target_user_id = user_id,
+        .np_service_name = (const char *)n->np_service_name.data,
+        .np_service_name_len = n->np_service_name.len,
+        .np_service_label = n->np_service_label,
+        .data_type = (const char *)n->data_type.data,
+        .data_type_len = n->data_type.len,
+        .data = (const char *)n->data.data,
+        .data_len = n->data.len,
+        .from_account_id = n->from_account_id,
+        .to_account_id = n->to_account_id,
+        .extd_data = kvs,
+        .extd_data_count = n->extd_data_count,
+    };
+    if (n->from_npid.len) {
+        ev.has_from = true;
+        set_online_id(&ev.from_online_id, (const char *)n->from_npid.data, n->from_npid.len);
+    }
+    if (n->to_npid.len) {
+        ev.has_to = true;
+        set_online_id(&ev.to_online_id, (const char *)n->to_npid.data, n->to_npid.len);
+    }
+    ps4_np_handler_dispatch_push_event(&ev);
+    if (kvs != local) free(kvs);
+}
+
 // NpHandler::ConnectUser.
 static bool connect_user(int32_t user_id) {
     char title_id[32], title_name[256];
@@ -771,6 +879,7 @@ static bool connect_user(int32_t user_id) {
         .friend_status = on_friend_status,
         .service_unavailable = on_service_unavailable,
         .client_rejected = on_client_rejected,
+        .webapi_push_event = on_webapi_push_event,
         .async_reply = on_async_reply,
     };
     ShadNetClient *c = shadnet_client_create(&cb);
@@ -1082,6 +1191,10 @@ OrbisNpId ps4_np_handler_np_id(int32_t user_id) {
     if (slot >= 0) id = g_np.sessions[slot]->np_id;
     pthread_mutex_unlock(&g_np.clients_mutex);
     return id;
+}
+
+const char *ps4_np_handler_webapi_server(void) {
+    return g_np.config.webapi_server[0] ? g_np.config.webapi_server : "http://srv.shadps4.net:31315";
 }
 
 OrbisNpAccountId ps4_np_handler_account_id(int32_t user_id) {

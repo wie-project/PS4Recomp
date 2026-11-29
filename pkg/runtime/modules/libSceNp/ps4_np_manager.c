@@ -755,9 +755,62 @@ static void dispatch_state_callbacks(GuestContext *ctx) {
     }
 }
 
+// The RegisterNpCallback map, sorted by key.
+typedef struct NpLibCallback {
+    char key[32];
+    Ps4NpLibCallback cb;
+} NpLibCallback;
+static pthread_mutex_t g_lib_cb_mutex = PTHREAD_MUTEX_INITIALIZER;
+static NpLibCallback g_lib_cbs[PS4_NP_MANAGER_MAX_NP_CALLBACKS];
+static int g_lib_cbs_len;
+
+void ps4_np_manager_register_np_callback(const char *key, Ps4NpLibCallback cb) {
+    pthread_mutex_lock(&g_lib_cb_mutex);
+    int at = 0;
+    while (at < g_lib_cbs_len && strcmp(g_lib_cbs[at].key, key) < 0) at++;
+    if (at < g_lib_cbs_len && strcmp(g_lib_cbs[at].key, key) == 0) {
+        pthread_mutex_unlock(&g_lib_cb_mutex);
+        return;
+    }
+    if (g_lib_cbs_len == PS4_NP_MANAGER_MAX_NP_CALLBACKS || strlen(key) >= sizeof(g_lib_cbs[0].key)) {
+        pthread_mutex_unlock(&g_lib_cb_mutex);
+        fprintf(stderr, "[libSceNpManager] cannot register NP callback '%s'\n", key);
+        return;
+    }
+    memmove(&g_lib_cbs[at + 1], &g_lib_cbs[at], (size_t)(g_lib_cbs_len - at) * sizeof(g_lib_cbs[0]));
+    snprintf(g_lib_cbs[at].key, sizeof(g_lib_cbs[at].key), "%s", key);
+    g_lib_cbs[at].cb = cb;
+    g_lib_cbs_len++;
+    pthread_mutex_unlock(&g_lib_cb_mutex);
+}
+
+void ps4_np_manager_deregister_np_callback(const char *key) {
+    pthread_mutex_lock(&g_lib_cb_mutex);
+    for (int i = 0; i < g_lib_cbs_len; i++) {
+        if (strcmp(g_lib_cbs[i].key, key) == 0) {
+            memmove(&g_lib_cbs[i], &g_lib_cbs[i + 1], (size_t)(g_lib_cbs_len - i - 1) * sizeof(g_lib_cbs[0]));
+            g_lib_cbs_len--;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_lib_cb_mutex);
+}
+
+// Runs the registered library callbacks. shadPS4 holds its mutex across the calls; the list is
+// copied instead, so a guest callback that reaches sceNpCheckCallback again does not deadlock.
+static void run_lib_callbacks(GuestContext *ctx) {
+    NpLibCallback cbs[PS4_NP_MANAGER_MAX_NP_CALLBACKS];
+    pthread_mutex_lock(&g_lib_cb_mutex);
+    const int n = g_lib_cbs_len;
+    memcpy(cbs, g_lib_cbs, (size_t)n * sizeof(cbs[0]));
+    pthread_mutex_unlock(&g_lib_cb_mutex);
+    for (int i = 0; i < n; i++) cbs[i].cb(ctx);
+}
+
 void shim_sceNpCheckCallback(GuestContext *ctx) {
     shadnet_enabled();
     dispatch_state_callbacks(ctx);
+    run_lib_callbacks(ctx);
     RET(0);
 }
 

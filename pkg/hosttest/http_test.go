@@ -11,7 +11,7 @@ import "testing"
 // bookkeeping).
 func TestHttp(t *testing.T) {
 	bin := buildHostCFlags(t, "http",
-		[]string{kernelInclude, "-I../runtime/modules/libSceNetCtl", "-lcurl", linkZlib},
+		[]string{kernelInclude, netCtlInclude, "-lcurl", linkZlib},
 		"../runtime/modules/libSceHttp/ps4_http.c",
 		"../runtime/modules/libSceHttp/ps4_http_parse.c",
 		"../runtime/modules/libSceHttp/ps4_http_transport.c",

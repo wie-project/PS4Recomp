@@ -320,7 +320,7 @@ void shim_sceNpSignalingCreateContextA(GuestContext *ctx) {
 }
 
 //=============================================================================
-// libSceNpWebApi & libSceNpWebApi2
+// libSceNpWebApi
 //=============================================================================
 
 int32_t sceNpWebApiInitialize(int32_t libHttpCtxId, uint64_t poolSize) {

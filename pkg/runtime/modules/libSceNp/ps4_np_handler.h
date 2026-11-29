@@ -15,6 +15,8 @@
 //     "npid": "MyOnlineId",            // the account (shadPS4 per-user shadnet_npid)
 //     "password": "...",               // shadnet_password
 //     "token": "...",                  // shadnet_token, optional
+//     "webapi_server": "http://h:p",   // shadnet_webapi_server (default
+//                                      // http://srv.shadps4.net:31315)
 //     "appear_offline": false,         // shadPS4's Appear-Offline preference
 //     "np_country": "us",              // the profile NpManager reports (shadPS4 user
 //     "np_language": "en",             // settings np_country, np_language, np_age and
@@ -46,6 +48,7 @@ typedef struct Ps4ShadNetConfig {
     char npid[64];
     char password[256];
     char token[256];
+    char webapi_server[256];
     bool appear_offline;
     char np_country[8];
     char np_language[8];
@@ -75,6 +78,9 @@ void ps4_np_handler_on_user_logged_out(int32_t user_id);
 bool ps4_np_handler_enabled(void);
 // The configuration Initialize read (all zero before it ran).
 const Ps4ShadNetConfig *ps4_np_handler_config(void);
+// shadPS4 EmulatorSettings.GetShadNetWebApiServer: the WebAPI base URL (configured or the
+// default), NUL-terminated.
+const char *ps4_np_handler_webapi_server(void);
 void ps4_np_handler_set_appear_offline(bool enable);
 bool ps4_np_handler_appear_offline(void);
 
@@ -110,6 +116,44 @@ uint32_t ps4_np_handler_friend_list(int32_t user_id, Ps4NpFriend *out, uint32_t 
 typedef void (*Ps4NpStateCallback)(void *user, int32_t user_id, int32_t state);
 int32_t ps4_np_handler_register_state_callback(Ps4NpStateCallback cb, void *user);
 void ps4_np_handler_unregister_state_callback(int32_t handle);
+
+// A WebAPI push event (shadPS4 NpWebApi::PushEventInput, built by
+// NpHandler::OnWebApiPushEvent from a shadNet WebApiPushEvent notification). The strings are
+// not NUL-terminated; everything is valid during the sink call only.
+typedef struct Ps4NpPushEventKeyValue {
+    const char *key;
+    size_t key_len;
+    const char *value;
+    size_t value_len;
+} Ps4NpPushEventKeyValue;
+
+typedef struct Ps4NpPushEvent {
+    int32_t target_user_id;
+    const char *np_service_name; // empty for a basic push
+    size_t np_service_name_len;
+    OrbisNpServiceLabel np_service_label;
+    const char *data_type;
+    size_t data_type_len;
+    const char *data;
+    size_t data_len;
+    OrbisNpOnlineId from_online_id;
+    bool has_from;
+    OrbisNpOnlineId to_online_id;
+    bool has_to;
+    OrbisNpAccountId from_account_id;
+    OrbisNpAccountId to_account_id;
+    const Ps4NpPushEventKeyValue *extd_data;
+    uint32_t extd_data_count;
+} Ps4NpPushEvent;
+
+// A library's NpWebApi*::EnqueuePushEvent: called on the shadNet reader thread for every push
+// event, in registration order. Returns false when all PS4_NP_HANDLER_MAX_PUSH_SINKS are taken.
+#define PS4_NP_HANDLER_MAX_PUSH_SINKS 4
+typedef void (*Ps4NpPushEventSink)(const Ps4NpPushEvent *ev);
+bool ps4_np_handler_add_push_event_sink(Ps4NpPushEventSink sink);
+// NpHandler::OnWebApiPushEvent after the notification is decoded: completes the addresses and
+// hands the event to the sinks (also the entry point of tests).
+void ps4_np_handler_dispatch_push_event(const Ps4NpPushEvent *ev);
 
 // shadPS4 NpHandler::ResolveOnlineId: asks the server for an online id's account id and
 // canonical spelling. on_result runs once, with ORBIS_OK or an NP error, on the client's
