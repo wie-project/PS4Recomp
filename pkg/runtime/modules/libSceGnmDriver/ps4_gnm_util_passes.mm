@@ -178,6 +178,38 @@ kernel void quad_list_indices(device const uint* conv [[buffer(0)]], device cons
     d[4] = v[2];
     d[5] = v[3];
 }
+// Indirect RectList draws (ps4_gnm_rectlist.h): the guest's non-indexed record {count, instances,
+// start vertex, start instance} as the arguments of the capture and the expansion draw and the
+// capture's layout. An incomplete last rectangle is dropped. A draw whose vertices do not fit the
+// capture buffer draws nothing and is counted in `overflow`.
+struct RectIndirectParams {
+    uint flags; // 1: start vertex from the record, 2: start instance from it
+    uint vertex_start, base_instance; // otherwise
+    uint max_vertices;
+};
+kernel void rect_list_prep(device const uint* rec [[buffer(0)]], device uint* out [[buffer(1)]],
+                           device atomic_uint* overflow [[buffer(2)]], constant RectIndirectParams& p [[buffer(3)]],
+                           uint tid [[thread_position_in_grid]]) {
+    if (tid != 0) return;
+    const uint n = rec[0] - rec[0] % 3;
+    uint inst = rec[1];
+    if (n == 0) inst = 0; // no instances of nothing: a wild count would keep the GPU busy
+    if (n != 0 && inst > p.max_vertices / n) {
+        atomic_fetch_add_explicit(overflow, 1u, memory_order_relaxed);
+        inst = 0;
+    }
+    const uint base = (p.flags & 2) != 0 ? rec[3] : p.base_instance;
+    out[0] = n;
+    out[1] = inst;
+    out[2] = (p.flags & 1) != 0 ? rec[2] : p.vertex_start;
+    out[3] = base;
+    out[4] = n / 3 * 6;
+    out[5] = inst;
+    out[6] = 0;
+    out[7] = base;
+    out[8] = n;
+    out[9] = 1;
+}
 // An indirect record copied with up to two fields replaced (mask bit k: field index[k] = value[k]):
 // the base vertex / start instance the CP writes to no SGPR (ps4_gnm_draw.mm, IndirectRecordOffsets).
 struct ArgsPatchParams {
@@ -238,6 +270,7 @@ bool MakeGnmUtil(id<MTLDevice> dev, GnmUtil* out, std::string* why) {
         const char* name;
         __strong id<MTLComputePipelineState>* pso;
     } kernels[] = {{"quad_list_prep", &out->quad_prep}, {"quad_list_indices", &out->quad_indices},
+                   {"rect_list_prep", &out->rect_prep},
                    {"indirect_args_patch", &out->args_patch}, {"mip_level_copy", &out->mip_copy}};
     for (const auto& k : kernels) {
         id<MTLFunction> f = [out->lib newFunctionWithName:[NSString stringWithUTF8String:k.name]];

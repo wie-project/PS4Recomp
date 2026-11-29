@@ -25,6 +25,7 @@ static struct {
     float first;
 } g_calls[kMaxCalls];
 static int g_ncalls;
+static int g_writable = 1;
 
 int32_t ps4_audioout_port_open(int32_t user, int32_t type, int32_t index, uint32_t len, uint32_t freq,
                                uint32_t param) {
@@ -37,7 +38,7 @@ int32_t ps4_audioout_port_close(int32_t handle) {
 }
 int32_t ps4_audioout_port_writable(int32_t handle) {
     (void)handle;
-    return 1;
+    return g_writable;
 }
 int32_t ps4_audioout_port_output(int32_t handle, const void *pcm) {
     assert(g_ncalls < kMaxCalls);
@@ -109,6 +110,19 @@ int main(void) {
     assert(g_calls[0].handle == bus && g_calls[0].with_pcm && g_calls[0].first == 0.75f);
     assert(g_calls[1].handle == bus && g_calls[1].with_pcm);
     assert(g_calls[2].handle == bus && !g_calls[2].with_pcm);
+
+    // A pushed grain AudioOut had no room for goes out on a later level query; an advanced one waits.
+    g_ncalls = 0;
+    g_writable = 0;
+    assert(ps4_audio3d_bed_write(port, 2, PS4_AUDIO3D_FORMAT_FLOAT, bed, 256) == 0);
+    assert(ps4_audio3d_port_advance(port) == 0);
+    assert(ps4_audio3d_port_push(port, PS4_AUDIO3D_BLOCKING_ASYNC) == 0);
+    assert(ps4_audio3d_bed_write(port, 2, PS4_AUDIO3D_FORMAT_FLOAT, bed, 256) == 0);
+    assert(ps4_audio3d_port_advance(port) == 0);
+    assert(queue_level(port) == 2 && g_ncalls == 0);
+    g_writable = 1;
+    assert(queue_level(port) == 1 && g_ncalls == 1);
+    assert(queue_level(port) == 1 && g_ncalls == 1);
 
     assert(ps4_audio3d_port_close(port) == 0);
     assert(ps4_audio3d_port_flush(port) == PS4_AUDIO3D_ERROR_INVALID_PORT);

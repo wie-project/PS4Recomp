@@ -185,6 +185,29 @@ public:
         return OpPhi(type, result, access_last, zero, entry_label);
     }
 
+    // PS4Recomp: conditional evaluation for guarded dynamic image table reads (returns `zero` when `cond` is false).
+    template <typename F>
+    Id EmitConditionalValue(const IR::Value& cond, Id type, Id zero, F&& emit_access) {
+        if (cond.IsEmpty() || (cond.IsImmediate() && cond.U1())) {
+            return emit_access();
+        }
+        if (cond.IsImmediate()) {
+            return zero;
+        }
+        const Id cond_id = Def(cond);
+        const Id access_label = OpLabel();
+        const Id merge_label = OpLabel();
+        const Id entry_label = last_label;
+        OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
+        OpBranchConditional(cond_id, access_label, merge_label);
+        AddLabel(access_label);
+        const Id result = emit_access();
+        const Id access_last = last_label;
+        OpBranch(merge_label);
+        AddLabel(merge_label);
+        return OpPhi(type, result, access_last, zero, entry_label);
+    }
+
     // PS4Recomp: a shader with guest memory accesses (Info::uses_guest_memory) first runs as a
     // probe (fault buffer mode word 1) that only finds the guest pages it needs: none of its
     // stores, atomics or image writes may take effect then (workgroup memory spilled to a
@@ -372,7 +395,7 @@ public:
     Id helper_invocation{};
     Id sample_index{};
     Id clip_distances{};
-    Id cull_distances{};
+    std::array<u32, 8> cull_distance_slots{}; ///< clip distance slot of each cull distance
 
     Id patch_vertices{};
     Id output_tess_level_outer{};

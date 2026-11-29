@@ -31,7 +31,7 @@ namespace {
 constexpr u32 kMagic = 0x534E4347; // "GCNS"
 // Bump when the serialized layout below changes without a source change elsewhere.
 #define GCN_SHADER_CACHE_FORMAT "4"
-constexpr u32 kFormatVersion = 13; // 2: Info::uses_guest_memory, 3: Info::null_image_reads,
+constexpr u32 kFormatVersion = 16; // 2: Info::uses_guest_memory, 3: Info::null_image_reads,
                                    // 4: Info::zeroed_write_lanes,
                                    // 5: Info::unpredicated_wave_regions / per_subgroup_lane_ops,
                                    // 6: Info::per_lane_ends (u4-graphics) or Info::image_tables,
@@ -48,16 +48,20 @@ constexpr u32 kFormatVersion = 13; // 2: Info::uses_guest_memory, 3: Info::null_
                                    // 12: HwFragmentRuntimeInfo alpha_to_mask / aa_mask
                                    // 13: SamplerSpecialization::lod_bias,
                                    //     Profile::needs_sampler_lod_bias
+                                   // 14: StageSpecialization resource mask grows to 192 bits,
+                                   // 15: Info::image_tables and specialization bounds grow
+                                   // 16: StageSpecialization resource mask grows to 576 bits
 constexpr char kCacheId[] = GCN_BUILD_ID "-f" GCN_SHADER_CACHE_FORMAT;
 
 // Tripwires: a new member in one of these types must be added to Write()/Read() below.
-static_assert(sizeof(InfoPersistent) == 8920, "update gcn_shader_cache.cpp for InfoPersistent");
-static_assert(sizeof(Info) == 9352, "update gcn_shader_cache.cpp for Info");
-static_assert(sizeof(StageSpecialization) == 1600, "update gcn_shader_cache.cpp for StageSpecialization");
-static_assert(sizeof(gcn_shader) == 11520, "update gcn_shader_cache.cpp for gcn_shader");
+static_assert(sizeof(InfoPersistent) == 8952, "update gcn_shader_cache.cpp for InfoPersistent");
+static_assert(sizeof(Info) == 9384, "update gcn_shader_cache.cpp for Info");
+static_assert(sizeof(StageSpecialization) == 1656, "update gcn_shader_cache.cpp for StageSpecialization");
+static_assert(sizeof(gcn_shader) == 11608, "update gcn_shader_cache.cpp for gcn_shader");
 static_assert(std::is_trivially_copyable_v<RuntimeInfo>);
 static_assert(std::is_trivially_copyable_v<Profile>);
 static_assert(StageSpecialization::MaxStageResources % 64 == 0);
+static_assert(StageSpecialization::MaxStageResources <= GCN_STAGE_RESOURCE_MASK_WORDS * 64);
 
 struct Writer {
     std::vector<u8> buf;
@@ -280,7 +284,7 @@ void ReadInfo(Reader& r, Info& info) {
     r.Pod(info.uses_dma);
     r.Pod(info.uses_guest_memory);
     r.Pod(info.null_image_reads);
-    r.Seq(info.image_tables, info.image_tables.capacity());
+    r.Seq(info.image_tables, MaxImageTables);
     r.Pod(info.zeroed_write_lanes);
     r.Pod(info.unpredicated_wave_regions);
     r.Pod(info.per_subgroup_lane_ops);
@@ -361,7 +365,7 @@ void ReadSpec(Reader& r, StageSpecialization& spec) {
     r.Seq(spec.images, NUM_IMAGES);
     r.Seq(spec.fmasks, NUM_FMASKS);
     r.Seq(spec.samplers, NUM_SAMPLERS);
-    r.Seq(spec.image_tables, 8 * 3);
+    r.Seq(spec.image_tables, MaxImageTables * MaxImageTableBounds);
     r.Pod(spec.start);
 }
 

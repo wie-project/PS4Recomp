@@ -61,15 +61,16 @@ struct Bindings {
     uint32_t first_free_buffer = 0;
     uint32_t num_textures = 0;
     uint32_t num_samplers = 0;
-    // Storage buffers moved into the set 0 argument buffer (only when the discrete slots would
-    // exceed gcn_msl_options.max_buffer_slots): SPIR-V binding -> [[id(n)]] entry index.
+    // Storage buffers (only when the discrete slots would exceed
+    // gcn_msl_options.max_buffer_slots) and sampled images (only past Metal's 128 texture slots)
+    // moved into the set 0 argument buffer: SPIR-V binding -> [[id(n)]] entry index.
     std::map<uint32_t, uint32_t> arg_entries;
     int32_t argument_buffer = -1; // [[buffer(n)]] of the argument buffer, -1 if none
     uint32_t num_arg_entries = 0;
 };
 
 // arg_candidates: SPIR-V bindings of storage buffers that may be reached through an argument
-// buffer (guest memory buffers). nullptr disables the argument buffer fallback.
+// buffer (guest memory buffers), as may sampled images. nullptr disables the argument buffer fallback.
 bool Convert(const std::vector<uint32_t>& spirv, const gcn_msl_options& opt, std::string& out,
              std::string& err, Bindings* bindings,
              const std::vector<uint32_t>* arg_candidates = nullptr,

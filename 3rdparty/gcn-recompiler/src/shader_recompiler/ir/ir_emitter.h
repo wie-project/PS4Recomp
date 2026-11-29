@@ -393,7 +393,7 @@ public:
 
     [[nodiscard]] Value ImageSampleExplicitLod(const Value& handle, const Value& body,
                                                const F32& lod, const Value& offset,
-                                               TextureInstInfo info);
+                                               TextureInstInfo info, const U1& cond = {});
 
     [[nodiscard]] Value ImageSampleDrefImplicitLod(const Value& handle, const Value& body,
                                                    const F32& dref, const F32& bias,
@@ -401,23 +401,27 @@ public:
 
     [[nodiscard]] Value ImageSampleDrefExplicitLod(const Value& handle, const Value& body,
                                                    const F32& dref, const F32& lod,
-                                                   const Value& offset, TextureInstInfo info);
+                                                   const Value& offset, TextureInstInfo info,
+                                                   const U1& cond = {});
 
     [[nodiscard]] Value ImageQueryDimension(const Value& handle, const U32& lod,
-                                            const U1& skip_mips, TextureInstInfo info);
+                                            const U1& skip_mips, TextureInstInfo info,
+                                            const U1& cond = {});
 
     [[nodiscard]] Value ImageQueryLod(const Value& handle, const Value& coords,
                                       TextureInstInfo info);
     [[nodiscard]] Value ImageGather(const Value& handle, const Value& coords, const Value& offset,
-                                    TextureInstInfo info);
+                                    TextureInstInfo info, const U1& cond = {});
     [[nodiscard]] Value ImageGatherDref(const Value& handle, const Value& coords,
-                                        const Value& offset, const F32& dref, TextureInstInfo info);
+                                        const Value& offset, const F32& dref, TextureInstInfo info,
+                                        const U1& cond = {});
     [[nodiscard]] Value ImageGradient(const Value& handle, const Value& coords,
                                       const Value& derivatives_dx, const Value& derivatives_dy,
                                       const Value& offset, const F32& lod_clamp,
                                       TextureInstInfo info);
     [[nodiscard]] Value ImageRead(const Value& handle, const Value& coords, const U32& lod,
-                                  const U32& multisampling, TextureInstInfo info);
+                                  const U32& multisampling, TextureInstInfo info,
+                                  const U1& cond = {});
     void ImageWrite(const Value& handle, const Value& coords, const U32& lod,
                     const U32& multisampling, const Value& color, TextureInstInfo info);
 

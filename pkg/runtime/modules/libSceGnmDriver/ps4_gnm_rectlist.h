@@ -12,6 +12,7 @@
 #import <Metal/Metal.h>
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -49,15 +50,31 @@ struct Geometry {
     MTLIndexType index_type = MTLIndexTypeUInt16;
 };
 
+// What rect_list_prep (ps4_gnm_util_passes) writes for an indirect draw.
+struct IndirectRecord {
+    uint32_t capture[4]; // MTLDrawPrimitivesIndirectArguments of draw 1
+    uint32_t expand[4];  // and of draw 2
+    uint32_t params[4];  // [0] per_instance, [1] sequential = 1
+};
+struct IndirectParams {
+    uint32_t flags; // 1: start vertex from the record, 2: start instance from it
+    uint32_t vertex_start, base_instance; // otherwise
+    uint32_t max_vertices;                // the capture buffer's room
+};
+
 // Buffers of the two draws.
 struct Buffers {
     id<MTLBuffer> vertices; // per_instance * instances * vertex_stride bytes, written by draw 1
     NSUInteger vertices_off;
     id<MTLBuffer> slots;    // uint32 per vertex of the draw (BuildSlots)
     NSUInteger slots_off;
-    id<MTLBuffer> params;   // uint32 per_instance (BuildSlots' result)
+    id<MTLBuffer> params;   // uint32 per_instance (BuildSlots' result), uint32 sequential
     NSUInteger params_off;
     uint32_t capture_slot, params_slot; // gcn_rectlist_msl capture_buffer / params_buffer
+    // Indirect draw (rect_list_prep): the argument records of both draws and the params written by
+    // the GPU. nil: a draw whose Geometry the CPU knows.
+    id<MTLBuffer> args = nil;
+    NSUInteger args_off = 0;
 };
 
 // Encodes both draws on the backend's open render encoder. Before the call the caller has bound
@@ -86,6 +103,13 @@ inline void Encode(ps4gnm::GnmBackend& be, id<MTLRenderPipelineState> capture, i
     } else {
         d.vertex_start = g.vertex_start;
     }
+    if (b.args) {
+        // every indirect draw captures into the same buffer: after the expansion that read it last
+        be.Barrier(kGnmStageVertex, kGnmStageVertex, kGnmScopeBuffers);
+        d.kind = GnmDrawKind::Indirect;
+        d.indirect_buffer = b.args;
+        d.indirect_offset = b.args_off + offsetof(IndirectRecord, capture);
+    }
     be.Draw(d);
     // The expansion's vertex shader reads what the capture's vertex shader wrote.
     be.Barrier(kGnmStageVertex, kGnmStageVertex, kGnmScopeBuffers);
@@ -97,6 +121,11 @@ inline void Encode(ps4gnm::GnmBackend& be, id<MTLRenderPipelineState> capture, i
     e.count = g.count / 3 * 6;
     e.instances = g.instances;
     e.base_instance = g.base_instance;
+    if (b.args) {
+        e.kind = GnmDrawKind::Indirect;
+        e.indirect_buffer = b.args;
+        e.indirect_offset = b.args_off + offsetof(IndirectRecord, expand);
+    }
     be.Draw(e);
 }
 

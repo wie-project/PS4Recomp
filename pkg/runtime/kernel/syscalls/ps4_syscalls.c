@@ -353,6 +353,29 @@ void shim_read(GuestContext *ctx) {
   SHIM_RETURN();
 }
 
+// Vectored read that honours virtual (PAK/DATX) descriptors, which the host
+// readv/preadv cannot serve. offset < 0 means "use the current position".
+static ssize_t vfs_readv_common(int fd, const struct iovec *iov, int iovcnt,
+                                off_t offset) {
+  if (!ps4_vfs_is_virtual_fd(fd)) {
+    return offset < 0 ? readv(fd, iov, iovcnt) : preadv(fd, iov, iovcnt, offset);
+  }
+  ssize_t total = 0;
+  for (int i = 0; i < iovcnt; i++) {
+    if (iov[i].iov_len == 0)
+      continue;
+    ssize_t n = offset < 0 ? ps4_vfs_read(fd, iov[i].iov_base, iov[i].iov_len)
+                           : ps4_vfs_pread(fd, iov[i].iov_base, iov[i].iov_len,
+                                           offset + total);
+    if (n < 0)
+      return total > 0 ? total : -1;
+    total += n;
+    if ((size_t)n < iov[i].iov_len)
+      break;
+  }
+  return total;
+}
+
 // readv
 void shim_readv(GuestContext *ctx) {
   int fd = (int)ctx->rdi;
@@ -374,7 +397,7 @@ void shim_readv(GuestContext *ctx) {
     host_iov[i].iov_len = (size_t)guest_iov[i].iov_len;
   }
 
-  ssize_t ret = readv(fd, host_iov, iovcnt);
+  ssize_t ret = vfs_readv_common(fd, host_iov, iovcnt, -1);
   if (ret < 0) {
     set_guest_errno(ctx, errno);
   }
@@ -426,7 +449,7 @@ void shim_sceKernelReadv(GuestContext *ctx) {
     host_iov[i].iov_len = (size_t)guest_iov[i].iov_len;
   }
 
-  ssize_t ret = readv(fd, host_iov, iovcnt);
+  ssize_t ret = vfs_readv_common(fd, host_iov, iovcnt, -1);
   if (ret < 0) {
     int err = errno;
     set_guest_errno(ctx, err);
@@ -481,7 +504,7 @@ void shim_sceKernelPreadv(GuestContext *ctx) {
   }
 
   ssize_t ret;
-  PS4_HITCH_TIMED(PS4_HITCH_IO, ret = preadv(fd, host_iov, iovcnt, offset));
+  PS4_HITCH_TIMED(PS4_HITCH_IO, ret = vfs_readv_common(fd, host_iov, iovcnt, offset));
   if (ret < 0) {
     int err = errno;
     set_guest_errno(ctx, err);

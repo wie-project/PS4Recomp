@@ -31,6 +31,7 @@
 
 #define APP_PATH_LEN 1024
 #define SERVICE_ID_LEN 64
+#define SFO_APP_TYPE_PAID_STANDALONE_FULL 1
 
 // shadPS4 ORBIS_LICENSE_INFO_ENTITLEMENT_KEY_OFFSET and ORBIS_LICENSE_DAT_ENTITLEMENT_KEY_OFFSET
 // (offsetof(RIFData, encrypted_secret) + RIF_SECRET_ENTITLEMENT_KEY_OFFSET).
@@ -403,6 +404,24 @@ int32_t sceAppContentAppParamGetInt(int32_t paramId, int32_t *value) {
     }
 }
 
+int32_t sceAppContentGetGameTrialsFlag(int32_t *flag) {
+    if (!s_initialized) {
+        return ORBIS_APP_CONTENT_ERROR_NOT_INITIALIZED;
+    }
+    if (!flag) {
+        return ORBIS_APP_CONTENT_ERROR_PARAMETER;
+    }
+
+    // The local launcher can identify a standalone full package from its SFO.
+    // Upgradeable packages require entitlement information from the launcher.
+    int32_t app_type;
+    if (!ps4_sfo_get_int(&g_app_sfo, "APP_TYPE", &app_type) || app_type != SFO_APP_TYPE_PAID_STANDALONE_FULL) {
+        return ORBIS_APP_CONTENT_ERROR_NOT_FOUND;
+    }
+    *flag = 0;
+    return 0;
+}
+
 int32_t sceAppContentTemporaryDataMount2(uint32_t option, OrbisAppContentMountPoint *mountPoint) {
     if (!s_initialized) {
         return ORBIS_APP_CONTENT_ERROR_NOT_INITIALIZED;
@@ -610,6 +629,10 @@ void shim_sceAppContentInitialize(GuestContext *ctx) {
 
 void shim_sceAppContentAppParamGetInt(GuestContext *ctx) {
     RET(sceAppContentAppParamGetInt((int32_t)ctx->rdi, guest_ptr(ctx, ctx->rsi)));
+}
+
+void shim_sceAppContentGetGameTrialsFlag(GuestContext *ctx) {
+    RET(sceAppContentGetGameTrialsFlag(guest_ptr(ctx, ctx->rdi)));
 }
 
 void shim_sceAppContentTemporaryDataMount(GuestContext *ctx) {

@@ -105,6 +105,50 @@ static void CheckRangeInvalidation(id<MTLDevice> device, id<MTLCommandQueue> que
     Check(cache.stats.invalidations == 3, "cleared textures must not remain indexed");
 }
 
+static void CheckSubmissionRefresh(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+    using namespace ps4gnm;
+    std::vector<uint8_t> memory(1 << 20, 0);
+    TextureCache cache(device, queue, memory.data(), memory.size());
+    ImageDesc image;
+    image.valid = true; image.address = 65536;
+    image.width = image.height = image.pitch = 64;
+    image.tile_mode = TileMode::Thin1DThin;
+    image.type = ImageType::Color2D; image.mtl_texture_type = MTLTextureType2D;
+    image.dfmt = DataFormat::Format8_8_8_8; image.nfmt = NumberFormat::Unorm;
+    image.pixel = GetPixelFormat(image.dfmt, image.nfmt);
+    Check(cache.GetTexture(image), "sampled texture missing");
+    for (unsigned i = 0; i < 1100; ++i) {
+        cache.InvalidateRange(0, memory.size(), false, ~0ull);
+        Check(cache.GetTexture(image), "sampled texture missing after submission");
+    }
+    std::fill(memory.begin() + image.address, memory.end(), 0x7a);
+    cache.InvalidateRange(0, memory.size(), false, ~0ull);
+    id<MTLTexture> tex = cache.GetTexture(image);
+    uint8_t pixel[4] = {};
+    [tex getBytes:pixel bytesPerRow:4 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
+    Check(pixel[0] == 0x7a && pixel[1] == 0x7a && pixel[2] == 0x7a && pixel[3] == 0x7a,
+          "CPU texture change was missed at submission");
+
+    // A write between the samples of a large surface is found by the page hashes, within
+    // pages * 32 submissions: 256x256x4 bytes are 64 pages.
+    image.address = 131072;
+    image.width = image.height = image.pitch = 256;
+    std::fill(memory.begin() + image.address, memory.begin() + image.address + 262144, 1);
+    tex = cache.GetTexture(image);
+    Check(tex, "large sampled texture missing");
+    memory[image.address + 2000] = 0x7b; // 64 probes of 64 bytes, 4160 bytes apart: none here
+    bool found = false;
+    unsigned submissions = 0;
+    for (; submissions < 64 * 32 && !found; ++submissions) {
+        cache.InvalidateRange(0, memory.size(), false, ~0ull);
+        tex = cache.GetTexture(image);
+        std::vector<uint8_t> px(262144);
+        [tex getBytes:px.data() bytesPerRow:1024 fromRegion:MTLRegionMake2D(0, 0, 256, 256) mipmapLevel:0];
+        found = std::find(px.begin(), px.end(), 0x7b) != px.end();
+    }
+    Check(found, "a CPU write between the digest's samples was never found");
+}
+
 int main() {
     @autoreleasepool {
         using namespace ps4gnm;
@@ -166,6 +210,7 @@ int main() {
         }
         CheckMipsAndSlices(device, queue);
         CheckRangeInvalidation(device, queue);
+        CheckSubmissionRefresh(device, queue);
         printf("sampled texture CPU updates reached GPU readers (%.3f ms uploading)\n", upload_ms);
     }
 }

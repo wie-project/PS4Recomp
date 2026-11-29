@@ -304,9 +304,17 @@ void EmitSetAttribute(EmitContext& ctx, IR::Attribute attr, Id value, u32 elemen
     case IR::Attribute::ClipDistance:
         return op_store(
             ctx.OpAccessChain(ctx.output_f32, ctx.clip_distances, ctx.ConstU32(element)));
-    case IR::Attribute::CullDistance:
-        return op_store(
-            ctx.OpAccessChain(ctx.output_f32, ctx.cull_distances, ctx.ConstU32(element)));
+    case IR::Attribute::CullDistance: {
+        // -2^-60 or 1: with all vertices negative the primitive is clipped away, with any other mix
+        // the clipped part is far below rasterizer precision, so the whole primitive stays.
+        const Id outside{ctx.OpFOrdLessThan(ctx.U1[1], value, ctx.f32_zero_value)};
+        const Id distance{
+            ctx.OpSelect(ctx.F32[1], outside, ctx.ConstF32(-0x1p-60f), ctx.ConstF32(1.0f))};
+        ctx.OpStore(ctx.OpAccessChain(ctx.output_f32, ctx.clip_distances,
+                                      ctx.ConstU32(ctx.cull_distance_slots[element])),
+                    distance);
+        return;
+    }
     case IR::Attribute::PointSize:
         return op_store(ctx.output_point_size);
     case IR::Attribute::RenderTargetIndex:

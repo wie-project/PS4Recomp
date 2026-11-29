@@ -20,6 +20,7 @@ struct GnmUtil {
     id<MTLComputePipelineState> detile = nil;     // detile_gather
     id<MTLComputePipelineState> quad_prep = nil;    // quad_list_prep (indirect quad-list draws)
     id<MTLComputePipelineState> quad_indices = nil; // quad_list_indices (their indexed conversion)
+    id<MTLComputePipelineState> rect_prep = nil;    // rect_list_prep (indirect RectList draws)
     id<MTLComputePipelineState> args_patch = nil;   // indirect_args_patch (record offsets)
     id<MTLComputePipelineState> mip_copy = nil;     // mip_level_copy (MipChainFor between dispatches)
 };

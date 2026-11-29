@@ -85,6 +85,7 @@ typedef struct OrbisAppContentGetEntitlementKey {
 int32_t sceAppContentInitialize(const OrbisAppContentInitParam *initParam, OrbisAppContentBootParam *bootParam,
                                 uint32_t sdk_version);
 int32_t sceAppContentAppParamGetInt(int32_t paramId, int32_t *value);
+int32_t sceAppContentGetGameTrialsFlag(int32_t *flag);
 
 int32_t sceAppContentTemporaryDataMount(OrbisAppContentMountPoint *mountPoint);
 int32_t sceAppContentTemporaryDataMount2(uint32_t option, OrbisAppContentMountPoint *mountPoint);
@@ -102,6 +103,7 @@ int32_t sceAppContentAddcontUnmount(const OrbisAppContentMountPoint *mount_point
 // Guest ABI shims (the functions shadPS4 stubs are PS4_HLE_STUB shims in ps4_app_content.c).
 void shim_sceAppContentInitialize(GuestContext *ctx);
 void shim_sceAppContentAppParamGetInt(GuestContext *ctx);
+void shim_sceAppContentGetGameTrialsFlag(GuestContext *ctx);
 void shim_sceAppContentTemporaryDataMount(GuestContext *ctx);
 void shim_sceAppContentTemporaryDataMount2(GuestContext *ctx);
 void shim_sceAppContentTemporaryDataUnmount(GuestContext *ctx);

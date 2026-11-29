@@ -62,9 +62,10 @@ struct GeometryInfo {
     GsOutputPrimitive output{GsOutputPrimitive::TriangleStrip};
     u32 max_vertices{};
     std::vector<GeometryVarying> varyings; ///< sorted by location
-    /// Bytes of one vertex record: 16 (position) + 16 per varying.
+    bool layer{}; ///< writes the render target index: one more record slot, after the varyings
+    /// Bytes of one vertex record: 16 (position) + 16 per varying and for the layer.
     u32 RecordStride() const {
-        return 16 + 16 * static_cast<u32>(varyings.size());
+        return 16 + 16 * static_cast<u32>(varyings.size() + (layer ? 1 : 0));
     }
     /// Index slots per primitive (a vertex or a restart each).
     u32 IndexSlots() const {
@@ -109,6 +110,7 @@ GeometryRewrite RewriteGeometryShader(std::span<const u32> spirv, const Geometry
 
 /// MSL source of the vertex function that reads record `[[vertex_id]]` from `[[buffer(0)]]` and
 /// returns the position and each location in `fs_inputs` (empty on an unsupported input type).
+/// With info.layer it also returns [[render_target_array_index]].
 /// Both `main0` and `bb_gs_pass` entry points are emitted in the returned library source.
 std::string PassThroughSource(const GeometryInfo& info, std::span<const StageInput> fs_inputs,
                               bool clip_minus_w_to_w, std::string& error);

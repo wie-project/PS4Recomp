@@ -36,16 +36,47 @@ Metal3Backend::~Metal3Backend() {
 
 std::unique_ptr<GnmBackend> MakeMetal3Backend() { return std::make_unique<Metal3Backend>(); }
 
+// A queue whose command buffers deliver the shaders' os_log messages (the loop budget,
+// ps4_gnm_loop_budget.h): each message printed once.
+// shortcut: Metal 3 only (the Metal 4 backend sets no log state), add it there when it is the default.
+static id<MTLCommandQueue> NewLoggingQueue(id<MTLDevice> dev) {
+    if (@available(macOS 15.0, *)) {
+        static id<MTLLogState> logs;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            NSError* e = nil;
+            logs = [dev newLogStateWithDescriptor:[MTLLogStateDescriptor new] error:&e];
+            if (!logs) {
+                fprintf(stderr, "[gnm-draw] no shader log: %s\n", e.localizedDescription.UTF8String);
+                return;
+            }
+            NSMutableSet<NSString*>* seen = [NSMutableSet new];
+            [logs addLogHandler:^(NSString*, NSString*, MTLLogLevel, NSString* message) {
+                @synchronized(seen) {
+                    if ([seen containsObject:message]) return;
+                    [seen addObject:message];
+                }
+                fprintf(stderr, "[gnm-draw] %s\n", message.UTF8String);
+            }];
+        });
+        MTLCommandQueueDescriptor* d = [MTLCommandQueueDescriptor new];
+        d.maxCommandBufferCount = kGnmMaxCommandBuffers;
+        d.logState = logs;
+        return [dev newCommandQueueWithDescriptor:d];
+    }
+    return [dev newCommandQueueWithMaxCommandBufferCount:kGnmMaxCommandBuffers];
+}
+
 // Init: S.queue = [S.dev newCommandQueueWithMaxCommandBufferCount:kMaxCommandBuffers]; label "gnm"
 bool Metal3Backend::Init(id<MTLDevice> dev, std::string* why) {
     dev_ = dev;
-    queue_ = [dev newCommandQueueWithMaxCommandBufferCount:kGnmMaxCommandBuffers];
+    queue_ = NewLoggingQueue(dev);
     if (!queue_) {
         if (why) *why = "newCommandQueueWithMaxCommandBufferCount failed";
         return false;
     }
     queue_.label = @"gnm";
-    async_queue_ = [dev newCommandQueueWithMaxCommandBufferCount:kGnmMaxCommandBuffers];
+    async_queue_ = NewLoggingQueue(dev);
     if (!async_queue_) {
         if (why) *why = "newCommandQueueWithMaxCommandBufferCount failed (asynchronous compute queue)";
         return false;
@@ -197,6 +228,7 @@ bool Metal3Backend::BeginRender(const GnmPassDesc& d) {
         if (d.stencil.load == GnmLoad::Clear) rp.stencilAttachment.clearStencil = d.clear_stencil;
         rp.stencilAttachment.storeAction = StoreOf(d.stencil.store);
     }
+    rp.renderTargetArrayLength = d.array_length;
     if (d.width) rp.renderTargetWidth = d.width;
     if (d.height) rp.renderTargetHeight = d.height;
     if (d.default_samples) rp.defaultRasterSampleCount = d.default_samples;
@@ -340,10 +372,11 @@ void Metal3Backend::CopyTextureRegion(id<MTLTexture> src, uint32_t src_slice, ui
                       toTexture:dst destinationSlice:dst_slice destinationLevel:dst_level destinationOrigin:dst_origin];
 }
 
-void Metal3Backend::CopyTextureToBuffer(id<MTLTexture> src, MTLSize size, id<MTLBuffer> dst, uint64_t row_bytes) {
+void Metal3Backend::CopyTextureToBuffer(id<MTLTexture> src, MTLSize size, id<MTLBuffer> dst, uint64_t row_bytes,
+                                        uint64_t dst_off, uint32_t src_slice) {
     BeforeCommand();
-    [Cur().blit copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-                   sourceSize:size toBuffer:dst destinationOffset:0 destinationBytesPerRow:row_bytes
+    [Cur().blit copyFromTexture:src sourceSlice:src_slice sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:size toBuffer:dst destinationOffset:dst_off destinationBytesPerRow:row_bytes
      destinationBytesPerImage:0];
 }
 
@@ -393,7 +426,7 @@ void Metal3Backend::OpSampler(GnmBackend* b, GnmStage st, uint32_t slot, __unsaf
     else if (st == GnmStage::Fragment) [x.renc setFragmentSamplerState:s atIndex:slot];
     else [x.cenc setSamplerState:s atIndex:slot];
 }
-void Metal3Backend::OpUse(GnmBackend* b, GnmStage st, __unsafe_unretained id<MTLBuffer> buf, bool written) {
+void Metal3Backend::OpUse(GnmBackend* b, GnmStage st, __unsafe_unretained id<MTLResource> buf, bool written) {
     TargetState& x = static_cast<Metal3Backend*>(b)->Cur();
     const MTLResourceUsage u = written ? (MTLResourceUsageRead | MTLResourceUsageWrite) : MTLResourceUsageRead;
     if (st == GnmStage::Compute) [x.cenc useResource:buf usage:u];

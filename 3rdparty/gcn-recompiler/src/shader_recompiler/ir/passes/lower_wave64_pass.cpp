@@ -166,7 +166,11 @@ static bool ReachesAny(const IR::Value& value, const std::unordered_set<const IR
         }
         for (size_t i = 0; i < inst->NumArgs(); ++i) {
             const IR::Value arg = inst->Arg(i);
-            if (!arg.IsImmediate() && visited.insert(arg.Inst()).second) {
+            // a boolean carries no lane layout: a mask only reaches the value through integers
+            // (following conditions kept the lane reads of a waterfall per subgroup, which never
+            // ends for lanes 32-63)
+            if (!arg.IsImmediate() && arg.Type() != IR::Type::U1 &&
+                visited.insert(arg.Inst()).second) {
                 pending.push_back(arg.Inst());
             }
         }

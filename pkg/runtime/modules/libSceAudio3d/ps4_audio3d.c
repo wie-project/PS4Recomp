@@ -176,6 +176,7 @@ typedef struct {
   int32_t out_handle; // -1 until the first push
   A3dAssoc assoc[A3D_MAX_ASSOC];
   uint32_t pushing; // threads inside a submission with the lock released
+  uint32_t unsent;  // mixed grains a push handed over that AudioOut had no room for yet
   // statistics (PS4_AUDIO_LOG)
   uint64_t pushes, grains_out;
   Ps4Audio3dLevels lv;      // cumulative, see ps4_audio3d.h
@@ -550,6 +551,8 @@ int32_t ps4_audio3d_port_get_attributes_supported(uint32_t port_id, uint32_t *ca
   return 0;
 }
 
+static int32_t port_submit_locked(A3dPort *p, uint32_t blocking, uint32_t hold);
+
 int32_t ps4_audio3d_port_get_queue_level(uint32_t port_id, uint32_t *level, uint32_t *available) {
   if (!level && !available) return PS4_AUDIO3D_ERROR_INVALID_PARAMETER;
   pthread_mutex_lock(&g_lock);
@@ -557,6 +560,15 @@ int32_t ps4_audio3d_port_get_queue_level(uint32_t port_id, uint32_t *level, uint
   if (!p) {
     pthread_mutex_unlock(&g_lock);
     return PS4_AUDIO3D_ERROR_INVALID_PORT;
+  }
+  // Pushed grains play out on the console without further calls. Titles poll the level until
+  // there is room before they push again, so hand over what AudioOut takes by now.
+  if (p->unsent && !p->pushing) {
+    int32_t r = port_submit_locked(p, PS4_AUDIO3D_BLOCKING_ASYNC, p->mix_count - p->unsent);
+    if (r == PS4_AUDIO3D_ERROR_INVALID_PORT) {
+      pthread_mutex_unlock(&g_lock);
+      return r;
+    }
   }
   if (level) *level = p->mix_count;
   if (available) *available = p->queue_depth - p->mix_count;
@@ -663,7 +675,8 @@ static void *scratch(size_t bytes) {
 
 // Lock held on entry and exit; releases it around each blocking AudioOut
 // submission. Submits the associated AudioOut grains, then the mixed grains.
-static int32_t port_submit_locked(A3dPort *p, uint32_t blocking) {
+// Submits queued grains, leaving the newest `hold` mixed grains (not pushed yet) in the queue.
+static int32_t port_submit_locked(A3dPort *p, uint32_t blocking, uint32_t hold) {
   const uint32_t gen = p->gen;
   if (p->out_handle < 0) {
     int32_t h = ps4_audioout_port_open(0xFF, PS4_AUDIO_OUT_PORT_AUDIO3D, 0, p->granularity, 48000,
@@ -697,7 +710,7 @@ static int32_t port_submit_locked(A3dPort *p, uint32_t blocking) {
       }
     }
   }
-  while (r >= 0 && p->open && p->gen == gen && p->mix_count > 0) {
+  while (r >= 0 && p->open && p->gen == gen && p->mix_count > hold) {
     int32_t h = p->out_handle;
     if (!sync && ps4_audioout_port_writable(h) <= 0) break;
     size_t bytes = grain_floats(p) * sizeof(float);
@@ -710,6 +723,7 @@ static int32_t port_submit_locked(A3dPort *p, uint32_t blocking) {
     p->mix_read = (p->mix_read + 1) % p->queue_depth;
     p->mix_count--;
     p->grains_out++;
+    if (p->unsent) p->unsent--;
     pthread_mutex_unlock(&g_lock);
     int32_t o = ps4_audioout_port_output(h, buf);
     pthread_mutex_lock(&g_lock);
@@ -737,7 +751,7 @@ int32_t ps4_audio3d_port_advance(uint32_t port_id) {
     port_mix_grain(p);
     port_stats_maybe_log(port_id, p);
     if (p->buffer_mode == PS4_AUDIO3D_BUFFER_ADVANCE_NO_PUSH) {
-      r = port_submit_locked(p, PS4_AUDIO3D_BLOCKING_SYNC);
+      r = port_submit_locked(p, PS4_AUDIO3D_BLOCKING_SYNC, 0);
     }
   }
   pthread_mutex_unlock(&g_lock);
@@ -755,7 +769,8 @@ int32_t ps4_audio3d_port_push(uint32_t port_id, uint32_t blocking) {
     r = PS4_AUDIO3D_ERROR_NOT_SUPPORTED;
   } else {
     p->pushes++;
-    r = port_submit_locked(p, blocking);
+    p->unsent = p->mix_count;
+    r = port_submit_locked(p, blocking, 0);
   }
   pthread_mutex_unlock(&g_lock);
   return r;
@@ -781,7 +796,7 @@ int32_t ps4_audio3d_port_flush(uint32_t port_id) {
     if (pending) port_mix_grain(p);
   }
   const uint32_t gen = p->gen;
-  int32_t r = port_submit_locked(p, PS4_AUDIO3D_BLOCKING_SYNC);
+  int32_t r = port_submit_locked(p, PS4_AUDIO3D_BLOCKING_SYNC, 0);
   int32_t handles[A3D_MAX_ASSOC];
   uint32_t n = 0;
   if (r == 0) {

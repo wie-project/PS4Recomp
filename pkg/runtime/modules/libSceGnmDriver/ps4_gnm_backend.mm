@@ -36,7 +36,7 @@ void GnmUnsetBindTexture(GnmBackend* be, GnmStage, uint32_t, __unsafe_unretained
 void GnmUnsetBindSampler(GnmBackend* be, GnmStage, uint32_t, __unsafe_unretained id<MTLSamplerState>) {
     UnsetBindOp(be, "sampler");
 }
-void GnmUnsetBindUse(GnmBackend* be, GnmStage, __unsafe_unretained id<MTLBuffer>, bool) { UnsetBindOp(be, "use"); }
+void GnmUnsetBindUse(GnmBackend* be, GnmStage, __unsafe_unretained id<MTLResource>, bool) { UnsetBindOp(be, "use"); }
 
 static std::string Missing(uint32_t caps) {
     std::string s;

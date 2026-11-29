@@ -8,7 +8,7 @@
 #include <bit>
 #include <span>
 #include <vector>
-#include <boost/container/static_vector.hpp>
+#include <boost/container/small_vector.hpp>
 #include "common/assert.h"
 #include "common/types.h"
 #include "compat/guest_memory.h"
@@ -48,13 +48,22 @@ enum class ImageTableKind : u8 {
     Indexed, // the index is read from a record of a bounded buffer: one entry per distinct index
              // its records hold, and index 0 (what an index read past that buffer returns)
     Loop,    // the index is a loop counter 0, 1, ... N - 1, N read from the flattened user data
-    BitScan, // the index is a bit position from FindILsb32, bounded by a bitmask or at most MaxImageTableEntries
+    BitScan, // the index is a bit position from FindILsb32, bounded by a bitmask or 32 bits
+    ScalarIndex, // one index loaded from a scalar float constant and converted by the SRT program
+    Runs,        // contiguous runs of identical T# entries across the full table buffer
 };
 
 // Entries bound per table at most (the discrete form: one sample per entry, then a select)
 constexpr u32 MaxImageTableEntries = SrtMaxTableIndices;
+// A bound with more entries is taken only when every bound of the table has more.
+constexpr u32 PreferredImageTableEntries = 64;
+constexpr u32 MaxImageTableBounds = 3;
+// Each valid lowered table consumes at least one of the stage's image slots.
+constexpr u32 MaxImageTables = 128;
 // Records of an index buffer the SRT program scans for an Indexed table at most
 constexpr u32 MaxImageTableIndexRecords = 4096;
+// Slots of a table buffer the SRT program scans for contiguous descriptor runs at most
+constexpr u32 MaxImageTableRunRecords = 8192;
 
 // How many entries of a table a draw reaches, from the draw's flattened user data.
 struct ImageTableBound {
@@ -65,8 +74,9 @@ struct ImageTableBound {
     u32 size_imm{};
     u32 first_dw{};
     u32 stride_dw{};
-    // Loop: N = flat[count_dw], compared with the counter as `compare`. Indexed: flat[count_dw]
-    // is the number of distinct indices (SrtOp::CollectIndices, ~0u: too many records)
+    // Loop: N = flat[count_dw], compared with the counter as `compare`. Indexed / Runs: flat[count_dw]
+    // is the number of distinct entries/runs (~0u: too many records). ScalarIndex:
+    // flat[count_dw] is the single index loaded and converted by the SRT program.
     SharpLocation count_dw{};
     LoopCompare compare{};
 
@@ -74,20 +84,23 @@ struct ImageTableBound {
         if (kind == ImageTableKind::Loop) {
             return DynamicLoopEntries(flat[count_dw], compare);
         }
-        if (kind == ImageTableKind::Indexed) {
+        if (kind == ImageTableKind::Indexed || kind == ImageTableKind::Runs) {
             return flat[count_dw];
+        }
+        if (kind == ImageTableKind::ScalarIndex) {
+            return 1;
         }
         if (kind == ImageTableKind::BitScan) {
             if (count_dw != UNKNOWN_LOCATION) {
                 const u32 mask = flat[count_dw];
                 if (mask == 0) {
-                    return 0;
+                    return 32;
                 }
                 const u32 max_bit = 31 - std::countl_zero(mask);
-                const u32 limit = size_imm ? size_imm : MaxImageTableEntries;
+                const u32 limit = size_imm ? size_imm : 32;
                 return std::min(u64(max_bit + 1), u64(limit));
             }
-            return size_imm ? size_imm : MaxImageTableEntries;
+            return size_imm ? size_imm : 32;
         }
         const u64 size = SrtBufferBytes(flat + vs, size_imm);
         const u64 first_end = (u64(first_dw) + 1) * 4;
@@ -95,12 +108,13 @@ struct ImageTableBound {
     }
 };
 
-// Bucket of a table's entry count in the specialization: 1, 2, 4, 8 entries, or more
+// Specialize on the exact reachable count, with one separate bucket for unsupported overflow.
 inline u8 ImageTableBucket(u64 entries) {
-    return entries <= 1 ? 0 : entries <= 2 ? 1 : entries <= 4 ? 2 : entries <= 8 ? 3 : 4;
+    return entries <= MaxImageTableEntries ? static_cast<u8>(entries == 0 ? 0 : entries - 1)
+                                           : static_cast<u8>(MaxImageTableEntries);
 }
 inline u32 ImageTableBucketEntries(u8 bucket) {
-    return 1u << bucket;
+    return bucket < MaxImageTableEntries ? u32(bucket) + 1 : MaxImageTableEntries + 1;
 }
 
 struct ImageTableResource {
@@ -114,9 +128,24 @@ struct ImageTableResource {
     u32 reached{};         // entries the compiling draw reaches (`kind`'s bound)
     u32 num_sites{};       // image instructions reading the table
     u32 num_bounds{};
-    std::array<ImageTableBound, 3> bounds{}; // every bound the table's form allows
+    std::array<ImageTableBound, MaxImageTableBounds> bounds{}; // every bound the table's form allows
+
+    bool SameTable(const ImageTableResource& o) const {
+        return kind == o.kind && table_buffer == o.table_buffer && first_dw == o.first_dw &&
+               stride_dw == o.stride_dw && num_dwords == o.num_dwords &&
+               index_buffer == o.index_buffer;
+    }
 };
-using ImageTableList = boost::container::static_vector<ImageTableResource, 8>;
+using ImageTableList = boost::container::small_vector<ImageTableResource, 8>;
+
+// The kinds whose entries past a draw's count are unused (no offset selects them), so that a table
+// may have more entries than the draw it is made for reaches.
+constexpr bool PoolsTableCapacity(ImageTableKind kind) {
+    return kind == ImageTableKind::Indexed || kind == ImageTableKind::Runs;
+}
+// The entries to make each table with during a translation (gcn_compile_desc::pool): in the order
+// of Info::image_tables, taken by the tables of the same form (SameTable). nullptr: none.
+inline thread_local const ImageTableList* t_table_capacity = nullptr;
 
 /**
  * Contains general information generated by the shader recompiler for an input program.
@@ -295,6 +324,28 @@ struct Info : InfoPersistent {
             const auto& gm = GcnShim::CurrentGuestMemory();
             RunSrtProgram(srt_info.program, user_data.data(), flattened_ud_buf.data(), gm.read,
                           gm.ctx);
+        }
+    }
+
+    // During translation: an entry of a table this draw leaves unused gets the T# of the first
+    // used one, so that the shader (and its specialization) has its image type and can be used
+    // for draws that reach the entry. RefreshFlatBuf undoes it.
+    void PadTableEntries() {
+        boost::container::small_vector<const ImageResource*, 8> used(image_tables.size(), nullptr);
+        for (const ImageResource& image : images) {
+            if (image.table != NoImageTable && !used[image.table] && image.GetSharp(*this)) {
+                used[image.table] = &image;
+            }
+        }
+        for (const ImageResource& image : images) {
+            if (image.table == NoImageTable || !used[image.table] ||
+                !PoolsTableCapacity(image_tables[image.table].kind) || image.GetSharp(*this)) {
+                continue;
+            }
+            for (u32 i = 0; i < image_tables[image.table].num_dwords; ++i) {
+                flattened_ud_buf[image.sharp_fetch.offsets[i]] =
+                    flattened_ud_buf[used[image.table]->sharp_fetch.offsets[i]];
+            }
         }
     }
 

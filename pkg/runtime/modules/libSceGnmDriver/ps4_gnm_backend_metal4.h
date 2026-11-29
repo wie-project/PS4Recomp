@@ -95,7 +95,8 @@ public:
                            uint32_t dst_level, uint32_t slices) override;
     void CopyTextureRegion(id<MTLTexture> src, uint32_t src_slice, uint32_t src_level, MTLOrigin src_origin, MTLSize size,
                            id<MTLTexture> dst, uint32_t dst_slice, uint32_t dst_level, MTLOrigin dst_origin) override;
-    void CopyTextureToBuffer(id<MTLTexture> src, MTLSize size, id<MTLBuffer> dst, uint64_t row_bytes) override;
+    void CopyTextureToBuffer(id<MTLTexture> src, MTLSize size, id<MTLBuffer> dst, uint64_t row_bytes,
+                             uint64_t dst_off, uint32_t src_slice) override;
     void CopyBufferToTexture(id<MTLBuffer> src, uint64_t src_off, uint64_t row_bytes, uint64_t image_bytes, MTLSize size,
                              id<MTLTexture> dst, uint32_t slice, uint32_t level, MTLOrigin origin) override;
 
@@ -263,7 +264,7 @@ private:
     static void OpBytes(GnmBackend* b, GnmStage st, uint32_t slot, const void* p, size_t n);
     static void OpTexture(GnmBackend* b, GnmStage st, uint32_t slot, __unsafe_unretained id<MTLTexture> t);
     static void OpSampler(GnmBackend* b, GnmStage st, uint32_t slot, __unsafe_unretained id<MTLSamplerState> s);
-    static void OpUse(GnmBackend* b, GnmStage st, __unsafe_unretained id<MTLBuffer> buf, bool written);
+    static void OpUse(GnmBackend* b, GnmStage st, __unsafe_unretained id<MTLResource> buf, bool written);
     uint64_t BytesAddress(const void* p, size_t n); // the bytes arena: a resident address holding p[0, n)
 
     id<MTLDevice> dev_ = nil;

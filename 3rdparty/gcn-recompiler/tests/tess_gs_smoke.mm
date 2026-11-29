@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "api/gcn_msl.h"
 #include "gcn_recompiler.h"
 
 namespace {
@@ -903,6 +904,390 @@ bool TestGsShaders(id<MTLDevice> dev) {
     return true;
 }
 
+// A geometry shader that writes the render target index: the emulation carries it to the
+// rasterizer, so each primitive lands in the layer it names.
+bool TestGsLayer(id<MTLDevice> dev) {
+    FakeMem mem;
+    const uint64_t es_addr = 0x300000, gs_addr = 0x302000, copy_addr = 0x303000;
+    const uint32_t kLayer = 2, kComps = 5; // position and render target index
+    auto mov_literal = [](std::vector<uint32_t>& code, uint32_t vdst, uint32_t value) {
+        code.push_back((0x3Fu << 25) | (1u << 9) | (vdst << 17) | 0xFFu);
+        code.push_back(value);
+    };
+
+    std::vector<uint32_t> es_body = {EncVMovB32Imm0(2), 0xBF810000u};
+    mem.Add32(es_addr, WithFooter(es_body, 0x1111222233334444ULL));
+
+    std::vector<uint32_t> copy_body;
+    for (uint32_t c = 0; c < kComps; ++c) {
+        AppendMubufLoadDword(copy_body, c, 0, 0, 128, uint16_t(c * 192), true, false, false);
+    }
+    copy_body.push_back(0xBF8C0000u);
+    // Pos1.z is the render target index; Pos0 below takes v0..v3 back
+    AppendExp(copy_body, 13 /*Pos1*/, 0, 1, 4, 3, false);
+    AppendExp(copy_body, 12 /*Pos0*/, 0, 1, 2, 3, true);
+    copy_body.push_back(0xBF810000u);
+    mem.Add32(copy_addr, WithFooter(copy_body, 0x5555666677778888ULL));
+
+    // one triangle covering the viewport: (-1,-1) (3,-1) (-1,3)
+    std::vector<uint32_t> gs_body;
+    mov_literal(gs_body, 10, 0);
+    for (uint32_t vtx = 0; vtx < 3; ++vtx) {
+        mov_literal(gs_body, 4, vtx == 1 ? 0x40400000u : 0xBF800000u);
+        mov_literal(gs_body, 5, vtx == 2 ? 0x40400000u : 0xBF800000u);
+        mov_literal(gs_body, 6, 0);
+        mov_literal(gs_body, 7, 0x3F800000u);
+        mov_literal(gs_body, 8, kLayer);
+        for (uint32_t c = 0; c < kComps; ++c) {
+            AppendMubufStoreDword(gs_body, 4 + c, 10, 0, 128, uint16_t(c * 12 + vtx * 4), true, true, true);
+        }
+        gs_body.push_back(EncSOPPSendMsg(0x22));
+    }
+    gs_body.push_back(EncSOPPSendMsg(0x12));
+    gs_body.push_back(0xBF810000u);
+    mem.Add32(gs_addr, WithFooter(gs_body, 0x9999AAAABBBBCCCCULL));
+
+    gcn_profile prof;
+    gcn_profile_default_metal(&prof);
+    gcn_runtime_info es_rt{};
+    es_rt.hw_stage = GCN_HW_ES;
+    es_rt.sw_stage = GCN_SW_VERTEX;
+    es_rt.num_allocated_vgprs = 16;
+    es_rt.es.vertex_data_size = 4;
+    gcn_runtime_info gs_rt{};
+    gs_rt.hw_stage = GCN_HW_GS;
+    gs_rt.sw_stage = GCN_SW_GEOMETRY;
+    gs_rt.num_allocated_vgprs = 16;
+    gs_rt.gs.num_outputs = 1;
+    gs_rt.gs.outputs[0][2] = GCN_OUT_RENDER_TARGET_INDEX;
+    gs_rt.gs.output_vertices = 3;
+    gs_rt.gs.num_invocations = 1;
+    gs_rt.gs.in_primitive = 4;
+    gs_rt.gs.out_primitive[0] = 2;
+    gs_rt.gs.in_vertex_data_size = 4;
+    gs_rt.gs.out_vertex_data_size = kComps;
+    gs_rt.gs.vs_copy_addr = copy_addr;
+
+    char err[1024] = {};
+    gcn_shader* sh[2] = {};
+    for (int i = 0; i < 2; ++i) {
+        gcn_compile_desc d{};
+        d.hw_stage = i ? GCN_HW_GS : GCN_HW_ES;
+        d.sw_stage = i ? GCN_SW_GEOMETRY : GCN_SW_VERTEX;
+        d.code_addr = i ? gs_addr : es_addr;
+        d.runtime = i ? &gs_rt : &es_rt;
+        d.profile = &prof;
+        d.read_guest = FakeMem::Read;
+        d.read_ctx = &mem;
+        d.flags = GCN_COMPILE_EMIT_MSL;
+        if (gcn_compile(&d, &sh[i], err, sizeof(err)) != GCN_OK || !sh[i]) {
+            std::fprintf(stderr, "[FAIL] layer %s compile: %s\n", i ? "GS" : "ES", err);
+            return false;
+        }
+    }
+    GcnMslOptions opts;
+    gcn_msl_options_default(&opts);
+    GcnGsShaderSet set{};
+    if (!gcn_compile_gs_shaders_msl(sh[0], sh[1], false, &opts, &set)) {
+        std::fprintf(stderr, "[FAIL] layer GS set: %s\n", set.error ? set.error : "unknown");
+        return false;
+    }
+    gcn_shader_info info{};
+    gcn_shader_get_info(sh[1], &info);
+    if (!set.writes_layer || info.num_buffers != 0) {
+        std::fprintf(stderr, "[FAIL] layer GS set: writes_layer %d, %u guest buffers\n", set.writes_layer,
+                     info.num_buffers);
+        return false;
+    }
+    if (!dev) return true;
+
+    NSError* error = nil;
+    auto function = [&](const char* msl) {
+        id<MTLLibrary> lib = [dev newLibraryWithSource:@(msl) options:nil error:&error];
+        return [lib newFunctionWithName:@"main0"];
+    };
+    id<MTLFunction> kernel = function(set.gs_msl);
+    id<MTLComputePipelineState> cps = kernel ? [dev newComputePipelineStateWithFunction:kernel error:&error] : nil;
+    MTLRenderPipelineDescriptor* rd = [MTLRenderPipelineDescriptor new];
+    rd.vertexFunction = function(set.vs_msl);
+    rd.fragmentFunction = [[dev newLibraryWithSource:@"fragment float4 fs() { return float4(1.0); }"
+                                             options:nil
+                                               error:&error] newFunctionWithName:@"fs"];
+    rd.colorAttachments[0].pixelFormat = MTLPixelFormatR8Unorm;
+    rd.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
+    id<MTLRenderPipelineState> rps = [dev newRenderPipelineStateWithDescriptor:rd error:&error];
+    if (!cps || !rps) {
+        std::fprintf(stderr, "[FAIL] layer pipelines: %s\n", error.localizedDescription.UTF8String);
+        return false;
+    }
+    id<MTLBuffer> records = [dev newBufferWithLength:set.record_stride * set.max_vertices
+                                             options:MTLResourceStorageModeShared];
+    id<MTLBuffer> indices = [dev newBufferWithLength:4 * set.index_slots options:MTLResourceStorageModeShared];
+    id<MTLBuffer> input = [dev newBufferWithLength:size_t(set.es_stride) * 3 options:MTLResourceStorageModeShared];
+    gcn_push_data push{};
+    const uint32_t params[2] = {1, 0}; // primitive count, first primitive
+    MTLTextureDescriptor* td = [MTLTextureDescriptor new];
+    td.textureType = MTLTextureType2DArray;
+    td.pixelFormat = MTLPixelFormatR8Unorm;
+    td.width = td.height = 4;
+    td.arrayLength = 4;
+    td.usage = MTLTextureUsageRenderTarget;
+    td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> target = [dev newTextureWithDescriptor:td];
+
+    id<MTLCommandQueue> queue = [dev newCommandQueue];
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    [ce setComputePipelineState:cps];
+    if (info.msl_push_constant_buffer >= 0) {
+        [ce setBytes:&push length:sizeof(push) atIndex:(NSUInteger)info.msl_push_constant_buffer];
+    }
+    [ce setBuffer:input offset:0 atIndex:GCN_GEO_ES_BUFFER_SLOT];
+    [ce setBuffer:records offset:0 atIndex:GCN_GEO_ES_BUFFER_SLOT + 1];
+    [ce setBuffer:indices offset:0 atIndex:GCN_GEO_ES_BUFFER_SLOT + 2];
+    [ce setBytes:params length:sizeof(params) atIndex:GCN_GEO_ES_BUFFER_SLOT + 3];
+    [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(set.gs_local_size[0], 1, 1)];
+    [ce endEncoding];
+    MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor new];
+    pass.colorAttachments[0].texture = target;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    pass.renderTargetArrayLength = 4;
+    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:pass];
+    [re setRenderPipelineState:rps];
+    [re setVertexBuffer:records offset:0 atIndex:0];
+    [re drawIndexedPrimitives:MTLPrimitiveTypeTriangleStrip
+                   indexCount:set.index_slots
+                    indexType:MTLIndexTypeUInt32
+                  indexBuffer:indices
+            indexBufferOffset:0];
+    [re endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    for (uint32_t layer = 0; layer < 4; ++layer) {
+        uint8_t pixels[16] = {};
+        [target getBytes:pixels
+             bytesPerRow:4
+           bytesPerImage:16
+              fromRegion:MTLRegionMake2D(0, 0, 4, 4)
+             mipmapLevel:0
+                   slice:layer];
+        int covered = 0;
+        for (uint8_t p : pixels) covered += p != 0;
+        if (covered != (layer == kLayer ? 16 : 0)) {
+            std::fprintf(stderr, "[FAIL] layer %u: %d pixels covered\n", layer, covered);
+            return false;
+        }
+    }
+    std::printf("[OK] geometry shader draws into the layer it names\n");
+    gcn_free_gs_shaders_msl(&set);
+    gcn_shader_destroy(sh[0]);
+    gcn_shader_destroy(sh[1]);
+    return true;
+}
+
+// A compute shader that sums texel (0, 0) of `n` 2D textures (bindings 1..n) into the buffer at
+// binding 0.
+std::vector<uint32_t> SumTexturesSpirv(uint32_t n) {
+    enum : uint32_t { kVoid = 1, kFn, kFloat, kInt, kVec4, kIvec2, kImg, kImgPtr, kArr, kBlock, kBlockPtr,
+                      kFloatPtr, kZero, kOrigin, kFZero, kBuf, kMain, kLabel, kOut, kVar };
+    const uint32_t img = kVar, tmp = img + n;
+    std::vector<uint32_t> w{0x07230203, 0x00010300, 0, tmp + 3 * n, 0};
+    const auto op = [&](uint32_t code, std::initializer_list<uint32_t> args) {
+        w.push_back(uint32_t(args.size() + 1) << 16 | code);
+        w.insert(w.end(), args);
+    };
+    op(17, {1});                       // Capability Shader
+    op(14, {0, 1});                    // MemoryModel Logical GLSL450
+    op(15, {5, kMain, 0x6e69616d, 0}); // EntryPoint GLCompute "main"
+    op(16, {kMain, 17, 1, 1, 1});      // LocalSize
+    op(71, {kArr, 6, 4});              // ArrayStride
+    op(72, {kBlock, 0, 35, 0});        // Offset
+    op(71, {kBlock, 2});               // Block
+    op(71, {kBuf, 34, 0});
+    op(71, {kBuf, 33, 0});
+    for (uint32_t i = 0; i < n; ++i) {
+        op(71, {img + i, 34, 0});
+        op(71, {img + i, 33, 1 + i});
+    }
+    op(19, {kVoid});
+    op(33, {kFn, kVoid});
+    op(22, {kFloat, 32});
+    op(21, {kInt, 32, 1});
+    op(23, {kVec4, kFloat, 4});
+    op(23, {kIvec2, kInt, 2});
+    op(25, {kImg, kFloat, 1, 0, 0, 0, 1, 0});
+    op(32, {kImgPtr, 0, kImg});
+    op(29, {kArr, kFloat});
+    op(30, {kBlock, kArr});
+    op(32, {kBlockPtr, 12, kBlock});
+    op(32, {kFloatPtr, 12, kFloat});
+    op(43, {kInt, kZero, 0});
+    op(44, {kIvec2, kOrigin, kZero, kZero});
+    op(43, {kFloat, kFZero, 0});
+    op(59, {kBlockPtr, kBuf, 12});
+    for (uint32_t i = 0; i < n; ++i) op(59, {kImgPtr, img + i, 0});
+    op(54, {kVoid, kMain, 0, kFn});
+    op(248, {kLabel});
+    uint32_t sum = kFZero;
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t id = tmp + 3 * i;
+        op(61, {kImg, id, img + i});
+        op(95, {kVec4, id + 1, id, kOrigin, 2, kZero}); // ImageFetch, Lod 0
+        const uint32_t x = w[3]++;
+        op(81, {kFloat, x, id + 1, 0});
+        op(129, {kFloat, id + 2, sum, x});
+        sum = id + 2;
+    }
+    op(65, {kFloatPtr, kOut, kBuf, kZero, kZero});
+    op(62, {kOut, sum});
+    op(253, {});
+    op(56, {});
+    return w;
+}
+
+// Image atomics are texture atomics, with no buffer slot beside the shader's own ones.
+bool TestImageAtomic(id<MTLDevice> dev) {
+    enum : uint32_t { kVoid = 1, kFn, kUint, kUvec2, kImg, kImgPtr, kTexPtr, kZero, kOne, kCoord, kValue, kVar,
+                      kMain, kLabel, kPtr, kOld, kBound };
+    std::vector<uint32_t> w{0x07230203, 0x00010300, 0, kBound, 0};
+    const auto op = [&](uint32_t code, std::initializer_list<uint32_t> args) {
+        w.push_back(uint32_t(args.size() + 1) << 16 | code);
+        w.insert(w.end(), args);
+    };
+    op(17, {1});                       // Capability Shader
+    op(14, {0, 1});                    // MemoryModel
+    op(15, {5, kMain, 0x6e69616d, 0}); // EntryPoint GLCompute "main"
+    op(16, {kMain, 17, 1, 1, 1});
+    op(71, {kVar, 34, 0});
+    op(71, {kVar, 33, 0});
+    op(19, {kVoid});
+    op(33, {kFn, kVoid});
+    op(21, {kUint, 32, 0});
+    op(23, {kUvec2, kUint, 2});
+    op(25, {kImg, kUint, 1, 0, 0, 0, 2, 33}); // storage image, R32ui
+    op(32, {kImgPtr, 0, kImg});
+    op(32, {kTexPtr, 11, kUint}); // Image storage class
+    op(43, {kUint, kZero, 0});
+    op(43, {kUint, kOne, 1});
+    op(43, {kUint, kValue, 7});
+    op(44, {kUvec2, kCoord, kOne, kZero});
+    op(59, {kImgPtr, kVar, 0});
+    op(54, {kVoid, kMain, 0, kFn});
+    op(248, {kLabel});
+    op(60, {kTexPtr, kPtr, kVar, kCoord, kZero});        // ImageTexelPointer
+    op(239, {kUint, kOld, kPtr, kOne, kZero, kValue});   // AtomicUMax
+    op(253, {});
+    op(56, {});
+    gcn_msl_options opts;
+    gcn_msl_options_default(&opts);
+    std::string msl, err;
+    GcnMsl::Bindings b;
+    if (!GcnMsl::Convert(w, opts, msl, err, &b) || msl.find("_atomic [[buffer") != std::string::npos ||
+        b.first_free_buffer != 0 || b.textures.size() != 1) {
+        std::fprintf(stderr, "[FAIL] image atomic: %s\n%s\n", err.c_str(), msl.c_str());
+        return false;
+    }
+    if (!dev) return true;
+    NSError* error = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:msl.c_str()] options:nil error:&error];
+    id<MTLFunction> fn = [lib newFunctionWithName:@"main0"];
+    id<MTLComputePipelineState> pso = fn ? [dev newComputePipelineStateWithFunction:fn error:&error] : nil;
+    if (!pso) {
+        std::fprintf(stderr, "[FAIL] image atomic: %s\n", error.localizedDescription.UTF8String);
+        return false;
+    }
+    MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint
+                                                                                 width:2 height:1 mipmapped:NO];
+    d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageShaderAtomic;
+    id<MTLTexture> t = [dev newTextureWithDescriptor:d];
+    uint32_t px[2] = {3, 5};
+    [t replaceRegion:MTLRegionMake2D(0, 0, 2, 1) mipmapLevel:0 withBytes:px bytesPerRow:8];
+    id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:pso];
+    [enc setTexture:t atIndex:b.textures.begin()->second];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    [t getBytes:px bytesPerRow:8 fromRegion:MTLRegionMake2D(0, 0, 2, 1) mipmapLevel:0];
+    if (cb.status != MTLCommandBufferStatusCompleted || px[0] != 3 || px[1] != 7) {
+        std::fprintf(stderr, "[FAIL] image atomic: texels %u %u\n", px[0], px[1]);
+        return false;
+    }
+    std::printf("[OK] image atomic is a texture atomic\n");
+    return true;
+}
+
+// A stage with more textures than Metal has slots reaches the rest through the argument buffer.
+bool TestTextureOverflow(id<MTLDevice> dev) {
+    constexpr uint32_t n = 512;
+    gcn_msl_options opts;
+    gcn_msl_options_default(&opts);
+    std::string msl, err;
+    GcnMsl::Bindings b;
+    const std::vector<uint32_t> none;
+    if (!GcnMsl::Convert(SumTexturesSpirv(n), opts, msl, err, &b, &none)) {
+        std::fprintf(stderr, "[FAIL] texture overflow: %s\n", err.c_str());
+        return false;
+    }
+    GcnMsl::Bindings small;
+    std::string small_msl;
+    if (b.num_textures != 128 || b.textures.size() != 128 || b.arg_entries.size() != n - 128 ||
+        b.argument_buffer != 0 || b.num_arg_entries != n - 128 ||
+        !GcnMsl::Convert(SumTexturesSpirv(128), opts, small_msl, err, &small, &none) ||
+        small.argument_buffer != -1 || small.num_textures != 128) {
+        std::fprintf(stderr, "[FAIL] texture overflow: %zu slots, %zu entries\n", b.textures.size(),
+                     b.arg_entries.size());
+        return false;
+    }
+    if (!dev) return true;
+    NSError* error = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:msl.c_str()] options:nil error:&error];
+    id<MTLFunction> fn = [lib newFunctionWithName:@"main0"];
+    id<MTLComputePipelineState> pso = fn ? [dev newComputePipelineStateWithFunction:fn error:&error] : nil;
+    if (!pso) {
+        std::fprintf(stderr, "[FAIL] texture overflow: %s\n", error.localizedDescription.UTF8String);
+        return false;
+    }
+    id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:pso];
+    uint64_t args[n - 128] = {};
+    float want = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (i == 5 || i == n - 2) continue; // an unbound slot and an empty entry both read 0
+        MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float
+                                                                                      width:1 height:1 mipmapped:NO];
+        id<MTLTexture> t = [dev newTextureWithDescriptor:d];
+        const float v = float(i + 1);
+        [t replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&v bytesPerRow:4];
+        want += v;
+        if (b.arg_entries.count(1 + i)) {
+            args[b.arg_entries[1 + i]] = t.gpuResourceID._impl;
+            [enc useResource:t usage:MTLResourceUsageRead];
+        } else {
+            [enc setTexture:t atIndex:b.textures.at(1 + i)];
+        }
+    }
+    id<MTLBuffer> out = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+    [enc setBytes:args length:sizeof(args) atIndex:0];
+    [enc setBuffer:out offset:0 atIndex:b.buffers.at(0).at(0)];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    const float got = *static_cast<const float*>(out.contents);
+    if (cb.status != MTLCommandBufferStatusCompleted || got != want) {
+        std::fprintf(stderr, "[FAIL] texture overflow: sum %g, want %g (%s)\n", got, want,
+                     cb.error.localizedDescription.UTF8String);
+        return false;
+    }
+    std::printf("[OK] %u textures: 128 slots + %u argument buffer entries\n", n, n - 128);
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -910,10 +1295,10 @@ int main() {
     if (!dev) {
         std::printf("warning: no Metal device available; skipping MTLLibrary compilation check\n");
     }
-    if (!TestTessShadersAndStride(dev)) {
+    if (!TestImageAtomic(dev) || !TestTextureOverflow(dev) || !TestTessShadersAndStride(dev)) {
         return 1;
     }
-    if (!TestGsShaders(dev)) {
+    if (!TestGsShaders(dev) || !TestGsLayer(dev)) {
         return 1;
     }
     std::printf("ALL TESS & GS SMOKE TESTS PASSED\n");

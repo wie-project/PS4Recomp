@@ -643,17 +643,26 @@ void EmitContext::DefineVertexBlock() {
                                                hw_stage == HwStage::Vertex &&
                                                profile.needs_clip_distance_emulation;
     const auto has_clip_distance_outputs = info.stores.GetAny(IR::Attribute::ClipDistance);
-    if (has_clip_distance_outputs && !needs_clip_distance_emulation) {
+    const auto has_cull_distance_outputs = info.stores.GetAny(IR::Attribute::CullDistance);
+    if ((has_clip_distance_outputs && !needs_clip_distance_emulation) ||
+        has_cull_distance_outputs) {
         const Id type{TypeArray(F32[1], ConstU32(8U))};
         const Id initializer{ConstantComposite(type, zero)};
         clip_distances = DefineVariable(type, spv::BuiltIn::ClipDistance, spv::StorageClass::Output,
                                         initializer);
     }
-    if (info.stores.GetAny(IR::Attribute::CullDistance)) {
-        const Id type{TypeArray(F32[1], ConstU32(8U))};
-        const Id initializer{ConstantComposite(type, zero)};
-        cull_distances = DefineVariable(type, spv::BuiltIn::CullDistance, spv::StorageClass::Output,
-                                        initializer);
+    // Metal has no cull distances: each one goes into a clip distance the shader leaves free (see
+    // the CullDistance store). The hardware limit is eight of both together.
+    u32 slot = 0;
+    for (u32 i = 0; i < cull_distance_slots.size(); ++i) {
+        if (!info.stores.Get(IR::Attribute::CullDistance, i)) {
+            continue;
+        }
+        while (slot < 8 && info.stores.Get(IR::Attribute::ClipDistance, slot)) {
+            ++slot;
+        }
+        ASSERT_MSG(slot < 8, "more than eight clip and cull distances");
+        cull_distance_slots[i] = slot++;
     }
     // A rasterizing VS that writes no point size gets PA_SU_POINT_SIZE from the push data (Metal
     // leaves [[point_size]] undefined otherwise); see EmitPrologue.

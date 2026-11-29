@@ -4,9 +4,12 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <optional>
+#include <string>
+#include <stdexcept>
 #include <vector>
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/basic_block.h"
@@ -110,7 +113,7 @@ public:
             return desc.sharp_fetch == existing.sharp_fetch && desc.post_op == existing.post_op &&
                    desc.post_op_dw1_mask == existing.post_op_dw1_mask &&
                    desc.buffer_type == existing.buffer_type;
-        })};
+        }, NUM_BUFFERS)};
         auto& buffer = buffer_resources[index];
         buffer.used_types |= desc.used_types;
         buffer.is_written |= desc.is_written;
@@ -125,7 +128,7 @@ public:
                    desc.mip_fallback_mode == existing.mip_fallback_mode &&
                    desc.constant_mip_index == existing.constant_mip_index &&
                    desc.post_op == existing.post_op;
-        })};
+        }, NUM_IMAGES)};
         auto& image = image_resources[index];
         image.is_atomic |= desc.is_atomic;
         image.is_written |= desc.is_written;
@@ -137,23 +140,27 @@ public:
             return desc.sharp_fetch == existing.sharp_fetch && desc.post_op == existing.post_op &&
                    desc.post_op_tsharp_dw3_off == existing.post_op_tsharp_dw3_off &&
                    desc.is_depth == existing.is_depth;
-        })};
+        }, NUM_SAMPLERS)};
         return index;
     }
 
     u32 Add(const FMaskResource& desc) {
         u32 index = Add(fmask_resources, desc, [&desc](const auto& existing) {
             return desc.sharp_idx == existing.sharp_idx;
-        });
+        }, NUM_FMASKS);
         return index;
     }
 
 private:
     template <typename Descriptors, typename Descriptor, typename Func>
-    static u32 Add(Descriptors& descriptors, const Descriptor& desc, Func&& pred) {
+    static u32 Add(Descriptors& descriptors, const Descriptor& desc, Func&& pred,
+                   size_t max_count) {
         const auto it{std::ranges::find_if(descriptors, pred)};
         if (it != descriptors.end()) {
             return static_cast<u32>(std::distance(descriptors.begin(), it));
+        }
+        if (descriptors.size() >= max_count) {
+            throw std::length_error("shader resource count exceeds its stage limit");
         }
         descriptors.push_back(desc);
         return static_cast<u32>(descriptors.size()) - 1;
@@ -961,6 +968,186 @@ static std::optional<SharpLocation> FlattenedDword(const IR::Value& v) {
     }
 }
 
+// A four-dword V# whose dwords are already available contiguously in the flattened user data.
+static std::optional<SharpLocation> FlattenedVSharp(const IR::Value& v) {
+    const IR::Inst* inst = v.TryInst();
+    if (!inst || inst->GetOpcode() != IR::Opcode::CompositeConstructU32x4 || inst->NumArgs() != 4) {
+        return std::nullopt;
+    }
+    const auto base = FlattenedDword(inst->Arg(0));
+    if (!base) {
+        return std::nullopt;
+    }
+    for (u32 i = 1; i < 4; ++i) {
+        const auto dword = FlattenedDword(inst->Arg(i));
+        if (!dword || *dword != *base + i) {
+            return std::nullopt;
+        }
+    }
+    return base;
+}
+
+struct ScalarIndexSource {
+    SharpLocation vs{};
+    u32 size_imm{};
+    u32 byte_off{};
+    u32 byte_stride{};
+    u32 binding = ~0u;
+};
+
+// Only accept a wave-read of a scalar-loaded float. Arg(1) of ReadLane is a lane selector, never
+// the descriptor-array index; the value is traced through Arg(0) instead.
+static std::optional<ScalarIndexSource> MatchScalarFloatIndex(const IR::Inst* leaf,
+                                                              const Info& info) {
+    if (!leaf || (leaf->GetOpcode() != IR::Opcode::ReadLane &&
+                  leaf->GetOpcode() != IR::Opcode::ReadFirstLane)) {
+        return std::nullopt;
+    }
+    const IR::Inst* convert = leaf->Arg(0).TryInst();
+    if (!convert || convert->GetOpcode() != IR::Opcode::ConvertU32F32) {
+        return std::nullopt;
+    }
+    const IR::Inst* bits = convert->Arg(0).TryInst();
+    if (bits && bits->GetOpcode() == IR::Opcode::BitCastF32U32) {
+        bits = bits->Arg(0).TryInst();
+    }
+    if (!bits || bits->GetOpcode() != IR::Opcode::ReadConstBuffer) {
+        return std::nullopt;
+    }
+    std::optional<TableBufferSource> source;
+    u32 binding = ~0u;
+    if (bits->Arg(0).IsImmediate()) {
+        // Buffer resources are patched before dynamic image tables are lowered. Recover the
+        // flattened V# from that binding instead of expecting the original CompositeConstruct.
+        binding = bits->Arg(0).U32();
+        source = BufferSource(info, binding);
+    } else if (const auto vs = FlattenedVSharp(bits->Arg(0))) {
+        source = TableBufferSource{*vs, 0};
+    }
+    if (!source) {
+        return std::nullopt;
+    }
+    if (bits->Arg(1).IsImmediate()) {
+        if (bits->Arg(1).U32() > ~0u / 4) {
+            return std::nullopt;
+        }
+        return ScalarIndexSource{source->vs, source->size_imm, bits->Arg(1).U32() * 4, 0,
+                                 binding};
+    }
+
+    // Match dword offsets of the form ((index * byte_stride + byte_base) >> 2) + field.
+    // For a power-of-two stride, every in-bounds scalar source at the resulting residue is
+    // reachable under the shader's 32-bit arithmetic, so the SRT scan can conservatively collect
+    // all candidate indices without trying to evaluate the lane/LDS expression on the host.
+    const IR::Inst* offset_add = bits->Arg(1).TryInst();
+    if (!offset_add || offset_add->GetOpcode() != IR::Opcode::IAdd32) {
+        return std::nullopt;
+    }
+    const IR::Inst* shift = nullptr;
+    u32 field = 0;
+    for (u32 i = 0; i < 2; ++i) {
+        const IR::Inst* candidate = offset_add->Arg(i).TryInst();
+        const IR::Value& other = offset_add->Arg(1 - i);
+        if (candidate && candidate->GetOpcode() == IR::Opcode::ShiftRightLogical32 &&
+            candidate->Arg(1).IsImmediate() && candidate->Arg(1).U32() == 2 &&
+            other.IsImmediate()) {
+            shift = candidate;
+            field = other.U32();
+            break;
+        }
+    }
+    if (!shift) {
+        return std::nullopt;
+    }
+    const IR::Inst* byte_add = shift->Arg(0).TryInst();
+    if (!byte_add || byte_add->GetOpcode() != IR::Opcode::IAdd32) {
+        return std::nullopt;
+    }
+    const IR::Inst* multiply = nullptr;
+    IR::Value base{};
+    for (u32 i = 0; i < 2; ++i) {
+        const IR::Inst* candidate = byte_add->Arg(i).TryInst();
+        if (candidate && candidate->GetOpcode() == IR::Opcode::IMul32 &&
+            byte_add->Arg(1 - i).IsImmediate()) {
+            multiply = candidate;
+            base = byte_add->Arg(1 - i);
+            break;
+        }
+    }
+    if (!multiply || !base.IsImmediate() || (base.U32() & 3u) != 0) {
+        return std::nullopt;
+    }
+    u32 byte_stride = 0;
+    for (u32 i = 0; i < 2; ++i) {
+        if (multiply->Arg(i).IsImmediate() && !multiply->Arg(1 - i).IsImmediate()) {
+            byte_stride = multiply->Arg(i).U32();
+            break;
+        }
+    }
+    if (byte_stride < 4 || !std::has_single_bit(byte_stride)) {
+        return std::nullopt;
+    }
+    const u32 stride_dw = byte_stride / 4;
+    if (field >= stride_dw) {
+        return std::nullopt;
+    }
+    const u32 first_dw = ((base.U32() / 4) & (stride_dw - 1)) + field;
+    if (first_dw > ~0u / 4) {
+        return std::nullopt;
+    }
+    return ScalarIndexSource{source->vs, source->size_imm, first_dw * 4, byte_stride,
+                             binding};
+}
+
+// A wave-selected index loaded as raw bits through a formatted 32-bit buffer. Only accept an
+// aligned, unswizzled power-of-two stride: every in-bounds address the 32-bit index arithmetic
+// can produce then lies in the scanned residue, including after wraparound.
+static std::optional<ScalarIndexSource> MatchFormattedRawIndex(const IR::Inst* leaf,
+                                                               const Info& info) {
+    if (!leaf || (leaf->GetOpcode() != IR::Opcode::ReadLane &&
+                  leaf->GetOpcode() != IR::Opcode::ReadFirstLane) || info.uses_guest_memory) {
+        return std::nullopt;
+    }
+    if (std::any_of(info.buffers.begin(), info.buffers.end(),
+                    [](const auto& buffer) { return buffer.is_written; })) return std::nullopt;
+    const IR::Inst* bits = leaf->Arg(0).TryInst();
+    if (!bits || bits->GetOpcode() != IR::Opcode::BitCastU32F32) return std::nullopt;
+    const IR::Inst* extract = bits->Arg(0).TryInst();
+    if (!extract || extract->GetOpcode() != IR::Opcode::CompositeExtractF32x4 ||
+        !extract->Arg(1).IsImmediate() || extract->Arg(1).U32() != 0) return std::nullopt;
+    const IR::Inst* load = extract->Arg(0).TryInst();
+    if (!load || load->GetOpcode() != IR::Opcode::LoadBufferFormatF32 ||
+        !load->Arg(0).IsImmediate()) return std::nullopt;
+    const u32 binding = load->Arg(0).U32();
+    const auto source = BufferSource(info, binding);
+    if (!source || info.buffers[binding].is_written) return std::nullopt;
+    const auto flags = load->Flags<IR::BufferInstInfo>();
+    if (!flags.index_enable || flags.voffset_enable || flags.addr64) return std::nullopt;
+    const IR::Inst* address = load->Arg(1).TryInst();
+    if (!address || address->GetOpcode() != IR::Opcode::CompositeConstructU32x3 ||
+        !address->Arg(2).IsImmediate()) return std::nullopt;
+    const AmdGpu::Buffer sharp = info.buffers[binding].GetSharp(info);
+    const u32 stride = sharp.GetStride();
+    if (sharp.swizzle_enable || (sharp.base_address & 3u) != 0 || stride < 4 ||
+        !std::has_single_bit(stride)) return std::nullopt;
+    const bool typed = flags.inst_data_fmt != AmdGpu::DataFormat::FormatInvalid;
+    const auto format = typed ? AmdGpu::RemapDataFormat(flags.inst_data_fmt.Value())
+                              : sharp.GetDataFmt();
+    const auto number = typed ? AmdGpu::RemapNumberFormat(flags.inst_num_fmt.Value(), format)
+                              : sharp.GetNumberFmt();
+    const auto conversion = typed ? AmdGpu::MapNumberConversion(flags.inst_num_fmt.Value(), format)
+                                  : sharp.GetNumberConversion();
+    if ((format != AmdGpu::DataFormat::Format32 && format != AmdGpu::DataFormat::Format32_32 &&
+         format != AmdGpu::DataFormat::Format32_32_32 &&
+         format != AmdGpu::DataFormat::Format32_32_32_32) ||
+        (number != AmdGpu::NumberFormat::Float && number != AmdGpu::NumberFormat::Uint &&
+         number != AmdGpu::NumberFormat::Sint) || conversion != AmdGpu::NumberConversion::None ||
+        (!typed && sharp.DstSelect().r != AmdGpu::CompSwizzle::Red)) return std::nullopt;
+    const u32 offset = address->Arg(2).U32() + u32(flags.inst_offset.Value());
+    if ((offset & 3u) != 0) return std::nullopt;
+    return ScalarIndexSource{source->vs, source->size_imm, offset & (stride - 1), stride, binding};
+}
+
 static const IR::Inst* StripConditionRef(const IR::Value& v) {
     const IR::Inst* inst = v.TryInst();
     while (inst && inst->GetOpcode() == IR::Opcode::ConditionRef) {
@@ -1078,7 +1265,7 @@ static std::optional<ImageTableBound> MatchLoopCounter(const IR::Inst* phi) {
 }
 
 // Bounded by FindILsb32 (bit scan): the index is a bit position, bounded by an immediate mask,
-// a mask from flattened user data, or at most MaxImageTableEntries.
+// a mask from flattened user data, or all 32 possible bit positions.
 static std::optional<ImageTableBound> MatchBitScanBound(const IR::Inst* leaf) {
     if (!leaf) {
         return std::nullopt;
@@ -1093,7 +1280,7 @@ static std::optional<ImageTableBound> MatchBitScanBound(const IR::Inst* leaf) {
     ImageTableBound bound{};
     bound.kind = ImageTableKind::BitScan;
     bound.count_dw = UNKNOWN_LOCATION;
-    bound.size_imm = MaxImageTableEntries;
+    bound.size_imm = 32;
 
     const IR::Value arg = leaf->Arg(0);
     // Immediate bitmask: e.g. BitwiseAnd32(x, imm)
@@ -1107,7 +1294,7 @@ static std::optional<ImageTableBound> MatchBitScanBound(const IR::Inst* leaf) {
             }
             if (imm_mask != 0) {
                 const u32 max_bit = 31 - std::countl_zero(imm_mask);
-                bound.size_imm = std::min(max_bit + 1, MaxImageTableEntries);
+                bound.size_imm = max_bit + 1;
             }
         }
     }
@@ -1115,14 +1302,7 @@ static std::optional<ImageTableBound> MatchBitScanBound(const IR::Inst* leaf) {
     if (const auto flat_dw = FlattenedDword(arg)) {
         bound.count_dw = *flat_dw;
     } else if (const IR::Inst* inst = arg.TryInst()) {
-        if (inst->GetOpcode() == IR::Opcode::Phi) {
-            for (size_t i = 0; i < inst->NumArgs(); ++i) {
-                if (const auto flat_dw = FlattenedDword(inst->Arg(i))) {
-                    bound.count_dw = *flat_dw;
-                    break;
-                }
-            }
-        } else if (inst->GetOpcode() == IR::Opcode::BitwiseAnd32) {
+        if (inst->GetOpcode() == IR::Opcode::BitwiseAnd32) {
             if (const auto flat_dw = FlattenedDword(inst->Arg(0))) {
                 bound.count_dw = *flat_dw;
             } else if (const auto flat_dw2 = FlattenedDword(inst->Arg(1))) {
@@ -1133,18 +1313,191 @@ static std::optional<ImageTableBound> MatchBitScanBound(const IR::Inst* leaf) {
     return bound;
 }
 
+// Known 0/1 bits of a 32-bit IR value (zero bit i = 1 => bit i is provably 0;
+// one bit i = 1 => bit i is provably 1).
+struct KnownBits {
+    u32 zero{};
+    u32 one{};
+};
+
+static KnownBits EvalKnownBits(const IR::Value& v, u32 depth = 0) {
+    if (v.IsImmediate()) {
+        if (v.Type() != IR::Type::U32) {
+            return {};
+        }
+        const u32 imm = v.U32();
+        return {~imm, imm};
+    }
+    const IR::Inst* inst = v.Inst();
+    if (depth >= 16) {
+        return {};
+    }
+    switch (inst->GetOpcode()) {
+    case IR::Opcode::ShiftLeftLogical32: {
+        if (!inst->Arg(1).IsImmediate() || inst->Arg(1).U32() >= 32) {
+            return {};
+        }
+        const u32 s = inst->Arg(1).U32();
+        if (s == 0) {
+            return EvalKnownBits(inst->Arg(0), depth + 1);
+        }
+        const KnownBits x = EvalKnownBits(inst->Arg(0), depth + 1);
+        return {(x.zero << s) | ((1u << s) - 1u), x.one << s};
+    }
+    case IR::Opcode::ShiftRightLogical32: {
+        if (!inst->Arg(1).IsImmediate() || inst->Arg(1).U32() >= 32) {
+            return {};
+        }
+        const u32 s = inst->Arg(1).U32();
+        if (s == 0) {
+            return EvalKnownBits(inst->Arg(0), depth + 1);
+        }
+        const KnownBits x = EvalKnownBits(inst->Arg(0), depth + 1);
+        return {(x.zero >> s) | (~0u << (32 - s)), x.one >> s};
+    }
+    case IR::Opcode::BitwiseAnd32: {
+        const KnownBits a = EvalKnownBits(inst->Arg(0), depth + 1);
+        const KnownBits b = EvalKnownBits(inst->Arg(1), depth + 1);
+        return {a.zero | b.zero, a.one & b.one};
+    }
+    case IR::Opcode::BitwiseOr32: {
+        const KnownBits a = EvalKnownBits(inst->Arg(0), depth + 1);
+        const KnownBits b = EvalKnownBits(inst->Arg(1), depth + 1);
+        return {a.zero & b.zero, a.one | b.one};
+    }
+    case IR::Opcode::BitwiseXor32: {
+        const KnownBits a = EvalKnownBits(inst->Arg(0), depth + 1);
+        const KnownBits b = EvalKnownBits(inst->Arg(1), depth + 1);
+        return {(a.zero & b.zero) | (a.one & b.one), (a.zero & b.one) | (a.one & b.zero)};
+    }
+    case IR::Opcode::BitwiseNot32: {
+        const KnownBits a = EvalKnownBits(inst->Arg(0), depth + 1);
+        return {a.one, a.zero};
+    }
+    case IR::Opcode::BitFieldUExtract: {
+        if (!inst->Arg(1).IsImmediate() || !inst->Arg(2).IsImmediate()) {
+            return {};
+        }
+        const u32 off = inst->Arg(1).U32();
+        const u32 cnt = inst->Arg(2).U32();
+        if (off >= 32 || cnt == 0) {
+            return {~0u, 0u};
+        }
+        const KnownBits x = EvalKnownBits(inst->Arg(0), depth + 1);
+        u32 z = (x.zero >> off) | (off ? (~0u << (32 - off)) : 0u);
+        u32 o = x.one >> off;
+        if (cnt < 32) {
+            const u32 high_mask = ~0u << cnt;
+            z |= high_mask;
+            o &= ~high_mask;
+        }
+        return {z, o};
+    }
+    case IR::Opcode::IAdd32: {
+        const KnownBits a = EvalKnownBits(inst->Arg(0), depth + 1);
+        const KnownBits b = EvalKnownBits(inst->Arg(1), depth + 1);
+        KnownBits out{};
+        for (u32 bit = 0; bit < 32; ++bit) {
+            const u32 m = 1u << bit;
+            if ((a.zero & m) && (b.zero & m)) {
+                out.zero |= m;
+            } else if (((a.zero & m) && (b.one & m)) || ((a.one & m) && (b.zero & m))) {
+                out.one |= m;
+            } else if (!((a.zero & m) || (b.zero & m))) {
+                // Both inputs could be 1 here, so carry out to bit + 1 is unknown.
+                break;
+            }
+        }
+        return out;
+    }
+    case IR::Opcode::IMul32: {
+        const KnownBits a = EvalKnownBits(inst->Arg(0), depth + 1);
+        const KnownBits b = EvalKnownBits(inst->Arg(1), depth + 1);
+        const u32 tz = std::min<u32>(32, std::countr_one(a.zero) + std::countr_one(b.zero));
+        return {tz == 32 ? ~0u : ((1u << tz) - 1u), 0u};
+    }
+    default:
+        return {};
+    }
+}
+
+static bool IsIAddWithImm(const IR::Value& val, IR::Value& base_out, u32& imm_out) {
+    const IR::Inst* inst = val.TryInst();
+    if (!inst || inst->GetOpcode() != IR::Opcode::IAdd32) {
+        return false;
+    }
+    if (inst->Arg(1).IsImmediate()) {
+        base_out = inst->Arg(0);
+        imm_out = inst->Arg(1).U32();
+        return true;
+    }
+    if (inst->Arg(0).IsImmediate()) {
+        base_out = inst->Arg(1);
+        imm_out = inst->Arg(0).U32();
+        return true;
+    }
+    return false;
+}
+
+static bool CanLowerAsTableRuns(const TableSite& site, const SharpReference& tsharp,
+                                const Info& info) {
+    if (info.uses_guest_memory || site.buffer >= info.buffers.size() ||
+        info.buffers[site.buffer].is_written) {
+        return false;
+    }
+    if (site.stride < site.num_dwords || !std::has_single_bit(site.stride)) {
+        return false;
+    }
+    const u32 mask = site.stride - 1;
+    const u32 rem = site.first & mask;
+    if (rem + site.num_dwords > site.stride) {
+        return false;
+    }
+    IR::Value offset0_base{};
+    u32 offset0_imm = 0;
+    const bool offset0_is_add = IsIAddWithImm(site.offset0, offset0_base, offset0_imm);
+    for (u32 i = 0; i < site.num_dwords; ++i) {
+        const IR::Inst* rd = tsharp.dwords[i].TryInst();
+        if (!rd || rd->GetOpcode() != IR::Opcode::ReadConstBuffer || !rd->Arg(0).IsImmediate() ||
+            rd->Arg(0).U32() != site.buffer) {
+            return false;
+        }
+        if (i == 0) {
+            continue;
+        }
+        const IR::Value off = rd->Arg(1);
+        IR::Value off_base{};
+        u32 off_imm = 0;
+        const bool direct = IsIAddWithImm(off, off_base, off_imm) && off_base == site.offset0 &&
+                            off_imm == i;
+        const bool same_add = offset0_is_add && IsIAddWithImm(off, off_base, off_imm) &&
+                              off_base == offset0_base && off_imm == offset0_imm + i;
+        const bool wrapped_to_base = offset0_is_add && offset0_imm + i == 0 && off == offset0_base;
+        if (!direct && !same_add && !wrapped_to_base) {
+            return false;
+        }
+    }
+    const KnownBits kb = EvalKnownBits(site.offset0);
+    return ((kb.zero | kb.one) & mask) == mask && (kb.one & mask) == rem;
+}
+
 // Tables already lowered in this shader, by their form.
 struct TableKey {
+    ImageTableKind kind{};
     u32 buffer, first, stride, num_dwords;
     u32 index_buffer, index_first, index_stride; // Indexed (else ~0u)
-    u32 count_dw, compare;                       // Loop (else ~0u)
+    u32 count_dw, compare;                       // Loop / BitScan / Runs (else ~0u)
+    u32 offset_mask;
+    u32 scalar_index_flat;                       // ScalarIndex or float index scan (else ~0u)
+    u32 image_flags;
     auto operator<=>(const TableKey&) const = default;
 };
 // One entry of a lowered table: its flatbuf dwords and the offset that selects it.
 struct TableEntry {
-    u32 dst{};      // flatbuf dword of T# dword 0
-    u32 cmp_imm{};  // the T# dword offset that selects the entry, or
-    u32 cmp_flat{}; // the flatbuf dword holding it (Indexed records; 0: cmp_imm)
+    u32 dst{};          // flatbuf dword of T# dword 0
+    u32 cmp_imm{};      // the T# dword offset that selects the entry, or
+    u32 cmp_flat{};     // the flatbuf dword holding it (Indexed/Runs; 0: cmp_imm)
+    u32 cmp_end_flat{}; // Runs: upper bound flatbuf dword for [cmp_flat, cmp_end_flat]
 };
 struct LoweredTable {
     u32 index{}; // into Info::image_tables
@@ -1152,8 +1505,20 @@ struct LoweredTable {
 };
 struct DynamicImageTables {
     std::map<TableKey, LoweredTable> tables;
-    // index buffer scans (buffer, first, stride) -> flatbuf dword of their CollectIndices result
-    std::map<std::array<u32, 3>, u32> index_scans;
+    // A bounded scan also depends on the T# table and its offset arithmetic.
+    std::map<std::array<u32, 8>, u32> index_scans;
+    // Float-index scans depend on both the scalar source sequence and the bounded T# table.
+    std::map<std::array<u32, 10>, u32> float_index_scans;
+    // (flat V# dword, source dword byte offset) -> flatbuf dword of the converted scalar index.
+    std::map<std::array<u32, 3>, u32> scalar_indices;
+    // (flat V# dword, size_imm, rem_dw, stride_dw, num_dwords) -> flatbuf dword of run scan.
+    std::map<std::array<u32, 5>, u32> table_run_scans;
+    // Sites that read the same T# records (buffer, first, stride, dwords, offset mask, image flags)
+    // through different index scans share one table over the union of their indices: the scans
+    // found by the planning pass, then the flatbuf dword of their union.
+    std::map<std::array<u32, 6>, std::vector<u32>> group_scans;
+    std::map<std::array<u32, 6>, u32> group_union;
+    bool allow_large = false; // tables with more than PreferredImageTableEntries entries
 };
 
 // Appends ops to the SRT program (before its End) and refreshes the compile-time flatbuf.
@@ -1183,11 +1548,13 @@ static void AppendSrtOps(Info& info, std::initializer_list<u32> ops, u32 new_fla
 // another permutation. The shader runs the instruction once per entry and keeps the result of the
 // entry whose offset equals the one it loaded the T# from: an exact address compare, so any other
 // offset gives 0, the null image, as the all-zero T# an s_buffer_load past num_records returns.
+// `plan`: only finds the site's bound and records its index scan (group_scans), changes no code.
 // Returns false if the T# does not have that form, or no bound gives at most
 // MaxImageTableEntries entries for this draw: the caller then binds the null image (logged and
 // counted, Info::null_image_reads).
 bool LowerDynamicImageTable(const ResourceDiscovery& resource, Info& info, Descriptors& descriptors,
-                            DynamicImageTables& lowering, std::vector<IR::Inst*>& clones) {
+                            DynamicImageTables& lowering,
+                            std::vector<std::pair<IR::Inst*, IR::U1>>& clones, bool plan) {
     auto& tables = lowering.tables;
     IR::Inst& inst = *resource.user;
     const auto inst_info = inst.Flags<IR::TextureInstInfo>();
@@ -1205,6 +1572,12 @@ bool LowerDynamicImageTable(const ResourceDiscovery& resource, Info& info, Descr
     const auto table_src = BufferSource(info, site->buffer);
     if (!table_src) {
         return false;
+    }
+    u32 offset_mask = ~0u;
+    if (const IR::Inst* offset = site->offset0.TryInst();
+        offset && offset->GetOpcode() == IR::Opcode::ShiftRightLogical32 &&
+        offset->Arg(1).IsImmediate() && offset->Arg(1).U32() < 32) {
+        offset_mask >>= offset->Arg(1).U32();
     }
     // The S#: static (the same for every entry), or derived from T# dword 3 (aniso off for
     // single-level images): then one S# per entry, reading that entry's dword 3.
@@ -1231,16 +1604,17 @@ bool LowerDynamicImageTable(const ResourceDiscovery& resource, Info& info, Descr
     // table keeps only the bound it was made for (its bucket must stay the same for the shader to
     // be reused; the bounds before it do not matter once it fits), or every bound when none fits
     // (so that a draw one of them fits re-specializes).
-    std::array<ImageTableBound, 3> bounds{};
+    std::array<ImageTableBound, MaxImageTableBounds> bounds{};
     u32 num_bounds = 0;
     u32 chosen = ~0u, num_entries = 0, reached = 0;
+    u32 scalar_index_flat = ~0u;
     const auto try_bound = [&](const ImageTableBound& b) {
         bounds[num_bounds] = b;
         const u64 n = b.Entries(info.flattened_ud_buf.data());
-        const u32 bucket_entries = ImageTableBucketEntries(ImageTableBucket(n));
-        if (bucket_entries <= MaxImageTableEntries) {
+        // A bound of many entries takes the slots of other tables: a later one may be tighter.
+        if (n <= PreferredImageTableEntries) {
             chosen = num_bounds;
-            num_entries = bucket_entries;
+            num_entries = ImageTableBucketEntries(ImageTableBucket(n));
             reached = static_cast<u32>(n);
         }
         ++num_bounds;
@@ -1269,15 +1643,26 @@ bool LowerDynamicImageTable(const ResourceDiscovery& resource, Info& info, Descr
             index_first = a->add;
             index_stride = a->mul;
             // the distinct indices the buffer's records hold, found by the SRT program
-            const std::array<u32, 3> scan{index_buffer, index_first, index_stride};
+            const std::array<u32, 8> scan{index_buffer, index_first, index_stride,
+                offset_mask == ~0u ? ~0u : site->buffer, site->first, site->stride,
+                site->num_dwords, offset_mask};
             auto it = lowering.index_scans.find(scan);
             if (it == lowering.index_scans.end()) {
                 const u32 dst = info.srt_info.flattened_bufsize_dw;
-                AppendSrtOps(info,
-                             {static_cast<u32>(SrtOp::CollectIndices), u32(index_src->vs),
-                              index_src->size_imm, index_first * 4, index_stride * 4,
-                              MaxImageTableIndexRecords, dst},
-                             1 + SrtMaxTableIndices);
+                if (offset_mask != ~0u) {
+                    AppendSrtOps(info,
+                                 {static_cast<u32>(SrtOp::CollectBoundedIndices), u32(index_src->vs),
+                                  index_src->size_imm, index_first * 4, index_stride * 4,
+                                  MaxImageTableIndexRecords, dst, u32(table_src->vs), table_src->size_imm,
+                                  site->first, site->stride, site->num_dwords, offset_mask},
+                                 1 + SrtMaxTableIndices);
+                } else {
+                    AppendSrtOps(info,
+                                 {static_cast<u32>(SrtOp::CollectIndices), u32(index_src->vs),
+                                  index_src->size_imm, index_first * 4, index_stride * 4,
+                                  MaxImageTableIndexRecords, dst},
+                                 1 + SrtMaxTableIndices);
+                }
                 info.RefreshFlatBuf();
                 it = lowering.index_scans.emplace(scan, dst).first;
             }
@@ -1285,6 +1670,87 @@ bool LowerDynamicImageTable(const ResourceDiscovery& resource, Info& info, Descr
             b.kind = ImageTableKind::Indexed;
             b.count_dw = static_cast<SharpLocation>(it->second);
             fits = try_bound(b);
+        }
+    }
+    if (!fits) {
+        if (const auto source = MatchFormattedRawIndex(site->leaf, info)) {
+            index_buffer = source->binding;
+            index_first = source->byte_off / 4;
+            index_stride = source->byte_stride / 4;
+            const std::array<u32, 8> scan{index_buffer, index_first, index_stride, site->buffer,
+                                          site->first, site->stride, site->num_dwords, offset_mask};
+            auto it = lowering.index_scans.find(scan);
+            if (it == lowering.index_scans.end()) {
+                const u32 dst = info.srt_info.flattened_bufsize_dw;
+                AppendSrtOps(info,
+                             {static_cast<u32>(SrtOp::CollectBoundedIndices), u32(source->vs),
+                              source->size_imm, source->byte_off, source->byte_stride,
+                              MaxImageTableIndexRecords, dst, u32(table_src->vs), table_src->size_imm,
+                              site->first, site->stride, site->num_dwords, offset_mask},
+                             1 + SrtMaxTableIndices);
+                info.RefreshFlatBuf();
+                it = lowering.index_scans.emplace(scan, dst).first;
+            }
+            scalar_index_flat = it->second;
+            ImageTableBound b{};
+            b.kind = ImageTableKind::Indexed;
+            b.count_dw = static_cast<SharpLocation>(it->second);
+            fits = try_bound(b);
+        }
+    }
+    if (!fits) {
+        if (const auto source = MatchScalarFloatIndex(site->leaf, info)) {
+            if (source->byte_stride != 0) {
+                const std::array<u32, 10> scan{
+                    u32(source->vs), source->size_imm, source->byte_off, source->byte_stride,
+                    u32(table_src->vs), table_src->size_imm, site->first, site->stride,
+                    site->num_dwords, offset_mask};
+                auto it = lowering.float_index_scans.find(scan);
+                if (it == lowering.float_index_scans.end()) {
+                    const u32 dst = info.srt_info.flattened_bufsize_dw;
+                    AppendSrtOps(info,
+                                 {static_cast<u32>(SrtOp::CollectBoundedFloatIndices),
+                                  u32(source->vs), source->size_imm, source->byte_off,
+                                  source->byte_stride, MaxImageTableIndexRecords, dst,
+                                  u32(table_src->vs), table_src->size_imm, site->first,
+                                  site->stride, site->num_dwords, offset_mask},
+                                 1 + SrtMaxTableIndices);
+                    info.RefreshFlatBuf();
+                    it = lowering.float_index_scans.emplace(scan, dst).first;
+                }
+                scalar_index_flat = it->second;
+                index_buffer = source->binding;
+                index_first = source->byte_off / 4;
+                index_stride = source->byte_stride / 4;
+                ImageTableBound b{};
+                b.kind = ImageTableKind::Indexed;
+                b.count_dw = static_cast<SharpLocation>(scalar_index_flat);
+                fits = try_bound(b);
+            } else {
+                const std::array<u32, 3> scalar_key{u32(source->vs), source->size_imm,
+                                                    source->byte_off};
+                auto it = lowering.scalar_indices.find(scalar_key);
+                if (it == lowering.scalar_indices.end()) {
+                    const u32 raw_dw = info.srt_info.flattened_bufsize_dw;
+                    const u32 index_dw = raw_dw + 1;
+                    if (index_dw >= UNKNOWN_LOCATION) {
+                        return false;
+                    }
+                    AppendSrtOps(info,
+                                 {static_cast<u32>(SrtOp::CopyBufferDwords), u32(source->vs),
+                                  source->size_imm,
+                                  source->byte_off, 1, raw_dw, 0, 0,
+                                  static_cast<u32>(SrtOp::F32ToU32), raw_dw, index_dw},
+                                 2);
+                    info.RefreshFlatBuf();
+                    it = lowering.scalar_indices.emplace(scalar_key, index_dw).first;
+                }
+                scalar_index_flat = it->second;
+                ImageTableBound b{};
+                b.kind = ImageTableKind::ScalarIndex;
+                b.count_dw = static_cast<SharpLocation>(scalar_index_flat);
+                fits = try_bound(b);
+            }
         }
     }
     if (!fits) {
@@ -1297,6 +1763,42 @@ bool LowerDynamicImageTable(const ResourceDiscovery& resource, Info& info, Descr
             fits = try_bound(*bitscan);
         }
     }
+    if (!fits && num_bounds < bounds.size() && CanLowerAsTableRuns(*site, tsharp, info)) {
+        const u32 rem = site->first & (site->stride - 1);
+        const std::array<u32, 5> run_key{u32(table_src->vs), table_src->size_imm, rem,
+                                         site->stride, site->num_dwords};
+        auto it = lowering.table_run_scans.find(run_key);
+        if (it == lowering.table_run_scans.end()) {
+            const u32 dst = info.srt_info.flattened_bufsize_dw;
+            AppendSrtOps(info,
+                         {static_cast<u32>(SrtOp::CollectTableRuns), u32(table_src->vs),
+                          table_src->size_imm, rem, site->stride, site->num_dwords,
+                          MaxImageTableRunRecords, dst},
+                         1 + 2 * SrtMaxTableIndices);
+            info.RefreshFlatBuf();
+            it = lowering.table_run_scans.emplace(run_key, dst).first;
+        }
+        ImageTableBound b{};
+        b.kind = ImageTableKind::Runs;
+        b.vs = table_src->vs;
+        b.size_imm = table_src->size_imm;
+        b.first_dw = rem;
+        b.stride_dw = site->stride;
+        b.count_dw = static_cast<SharpLocation>(it->second);
+        fits = try_bound(b);
+    }
+    if (!fits && num_bounds != 0 && !lowering.allow_large) {
+        return false; // after the sites with a small bound: their tables get the image slots first
+    }
+    for (u32 i = 0; !fits && i < num_bounds; ++i) { // none is small: the smallest that can be bound
+        const u64 n = bounds[i].Entries(info.flattened_ud_buf.data());
+        if (n <= MaxImageTableEntries && (chosen == ~0u || n < num_entries)) {
+            chosen = i;
+            num_entries = ImageTableBucketEntries(ImageTableBucket(n));
+            reached = static_cast<u32>(n);
+        }
+    }
+    fits = chosen != ~0u;
     if (num_bounds == 0) {
         LOG_ERROR(Render_Recompiler,
                   "{} at pc {:#x}: T# table in buffer {} (dword {} + {} * index): no bound for its "
@@ -1312,17 +1814,47 @@ bool LowerDynamicImageTable(const ResourceDiscovery& resource, Info& info, Descr
         chosen = 0;
     }
     const ImageTableKind kind = fits ? bounds[chosen].kind : ImageTableKind::None;
-    TableKey key{site->buffer, site->first, site->stride, site->num_dwords, ~0u, ~0u, ~0u, ~0u, ~0u};
-    if (kind == ImageTableKind::Indexed) {
+    const u32 table_first =
+        kind == ImageTableKind::Runs ? (site->first & (site->stride - 1)) : site->first;
+    const u32 image_flags = u32(inst_info.is_depth) | (u32(inst_info.is_array) << 1) |
+                            (u32(inst_info.is_r128) << 2) | (u32(tsharp.post_op) << 3);
+    TableKey key{kind, site->buffer, table_first, site->stride, site->num_dwords, ~0u, ~0u, ~0u,
+                 ~0u, ~0u, offset_mask, ~0u, image_flags};
+    const std::array<u32, 6> group{site->buffer, table_first, site->stride, site->num_dwords,
+                                   offset_mask, image_flags};
+    if (plan) {
+        if (kind == ImageTableKind::Indexed && reached <= PreferredImageTableEntries) {
+            auto& scans = lowering.group_scans[group];
+            if (std::ranges::find(scans, u32(bounds[0].count_dw)) == scans.end()) {
+                scans.push_back(bounds[0].count_dw);
+            }
+        }
+        return false;
+    }
+    const auto merged = kind == ImageTableKind::Indexed ? lowering.group_union.find(group)
+                                                        : lowering.group_union.end();
+    if (merged != lowering.group_union.end()) {
+        bounds[0].count_dw = static_cast<SharpLocation>(merged->second);
+        const u64 n = bounds[0].Entries(info.flattened_ud_buf.data());
+        num_entries = ImageTableBucketEntries(ImageTableBucket(n));
+        reached = static_cast<u32>(n);
+        key.count_dw = merged->second;
+    } else if (kind == ImageTableKind::Indexed) {
+        key.count_dw = bounds[0].count_dw;
         key.index_buffer = index_buffer;
         key.index_first = index_first;
         key.index_stride = index_stride;
+        key.scalar_index_flat = scalar_index_flat;
     } else if (kind == ImageTableKind::Loop) {
         key.count_dw = bounds[chosen].count_dw;
         key.compare = static_cast<u32>(bounds[chosen].compare);
     } else if (kind == ImageTableKind::BitScan) {
         key.count_dw = bounds[chosen].count_dw;
         key.compare = bounds[chosen].size_imm;
+    } else if (kind == ImageTableKind::ScalarIndex) {
+        key.scalar_index_flat = scalar_index_flat;
+    } else if (kind == ImageTableKind::Runs) {
+        key.count_dw = bounds[chosen].count_dw;
     }
 
     // The table: found (another site reads it) or added, its entries copied by the SRT program.
@@ -1347,14 +1879,15 @@ bool LowerDynamicImageTable(const ResourceDiscovery& resource, Info& info, Descr
         }
     }
     if (it == tables.end()) {
-        if (info.image_tables.size() == info.image_tables.capacity()) {
-            LOG_ERROR(Render_Recompiler, "{} at pc {:#x}: too many T# tables", IR::NameOf(op), pc);
+        if (info.image_tables.size() >= MaxImageTables) {
+            LOG_ERROR(Render_Recompiler, "{} at pc {:#x}: too many T# tables (limit {})",
+                      IR::NameOf(op), pc, MaxImageTables);
             return false;
         }
         ImageTableResource t{};
         t.kind = kind;
         t.table_buffer = site->buffer;
-        t.first_dw = site->first;
+        t.first_dw = table_first;
         t.stride_dw = site->stride;
         t.num_dwords = nd;
         t.index_buffer = kind == ImageTableKind::Indexed ? index_buffer : ~0u;
@@ -1362,13 +1895,28 @@ bool LowerDynamicImageTable(const ResourceDiscovery& resource, Info& info, Descr
         t.num_bounds = num_bounds;
         t.bounds = bounds;
         t.num_entries = num_entries;
+        if (const auto* pool = t_table_capacity; pool && info.image_tables.size() < pool->size()) {
+            // a further permutation of the program: room for what the others reached
+            const ImageTableResource& p = (*pool)[info.image_tables.size()];
+            if (PoolsTableCapacity(kind) && p.SameTable(t)) {
+                t.num_entries = std::max(t.num_entries, p.num_entries);
+            }
+        }
         if (kind != ImageTableKind::None && info.images.size() + t.num_entries > NUM_IMAGES) {
             LOG_ERROR(Render_Recompiler, "{} at pc {:#x}: no image slots left for a T# table",
                       IR::NameOf(op), pc);
             t.kind = ImageTableKind::None;
             t.num_entries = 0;
         }
+        if (t.kind != ImageTableKind::None && sampler_per_entry &&
+            info.samplers.size() + t.num_entries > NUM_SAMPLERS) {
+            LOG_ERROR(Render_Recompiler, "{} at pc {:#x}: no sampler slots left for a T# table",
+                      IR::NameOf(op), pc);
+            t.kind = ImageTableKind::None;
+            t.num_entries = 0;
+        }
         if (t.kind != ImageTableKind::None && t.kind != ImageTableKind::Indexed &&
+            t.kind != ImageTableKind::Runs &&
             (u64(site->first) + u64(site->stride) * (t.num_entries - 1) + nd) * 4 > 0xFFFFFFFFull) {
             // the byte offset of a record the entries copy does not fit the 32 bits the SRT
             // program (and s_buffer_load) offsets have
@@ -1385,15 +1933,34 @@ bool LowerDynamicImageTable(const ResourceDiscovery& resource, Info& info, Descr
             u32 next_cmp = dst0 + t.num_entries * nd;
             for (u32 k = 0; k < t.num_entries; ++k) {
                 const u32 dst = dst0 + k * nd;
-                if (kind == ImageTableKind::Indexed) {
-                    // distinct index k (index 0 first; past the count: index 0 again)
-                    const u32 idx = bounds[chosen].count_dw + 1 + k;
+                if (kind == ImageTableKind::Runs) {
+                    const u32 run_info_dw = bounds[chosen].count_dw + 1 + 2 * k;
                     AppendSrtOps(info,
-                                 {static_cast<u32>(SrtOp::CopyIndexedDwords), u32(table_src->vs),
-                                  table_src->size_imm, site->first, site->stride, idx, nd, dst,
-                                  next_cmp},
+                                 {static_cast<u32>(SrtOp::CopyRunDwords), u32(table_src->vs),
+                                  table_src->size_imm, run_info_dw, nd, dst},
                                  0);
-                    lowered.entries.push_back(TableEntry{dst, 0, next_cmp++});
+                    lowered.entries.push_back(TableEntry{dst, 0, run_info_dw, run_info_dw + 1});
+                    continue;
+                }
+                if (kind == ImageTableKind::Indexed || kind == ImageTableKind::ScalarIndex) {
+                    // Indexed: distinct index k (index 0 first; past the count: unused).
+                    // ScalarIndex: the single converted index is already in this flat dword.
+                    const u32 idx = kind == ImageTableKind::Indexed
+                                        ? (bounds[chosen].count_dw + 1 + k) |
+                                              (k ? SrtIndexedUnusedIfZero : 0)
+                                        : bounds[chosen].count_dw;
+                    if (offset_mask != ~0u) {
+                        AppendSrtOps(info,
+                                     {static_cast<u32>(SrtOp::CopyIndexedDwordsMasked), u32(table_src->vs),
+                                      table_src->size_imm, site->first, site->stride, idx, nd, dst,
+                                      next_cmp, offset_mask}, 0);
+                    } else {
+                        AppendSrtOps(info,
+                                     {static_cast<u32>(SrtOp::CopyIndexedDwords), u32(table_src->vs),
+                                      table_src->size_imm, site->first, site->stride, idx, nd, dst,
+                                      next_cmp}, 0);
+                    }
+                    lowered.entries.push_back(TableEntry{dst, 0, next_cmp++, 0});
                     continue;
                 }
                 const u32 guard = kind == ImageTableKind::Loop
@@ -1404,7 +1971,7 @@ bool LowerDynamicImageTable(const ResourceDiscovery& resource, Info& info, Descr
                               table_src->size_imm, (site->first + site->stride * k) * 4, nd, dst,
                               guard, k},
                              0);
-                lowered.entries.push_back(TableEntry{dst, site->first + site->stride * k, 0});
+                lowered.entries.push_back(TableEntry{dst, site->first + site->stride * k, 0, 0});
             }
             info.srt_info.flattened_bufsize_dw = next_cmp;
             info.RefreshFlatBuf();
@@ -1418,9 +1985,16 @@ bool LowerDynamicImageTable(const ResourceDiscovery& resource, Info& info, Descr
     if (table.kind == ImageTableKind::None) {
         LOG_ERROR(Render_Recompiler,
                   "{} at pc {:#x}: T# table in buffer {} (dword {} + {} * index): no bound gives at "
-                  "most {} entries for this draw ({} by its first bound), not bound",
+                    "most {} entries for this draw ({} by its first bound, index leaf {}, {} candidates), "
+                    "not bound",
                   IR::NameOf(op), pc, site->buffer, site->first, site->stride, MaxImageTableEntries,
-                  bounds[0].Entries(info.flattened_ud_buf.data()));
+                    bounds[0].Entries(info.flattened_ud_buf.data()),
+                    IR::NameOf(site->leaf->GetOpcode()), num_bounds);
+          for (u32 i = 0; i < num_bounds; ++i) {
+              LOG_ERROR(Render_Recompiler, "T# bound candidate {} kind {} gives {} entries", i,
+                        static_cast<u32>(bounds[i].kind),
+                        bounds[i].Entries(info.flattened_ud_buf.data()));
+          }
         return false;
     }
     const auto entry_image = [&](u32 k) {
@@ -1457,17 +2031,31 @@ bool LowerDynamicImageTable(const ResourceDiscovery& resource, Info& info, Descr
             s.post_op_tsharp_dw3_off = static_cast<SharpLocation>(e.dst + 3);
             sampler_binding = descriptors.Add(s);
         }
+        IR::U1 hit;
+        if (e.cmp_end_flat != 0) {
+            IR::U32 cmp_start =
+                ir.ReadConst(ir.CompositeConstruct(ir.Imm32(0u), ir.Imm32(0u)), ir.Imm32(0u));
+            cmp_start.Inst()->SetFlags<u16>(static_cast<u16>(e.cmp_flat));
+            IR::U32 cmp_end =
+                ir.ReadConst(ir.CompositeConstruct(ir.Imm32(0u), ir.Imm32(0u)), ir.Imm32(0u));
+            cmp_end.Inst()->SetFlags<u16>(static_cast<u16>(e.cmp_end_flat));
+            hit = ir.LogicalAnd(
+                ir.IGreaterThanEqual(IR::U32{site->offset0}, cmp_start, false),
+                ir.ILessThanEqual(IR::U32{site->offset0}, cmp_end, false));
+        } else {
+            IR::U32 cmp = ir.Imm32(e.cmp_imm);
+            if (e.cmp_flat != 0) {
+                IR::U32 flat =
+                    ir.ReadConst(ir.CompositeConstruct(ir.Imm32(0u), ir.Imm32(0u)), ir.Imm32(0u));
+                flat.Inst()->SetFlags<u16>(static_cast<u16>(e.cmp_flat));
+                cmp = flat;
+            }
+            hit = ir.IEqual(IR::U32{site->offset0}, cmp);
+        }
         IR::Inst* clone = &*inst.GetParent()->PrependNewInst(
             IR::Block::InstructionList::s_iterator_to(inst), inst);
         clone->SetArg(0, ir.Imm32(is_sample ? (image_binding | sampler_binding << 16) : image_binding));
-        clones.push_back(clone);
-        IR::U32 cmp = ir.Imm32(e.cmp_imm);
-        if (e.cmp_flat != 0) {
-            IR::U32 flat = ir.ReadConst(ir.CompositeConstruct(ir.Imm32(0u), ir.Imm32(0u)), ir.Imm32(0u));
-            flat.Inst()->SetFlags<u16>(static_cast<u16>(e.cmp_flat));
-            cmp = flat;
-        }
-        const IR::U1 hit = ir.IEqual(IR::U32{site->offset0}, cmp);
+        clones.emplace_back(clone, hit);
         for (u32 c = 0; c < 4; ++c) {
             result[c] = IR::F32{ir.Select(hit, ir.CompositeExtract(IR::Value{clone}, c), result[c])};
         }
@@ -1475,11 +2063,13 @@ bool LowerDynamicImageTable(const ResourceDiscovery& resource, Info& info, Descr
     LOG_INFO(Render_Recompiler,
              "{} at pc {:#x}: T# table {} in buffer {} (dword {} + {} * index), {} entries bound ({}, "
              "{} reached by this draw)",
-             IR::NameOf(op), pc, table_index, site->buffer, site->first, site->stride, n,
-             table.kind == ImageTableKind::Records   ? "records"
-             : table.kind == ImageTableKind::Indexed ? "indexed"
-             : table.kind == ImageTableKind::BitScan ? "bitscan"
-                                                     : "loop",
+             IR::NameOf(op), pc, table_index, site->buffer, table.first_dw, site->stride, n,
+             table.kind == ImageTableKind::Records       ? "records"
+             : table.kind == ImageTableKind::Indexed     ? "indexed"
+             : table.kind == ImageTableKind::ScalarIndex ? "scalar-index"
+             : table.kind == ImageTableKind::BitScan     ? "bitscan"
+             : table.kind == ImageTableKind::Runs        ? "runs"
+                                                         : "loop",
              table.reached);
     inst.ReplaceUsesWith(ir.CompositeConstruct(result[0], result[1], result[2], result[3]));
     return true;
@@ -1791,7 +2381,7 @@ void PatchBufferArgs(IR::Inst& inst, Info& info) {
 }
 
 void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image_res,
-                          const AmdGpu::Image& image, const Profile& profile) {
+                          const AmdGpu::Image& image, const Profile& profile, IR::U1 cond = {}) {
     const auto handle = inst.Arg(0);
     const auto& sampler_res = info.samplers[(handle.U32() >> 16) & 0xFFFF];
     const auto sampler = sampler_res.GetSharp(info);
@@ -1925,11 +2515,16 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
 
     const bool is_msaa = view_type == AmdGpu::ImageType::Color2DMsaa ||
                          view_type == AmdGpu::ImageType::Color2DMsaaArray;
+    const bool explicit_lod = inst_info.has_lod || inst_info.force_level0;
+    const bool can_guard =
+        !cond.IsEmpty() && (is_msaa || inst_info.is_gather || (!inst_info.has_derivatives && explicit_lod));
+    const IR::U1 sample_cond = can_guard ? cond : IR::U1{};
     const bool unnormalized = sampler.force_unnormalized || inst_info.is_unnormalized;
     const bool needs_dimentions = (!is_msaa && unnormalized) || (is_msaa && !unnormalized);
     const auto dimensions =
-        needs_dimentions ? ir.ImageQueryDimension(handle, ir.Imm32(0u), ir.Imm1(false), inst_info)
-                         : IR::Value{};
+        needs_dimentions
+            ? ir.ImageQueryDimension(handle, ir.Imm32(0u), ir.Imm1(false), inst_info, sample_cond)
+            : IR::Value{};
     const auto get_coord = [&](u32 coord_idx, u32 dim_idx) -> IR::Value {
         const auto coord = get_addr_reg(coord_idx);
         if (is_msaa) {
@@ -1990,7 +2585,6 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
     }();
 
     ASSERT(!inst_info.has_lod || !inst_info.has_lod_clamp);
-    const bool explicit_lod = inst_info.has_lod || inst_info.force_level0;
     const IR::F32 lod = add_sampler_bias(inst_info.has_lod        ? get_addr_reg(addr_reg++)
                                          : inst_info.force_level0 ? ir.Imm32(0.0f)
                                                                   : IR::F32{});
@@ -2001,13 +2595,13 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
 
     auto texel = [&] -> IR::Value {
         if (is_msaa) {
-            return ir.ImageRead(handle, coords, {}, ir.Imm32(0U), inst_info);
+            return ir.ImageRead(handle, coords, {}, ir.Imm32(0U), inst_info, sample_cond);
         }
         if (inst_info.is_gather) {
             if (inst_info.is_depth) {
-                return ir.ImageGatherDref(handle, coords, offset, dref, inst_info);
+                return ir.ImageGatherDref(handle, coords, offset, dref, inst_info, sample_cond);
             }
-            return ir.ImageGather(handle, coords, offset, inst_info);
+            return ir.ImageGather(handle, coords, offset, inst_info, sample_cond);
         }
         if (inst_info.has_derivatives) {
             return ir.ImageGradient(handle, coords, derivatives_dx, derivatives_dy, offset,
@@ -2015,12 +2609,13 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
         }
         if (inst_info.is_depth) {
             if (explicit_lod) {
-                return ir.ImageSampleDrefExplicitLod(handle, coords, dref, lod, offset, inst_info);
+                return ir.ImageSampleDrefExplicitLod(handle, coords, dref, lod, offset, inst_info,
+                                                     sample_cond);
             }
             return ir.ImageSampleDrefImplicitLod(handle, coords, dref, bias, offset, inst_info);
         }
         if (explicit_lod) {
-            return ir.ImageSampleExplicitLod(handle, coords, lod, offset, inst_info);
+            return ir.ImageSampleExplicitLod(handle, coords, lod, offset, inst_info, sample_cond);
         }
         return ir.ImageSampleImplicitLod(handle, coords, bias, offset, inst_info);
     }();
@@ -2032,7 +2627,7 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
     inst.ReplaceUsesWith(converted);
 }
 
-void PatchImageArgs(IR::Inst& inst, Info& info, const Profile& profile) {
+void PatchImageArgs(IR::Inst& inst, Info& info, const Profile& profile, IR::U1 cond = {}) {
     const auto image_handle = inst.Arg(0);
     const auto binding_index = image_handle.U32() & 0xFFFF;
     const auto& image_res = info.images[binding_index];
@@ -2048,7 +2643,7 @@ void PatchImageArgs(IR::Inst& inst, Info& info, const Profile& profile) {
         IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
         const IR::Value dims = ir.ImageQueryDimension(image_handle, IR::U32{inst.Arg(1)},
                                                       IR::U1{inst.Arg(2)},
-                                                      inst.Flags<IR::TextureInstInfo>());
+                                                      inst.Flags<IR::TextureInstInfo>(), cond);
         const bool array = image.GetViewType(image_res.is_array) == AmdGpu::ImageType::Color2DArray;
         const IR::Value zero{ir.Imm32(0u)};
         inst.ReplaceUsesWith(ir.CompositeConstruct(
@@ -2059,7 +2654,7 @@ void PatchImageArgs(IR::Inst& inst, Info& info, const Profile& profile) {
 
     // Sample instructions must be handled separately using address register data.
     if (inst.GetOpcode() == IR::Opcode::ImageSampleRaw) {
-        return PatchImageSampleArgs(inst, info, image_res, image, profile);
+        return PatchImageSampleArgs(inst, info, image_res, image, profile, cond);
     }
 
     IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
@@ -2130,7 +2725,7 @@ void PatchImageArgs(IR::Inst& inst, Info& info, const Profile& profile) {
 
     const auto is_storage = image_res.is_written;
     if (inst.GetOpcode() == IR::Opcode::ImageRead) {
-        auto texel = ir.ImageRead(image_handle, coords, lod, ms, inst_info);
+        auto texel = ir.ImageRead(image_handle, coords, lod, ms, inst_info, cond);
         if (is_storage) {
             // Storage image requires shader swizzle.
             texel = ApplySwizzle(ir, texel, image.DstSelect());
@@ -2196,12 +2791,39 @@ void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resou
     }
     // PS4Recomp: reads through T#s the shader loads from a table at run time, once every buffer
     // has its binding (the table's); the others read the null image (PatchImageSharp)
-    std::vector<IR::Inst*> table_clones;
+    std::vector<std::pair<IR::Inst*, IR::U1>> table_clones;
     DynamicImageTables tables;
     for (const size_t i : deferred) {
-        if (LowerDynamicImageTable(resources[i], info, descriptors, tables, table_clones)) {
-            lowered[i] = true;
-        } else {
+        LowerDynamicImageTable(resources[i], info, descriptors, tables, table_clones, true);
+    }
+    for (const auto& [group, scans] : tables.group_scans) {
+        if (scans.size() < 2) {
+            continue;
+        }
+        u32 all = scans[0];
+        for (size_t k = 1; k < scans.size(); ++k) {
+            const u32 dst = info.srt_info.flattened_bufsize_dw;
+            AppendSrtOps(info, {static_cast<u32>(SrtOp::MergeIndices), all, scans[k], dst},
+                         1 + SrtMaxTableIndices);
+            all = dst;
+        }
+        info.RefreshFlatBuf();
+        // more indices together than a table may have entries: a table per scan
+        if (info.flattened_ud_buf[all] <= PreferredImageTableEntries) {
+            tables.group_union.emplace(group, all);
+        }
+    }
+    for (const bool large : {false, true}) {
+        tables.allow_large = large;
+        for (const size_t i : deferred) {
+            if (!lowered[i] &&
+                LowerDynamicImageTable(resources[i], info, descriptors, tables, table_clones, false)) {
+                lowered[i] = true;
+            }
+        }
+    }
+    for (const size_t i : deferred) {
+        if (!lowered[i]) {
             PatchImageSharp(resources[i], info, descriptors, profile);
         }
     }
@@ -2221,8 +2843,11 @@ void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resou
             PatchGlobalDataShareAccess(inst, info, descriptors, profile);
         }
     }
-    for (IR::Inst* clone : table_clones) {
-        PatchImageArgs(*clone, info, profile);
+    if (!info.image_tables.empty()) {
+        info.PadTableEntries();
+    }
+    for (const auto& [clone, cond] : table_clones) {
+        PatchImageArgs(*clone, info, profile, cond);
     }
 }
 

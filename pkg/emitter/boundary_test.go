@@ -38,6 +38,7 @@ var boundaryStubs = [][2]string{
 	{"_stub_pthread_setspecific", "shim_pthread_setspecific"},
 	{"_stub_pthread_key_create", "shim_pthread_key_create"},
 	{"_stub_test_heap_bump", "shim_test_heap_bump"},
+	{"_stub_pthread_exit", "shim_pthread_exit"},
 }
 
 // boundaryOutputChecks are further strings a case's output must contain exactly once.
@@ -357,6 +358,7 @@ func TestGuestStateBoundary(t *testing.T) {
 		{"helper-calls-keep-registers", "helpers", nil, false},
 		{"thread-start-and-tls", "thread", nil, false},
 		{"shim-sets-ctx-rip", "rip", nil, false},
+		{"memory-pool-commit-maps", "memory-pool", nil, false},
 		{"stall-profile-in-guest-code", "profile", []string{"PS4_STALL_PROFILE=20"}, false},
 		{"crash-in-guest-code", "crash", nil, true},
 		{"guest-longjmp-stops", "longjmp", nil, true},
@@ -364,6 +366,7 @@ func TestGuestStateBoundary(t *testing.T) {
 		{"ret-from-tail-called-frame", "cold-return", nil, false},
 		{"ret-to-no-resume-point-reports", "ret-no-resume-point", nil, true},
 		{"module-info-segments-and-handles", "module-info", nil, false},
+		{"entry-frame-terminates-stack-walks", "entry-frame", nil, false},
 		{"unresolved-import-plt-reports", "unresolved-plt", nil, true},
 		{"unresolved-import-named-reports", "unresolved-named", nil, true},
 		{"unresolved-import-got-reports", "unresolved-got", nil, true},

@@ -81,6 +81,7 @@ struct OutVar {
     u32 id{};
     u32 type{}; ///< pointee
     bool position{};
+    bool layer{};  ///< the Layer builtin (render target index)
     bool stored{}; ///< position or a Location output (the others are only zeroed)
     u32 location{};
     ScalarType base{ScalarType::Float};
@@ -528,6 +529,15 @@ void Rewriter::Analyze() {
                     have_position = true;
                     break;
                 }
+                case spv::BuiltInLayer: {
+                    if (!ScalarInfo(pointee, v.base, v.components, v.element) ||
+                        v.base == ScalarType::Float || v.components != 1) {
+                        Fail("Layer output is not an integer");
+                    }
+                    v.layer = v.stored = info.layer = true;
+                    v.value_type = pointee;
+                    break;
+                }
                 case spv::BuiltInPointSize:
                 case spv::BuiltInClipDistance:
                 case spv::BuiltInCullDistance:
@@ -634,7 +644,7 @@ void Rewriter::Analyze() {
     // Record slots: the varyings sorted by location.
     std::vector<OutVar*> locations;
     for (OutVar& v : out_vars) {
-        if (v.stored && !v.position) {
+        if (v.stored && !v.position && !v.layer) {
             locations.push_back(&v);
         }
     }
@@ -647,6 +657,11 @@ void Rewriter::Analyze() {
         locations[i]->slot = static_cast<u32>(i) + 1;
         info.varyings.push_back(
             {locations[i]->location, locations[i]->components, locations[i]->base});
+    }
+    for (OutVar& v : out_vars) {
+        if (v.layer) {
+            v.slot = static_cast<u32>(locations.size()) + 1;
+        }
     }
 }
 
@@ -1115,6 +1130,10 @@ std::string PassThroughSource(const GeometryInfo& info, std::span<const StageInp
                             input.components == 1 ? scalar : type, value);
     }
     std::string source = "#include <metal_stdlib>\nusing namespace metal;\n\n";
+    if (info.layer) {
+        members += "    uint layer [[render_target_array_index]];\n";
+        body += fmt::format("    o.layer = r[{}];\n", (info.varyings.size() + 1) * 4);
+    }
     source += "struct GsOut {\n    float4 position [[position]];\n" + members + "};\n\n";
     source += fmt::format("static inline GsOut bb_gs_pass_impl(uint vid,\n"
                           "                                    const device uint* records) {{\n"

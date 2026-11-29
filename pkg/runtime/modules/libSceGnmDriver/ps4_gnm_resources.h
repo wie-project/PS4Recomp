@@ -401,6 +401,14 @@ struct ImageDesc {
     uint32_t NumViewLayers(bool is_array) const;
 };
 bool DecodeImage(const uint32_t* dwords, uint32_t num_dwords, ImageDesc* out);
+// Where a storage write to a linear image lands in guest memory, for the CPU to read it there
+// (exposure and occlusion readbacks). False for images that are tiled, multisampled, compressed,
+// 3D or views of a part of a surface.
+struct LinearStore {
+    uint64_t address, row_bytes, slice_bytes;
+    uint32_t width, height, slices;
+};
+bool LinearStoreLayout(const ImageDesc& img, LinearStore* out);
 // T#s DecodeImage found valid but no Metal texture can be made of (decoded as invalid: a null
 // binding). The unused entries of T# tables decode to such T#s.
 uint64_t UncreatableImageCount();
@@ -541,7 +549,7 @@ enum : uint32_t {
     CB_COLOR_PITCH = 1, CB_COLOR_SLICE = 2, CB_COLOR_VIEW = 3, CB_COLOR_INFO = 4,
     CB_COLOR_ATTRIB = 5, CB_COLOR_DCC_CONTROL = 6, CB_COLOR_CMASK = 7, CB_COLOR_CMASK_SLICE = 8,
     CB_COLOR_FMASK = 9, CB_COLOR_FMASK_SLICE = 10, CB_COLOR_CLEAR_WORD0 = 11,
-    CB_COLOR_CLEAR_WORD1 = 12,
+    CB_COLOR_CLEAR_WORD1 = 12, CB_COLOR_DCC_BASE = 13,
     VGT_PRIMITIVE_TYPE = 0xC242,       // uconfig on CI/Liverpool
 };
 } // namespace reg
@@ -576,6 +584,7 @@ struct ColorTarget {
     bool alt_tile_mode = false;
     uint32_t endian = 0;
     uint64_t cmask_address = 0, fmask_address = 0;
+    uint64_t dcc_address = 0;
     uint32_t clear_word0 = 0, clear_word1 = 0;
     uint32_t target_mask = 0;    // CB_TARGET_MASK nibble (RGBA bits of the *memory* components)
     uint32_t shader_mask = 0;    // CB_SHADER_MASK nibble
@@ -591,6 +600,11 @@ struct ColorTarget {
     SurfaceDesc ToSurfaceDesc() const;
     void GetLayout(SurfaceLayout* out) const;
 };
+
+// A T# whose surface has DCC (Neo: compression_en with the metadata address), and the color target
+// with that memory, as the CB would be set up for it. False: no DCC, or no such target (the T# is
+// not a single 2D level).
+bool DccTargetOfImage(const struct ImageDesc& img, ColorTarget* out);
 
 struct DepthTarget {
     bool bound = false;          // Z or stencil read base + valid format
@@ -905,6 +919,10 @@ public:
     // The depth surface at the address with `samples` samples (a 1x surface and its 2x twin of PS4
     // Pro checkerboard rendering share the memory); nil if none.
     id<MTLTexture> FindDepthTarget(uint64_t address, uint32_t samples) const;
+    // Whether the depth target at the image's address is what a color read of it finds: the texel
+    // size and extent fit, and no color surface there that fits was written later. Otherwise the
+    // memory was a depth surface once and holds something else now (a streamed texture).
+    bool DepthHoldsImage(const ImageDesc& img) const;
     // Another depth surface of the same memory, format and size but a different sample count
     // (PS4 Pro checkerboard rendering uses one buffer as 2x and as 1x depth); nil if none.
     id<MTLTexture> FindDepthSibling(const DepthTarget& db, id<MTLTexture> self) const;
@@ -918,6 +936,10 @@ public:
     // (ShaderWrite for storage binds, PixelFormatView for cross-family format views) before a
     // render/compute pass begins.
     void EnsureColorTargetUsage(const ImageDesc& img, bool is_storage);
+    // A 3D T# over a volume the GPU rendered layer by layer (a 2D array color target): copies the
+    // layers into a 3D texture, which GetTexture then returns. Must run before encoding starts.
+    void PrepareVolume(const ImageDesc& img);
+    void PrepareVolumeStorage(const ImageDesc& img);
 
     // GPU-side copies of whole surfaces (e.g. a compute shader copying a depth buffer through
     // buffer loads/stores, shadPS4 Rasterizer::IsComputeImageCopy): find the GPU-owned texture at
@@ -996,6 +1018,12 @@ public:
         // A usage upgrade replaces the original texture. Preserve writes already encoded in
         // the current command buffer; unlike sampled aliases, this copy cannot run on Upload.
         void (*preserve)(void* ctx, id<MTLTexture> src, id<MTLTexture> dst, MTLSize size) = nullptr;
+        // Copies array slice z of src into depth slice z of the 3D texture dst, after the writes
+        // already encoded (PrepareVolume).
+        void (*layers_to_volume)(void* ctx, id<MTLTexture> src, id<MTLTexture> dst) = nullptr;
+        // The other way round, for the first `layers` slices (GetColorTarget: a volume that was
+        // stored to is drawn to layer by layer).
+        void (*volume_to_layers)(void* ctx, id<MTLTexture> src, id<MTLTexture> dst, uint32_t layers) = nullptr;
     };
     void SetGpuCopyHook(const GpuCopyHook& h) { copy_hook_ = h; }
     // Evicts sampled textures chosen by ps4_texcache_select: only entries whose last command
@@ -1063,6 +1091,12 @@ private:
     // accepts; nullptr if none does.
     template <class Fits>
     Entry* LastWrittenLocked(uint64_t address, int kind, Fits fits) const;
+    // the layered color target a 3D T# reads, if it was written after any 3D target there
+    Entry* VolumeSourceLocked(const ImageDesc& img) const;
+    void VolumeToLayersLocked(Entry* e);
+    void CopyLayersToVolumeLocked(id<MTLTexture> layers, id<MTLTexture> volume);
+    void HashPagesLocked(Entry* e);
+    bool PageUnchangedLocked(Entry* e);
     mutable uint64_t write_order_ = 0; // StampWriteLocked's counter
     // addresses where a sampled image skipped a newer surface that does not cover it (logged once)
     std::unordered_set<uint64_t> skipped_newer_logged_;

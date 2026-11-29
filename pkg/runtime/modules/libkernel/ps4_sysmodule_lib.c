@@ -3,9 +3,8 @@
 // libSceSysmodule, ported from shadPS4 (src/core/libraries/sysmodule). Every module ID maps to an
 // entry of the firmware's module table; loading one loads its dependencies first and counts the
 // loads. A game module (/app0/sce_module) goes through sceKernelLoadStartModule, which finds the
-// recompiled PRX and runs its initializers. A system module has no code to load here: all of them
-// are HLE (their functions are compiled into the runtime), so a load only marks it loaded under a
-// stand-in handle, as shadPS4 does when no LLE copy of the module is present.
+// recompiled PRX and runs its initializers. A system module normally gets a stand-in handle for
+// its HLE functions. Modules marked as requiring a firmware SPRX load only if it was AOT-linked.
 //
 // Differences from shadPS4:
 // - unloadModule decrements the load counts (shadPS4 decrements a copy of the entry, so a module
@@ -148,13 +147,19 @@ static int32_t load_module_internal(GuestContext *ctx, size_t index, int32_t arg
     }
 
     int start_result = 0;
-    if (m->flags & SYSMODULE_FLAG_GAME) {
+    const bool firmware_prx = (m->flags & SYSMODULE_FLAG_FIRMWARE_PRX) != 0;
+    if (firmware_prx || (m->flags & SYSMODULE_FLAG_GAME)) {
         char path[0x120];
-        snprintf(path, sizeof(path), "/app0/sce_module/%s.prx", m->name);
+        if (firmware_prx) {
+            snprintf(path, sizeof(path), "/system/%s/lib/%s.sprx",
+                     (m->flags & SYSMODULE_FLAG_PRIV) ? "priv" : "common", m->name);
+        } else {
+            snprintf(path, sizeof(path), "/app0/sce_module/%s.prx", m->name);
+        }
         int32_t handle = sceKernelLoadStartModule(path, (size_t)(argc < 0 ? 0 : argc), argv, 0, NULL, &start_result);
         if (handle < 0) {
-            fprintf(stderr, "[ps4-sysmodule] Failed to load game library %s\n", path);
-            return handle;
+            fprintf(stderr, "[ps4-sysmodule] Failed to load library %s\n", path);
+            return firmware_prx ? ORBIS_SYSMODULE_NOT_LOADED : handle;
         }
         if (ctx) {
             recomp_module_start(ctx, handle);

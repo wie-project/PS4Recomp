@@ -680,6 +680,82 @@ struct CompileSnapshot {
 };
 } // namespace
 
+namespace {
+struct TableCapacityScope {
+    explicit TableCapacityScope(const ImageTableList* pool) { t_table_capacity = pool; }
+    ~TableCapacityScope() { t_table_capacity = nullptr; }
+};
+
+// Entries of a table that grew: the next of 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64.
+u32 GrownTableEntries(u32 n) {
+    const u32 p = std::bit_ceil(n);
+    const u32 q = p / 4 * 3;
+    return std::min(n <= q ? q : p, MaxImageTableEntries);
+}
+
+// The entries to make the T# tables of a further permutation with (Info::t_table_capacity): the
+// most any permutation in desc.pool or this draw reaches, as long as the stage's images fit. The
+// first permutation in the pool tells the program's tables and other images.
+ImageTableList TableCapacity(const gcn_compile_desc& desc, std::span<const u32, 16> user_data) {
+    ImageTableList out;
+    if (!desc.pool || !desc.pool_count || !desc.pool[0] ||
+        desc.pool[0]->info.image_tables.empty()) {
+        return out;
+    }
+    Info base = desc.pool[0]->info;
+    base.user_data = std::span<const u32>(user_data);
+    base.RefreshFlatBuf();
+    out = base.image_tables;
+    size_t images = base.images.size();
+    std::vector<u32> need(out.size(), 0);
+    for (size_t i = 0; i < out.size(); ++i) {
+        ImageTableResource& t = out[i];
+        images -= t.num_entries;
+        if (!PoolsTableCapacity(t.kind)) {
+            images += t.num_entries;
+            continue;
+        }
+        const u64 n = t.bounds[0].Entries(base.flattened_ud_buf.data());
+        need[i] = n <= MaxImageTableEntries ? std::max<u32>(u32(n), 1) : 1;
+        u32 most = t.num_entries;
+        for (u32 k = 1; k < desc.pool_count; ++k) {
+            if (!desc.pool[k]) {
+                continue;
+            }
+            const auto& tables = desc.pool[k]->info.image_tables;
+            if (i < tables.size() && t.SameTable(tables[i])) {
+                most = std::max(most, tables[i].num_entries);
+            }
+        }
+        t.num_entries = need[i] > most ? GrownTableEntries(need[i]) : most;
+        images += need[i];
+    }
+    // The draw's own entries first; what is left goes to the tables in order.
+    size_t room = images < NUM_IMAGES ? NUM_IMAGES - images : 0;
+    for (size_t i = 0; i < out.size(); ++i) {
+        if (need[i] == 0) {
+            continue;
+        }
+        const u32 extra = u32(std::min<size_t>(out[i].num_entries - need[i], room));
+        out[i].num_entries = need[i] + extra;
+        room -= extra;
+    }
+    return out;
+}
+// Whether a table of `pool` got no entries: the stage's slots ran out.
+bool LostTable(const ImageTableList& pool, const ImageTableList& made) {
+    if (made.size() < pool.size()) {
+        return true;
+    }
+    for (size_t i = 0; i < pool.size(); ++i) {
+        if (pool[i].kind != ImageTableKind::None && made[i].kind == ImageTableKind::None) {
+            return true;
+        }
+    }
+    return false;
+}
+} // namespace
+
 GCN_API gcn_status gcn_compile(const gcn_compile_desc* desc, gcn_shader** out, char* err,
                                size_t err_size) {
     if (!desc || !out || !desc->runtime) {
@@ -763,17 +839,31 @@ GCN_API gcn_status gcn_compile(const gcn_compile_desc* desc, gcn_shader** out, c
             .code = std::span<const u32>(code),
             .hash = hash,
         };
-        sh->info = Info(hw, sw, params);
-        // Inline constant buffers (OffsetByProgramBase) are relative to the guest code address.
-        sh->info.pgm_base = static_cast<VAddr>(desc->code_addr);
+        const ImageTableList capacity = TableCapacity(*desc, sh->user_data);
+        for (const ImageTableList* pool : {&capacity, static_cast<const ImageTableList*>(nullptr)}) {
+            if (pool && pool->empty()) {
+                continue;
+            }
+            const TableCapacityScope pooled{pool};
+            sh->info = Info(hw, sw, params);
+            // Inline constant buffers (OffsetByProgramBase) are relative to the guest code address.
+            sh->info.pgm_base = static_cast<VAddr>(desc->code_addr);
 
-        Pools pools;
-        RuntimeInfo rt = sh->runtime;
-        const auto program = TranslateProgram(code, pools, sh->info, rt, sh->profile);
-        Backend::Bindings binding{};
-        sh->spirv = Backend::SPIRV::EmitSPIRV(sh->profile, rt, program, binding);
+            Pools pools;
+            RuntimeInfo rt = sh->runtime;
+            const auto program = TranslateProgram(code, pools, sh->info, rt, sh->profile);
+            if (pool && LostTable(*pool, sh->info.image_tables)) {
+                continue; // the draw needs the room for its own entries
+            }
+            Backend::Bindings binding{};
+            sh->spirv = Backend::SPIRV::EmitSPIRV(sh->profile, rt, program, binding);
+            break;
+        }
         sh->info.RefreshFlatBuf();
+        // Tables keep what the draw reaches (SRT counts), unused entries what they were made as.
+        sh->info.PadTableEntries();
         sh->spec = StageSpecialization(sh->info, sh->runtime, sh->profile, Backend::Bindings{});
+        sh->info.RefreshFlatBuf();
     } catch (const std::exception& e) {
         CopyErr(err, err_size, std::string("recompiler: ") + e.what());
         return GCN_ERR_COMPILE;
@@ -1040,6 +1130,11 @@ GCN_API bool gcn_shader_get_image(const gcn_shader* s, uint32_t index, gcn_image
     if (auto it = s->msl_bindings.textures.find(binding); it != s->msl_bindings.textures.end()) {
         o->msl_texture = it->second;
     }
+    o->msl_arg_index = UINT32_MAX;
+    if (auto it = s->msl_bindings.arg_entries.find(binding);
+        it != s->msl_bindings.arg_entries.end()) {
+        o->msl_arg_index = it->second;
+    }
     o->table = im.table == NoImageTable ? UINT32_MAX : im.table;
     o->table_entry = im.table == NoImageTable ? UINT32_MAX : im.table_entry;
     return true;
@@ -1251,7 +1346,7 @@ GCN_API bool gcn_shader_is_compatible(const gcn_shader* s, const uint32_t user_d
         tmp.user_data = std::span<const u32>(ud);
         tmp.RefreshFlatBuf();
         const StageSpecialization spec(tmp, rt, s->profile, Backend::Bindings{});
-        return s->spec == spec;
+        return s->spec.IsCompatibleWithCapacity(spec);
     } catch (...) {
         return false;
     }
@@ -1393,6 +1488,12 @@ GCN_API int gcn_shader_find_compatible(const gcn_shader* const* list, uint32_t c
                 return (int)k;
             }
         }
+        // A candidate can have enough table slots even if this draw reaches fewer entries.
+        for (uint32_t k = 0; k < count; ++k) {
+            const gcn_shader* s = list[k];
+            if (s && SameResourceLayout(s->info, base->info) &&
+                s->spec.IsCompatibleWithCapacity(spec)) return (int)k;
+        }
         return -1;
     } catch (...) {
         return -1;
@@ -1424,6 +1525,11 @@ GCN_API int gcn_shader_find_compatible_flat(const gcn_shader* const* list, uint3
         tmp.user_data = std::span<const u32>(ud);
         tmp.flattened_ud_buf.assign(flatbuf, flatbuf + base->info.srt_info.flattened_bufsize_dw);
         const StageSpecialization spec(tmp, rt, base->profile, Backend::Bindings{});
+        // The renderer passes the permutation the program used last first: it usually fits, and the
+        // others (with their own SRT programs to run) need no look then.
+        if (base->spec.IsCompatibleWithCapacity(spec)) {
+            return 0;
+        }
         for (uint32_t k = 0; k < count; ++k) {
             const gcn_shader* s = list[k];
             if (!s) continue;
@@ -1458,15 +1564,19 @@ inline void HashMap(u64& h, const AmdGpu::CompMapping& m) {
     std::memcpy(&v, m.array.data(), 4);
     HashMix(h, v);
 }
-inline bool MaskBit(const u64 mask[2], u32 i) {
-    return i < 128 && ((mask[i >> 6] >> (i & 63)) & 1);
+static_assert(Shader::StageSpecialization::MaxStageResources <=
+              GCN_STAGE_RESOURCE_MASK_WORDS * 64);
+inline bool MaskBit(const u64 mask[GCN_STAGE_RESOURCE_MASK_WORDS], u32 i) {
+    return i < Shader::StageSpecialization::MaxStageResources &&
+           ((mask[i >> 6] >> (i & 63)) & 1);
 }
 // Hash of the StageSpecialization fields operator== compares (a subset: runtime info, fetch
 // shader data and start bindings are left out, they are equal within one cache key in practice
 // and are confirmed by the full comparison), buffers and images only in the slots of `mask`.
 // Compatible specializations (operator== with other.bitset == mask) hash equal: every field
 // mixed here is one operator== requires equal, under the same conditions.
-u64 SpecHash(const Shader::StageSpecialization& sp, const u64 mask[2]) {
+u64 SpecHash(const Shader::StageSpecialization& sp,
+             const u64 mask[GCN_STAGE_RESOURCE_MASK_WORDS]) {
     u64 h = 0x6a09e667f3bcc909ull;
     HashMix(h, sp.vs_attribs.size());
     for (const auto& a : sp.vs_attribs) {
@@ -1545,18 +1655,24 @@ GCN_API void gcn_draw_spec_destroy(gcn_draw_spec* spec) {
     delete spec;
 }
 
-GCN_API void gcn_draw_spec_mask(const gcn_draw_spec* spec, uint64_t mask[2]) {
-    mask[0] = mask[1] = 0;
+GCN_API void gcn_draw_spec_mask(const gcn_draw_spec* spec,
+                                uint64_t mask[GCN_STAGE_RESOURCE_MASK_WORDS]) {
+    for (u32 i = 0; i < GCN_STAGE_RESOURCE_MASK_WORDS; ++i) {
+        mask[i] = 0;
+    }
     if (!spec) return;
-    for (u32 i = 0; i < Shader::StageSpecialization::MaxStageResources; ++i)
+    const u32 num_resources = static_cast<u32>(spec->spec.buffers.size() + spec->spec.images.size());
+    for (u32 i = 0; i < num_resources; ++i)
         if (spec->spec.bitset[i]) mask[i >> 6] |= 1ull << (i & 63);
 }
 
-GCN_API uint64_t gcn_draw_spec_hash(const gcn_draw_spec* spec, const uint64_t mask[2]) {
+GCN_API uint64_t gcn_draw_spec_hash(
+    const gcn_draw_spec* spec, const uint64_t mask[GCN_STAGE_RESOURCE_MASK_WORDS]) {
     return spec ? SpecHash(spec->spec, mask) : 0;
 }
 
-GCN_API uint64_t gcn_shader_spec_hash(const gcn_shader* s, const uint64_t mask[2]) {
+GCN_API uint64_t gcn_shader_spec_hash(
+    const gcn_shader* s, const uint64_t mask[GCN_STAGE_RESOURCE_MASK_WORDS]) {
     return s ? SpecHash(s->spec, mask) : 0;
 }
 
