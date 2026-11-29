@@ -401,6 +401,9 @@ struct ImageDesc {
     uint32_t NumViewLayers(bool is_array) const;
 };
 bool DecodeImage(const uint32_t* dwords, uint32_t num_dwords, ImageDesc* out);
+// A store to mip level N of a chain: the renderer keeps every level as a GPU texture of its own at the
+// level's address. Turns `img` into the one-level image of its base level; other images stay as they are.
+void SelectMipLevel(ImageDesc* img);
 // Where a storage write to a linear image lands in guest memory, for the CPU to read it there
 // (exposure and occlusion readbacks). False for images that are tiled, multisampled, compressed,
 // 3D or views of a part of a surface.
@@ -910,6 +913,10 @@ public:
     // Color target at an address with the given size (several surfaces of different sizes can
     // share an address over time); nil if none matches.
     id<MTLTexture> FindColorTarget(uint64_t address, uint32_t width, uint32_t height) const;
+    // Find a volume's mip chain stored level by level, one 3D texture each: the number of levels, or
+    // zero when a level is missing or another surface was written over it since.
+    uint32_t FindVolumeMips(const ImageDesc& img, __strong id<MTLTexture> (&srcs)[kMaxMips],
+                            uint64_t* addrs = nullptr) const;
     // Find a BC mip chain produced as one RGBA32Uint target per level (one texel per block).
     uint32_t FindPackedMipTargets(const ImageDesc& img, __strong id<MTLTexture> (&srcs)[kMaxMips],
                                   uint64_t* addrs = nullptr) const;
