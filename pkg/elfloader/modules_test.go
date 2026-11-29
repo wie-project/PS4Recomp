@@ -104,6 +104,16 @@ func TestRetailModuleNotStub(t *testing.T) {
 	}
 }
 
+// Game libraries the system module table loads from /app0/sce_module (shadPS4 IsGame) are the
+// game's own code and are recompiled, never treated as SDK stubs.
+func TestGameNpModulesNotStub(t *testing.T) {
+	for _, name := range []string{"libSceNpToolkit2.prx", "libSceNpCppWebApi.prx"} {
+		if IsSystemStubModule(name) {
+			t.Errorf("%s treated as a system stub", name)
+		}
+	}
+}
+
 func TestDiscoverPrxDir(t *testing.T) {
 	dir := t.TempDir()
 	prxDir := filepath.Join(dir, "prx")

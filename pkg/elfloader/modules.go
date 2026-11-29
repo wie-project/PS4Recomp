@@ -27,12 +27,7 @@ var systemStubModules = map[string]struct{}{
 // Real retail modules provided by games (such as retail libc.prx or libSceFios2.prx)
 // contain actual implementations and are much larger.
 func IsSystemStubModule(name string) bool {
-	base := strings.ToLower(filepath.Base(name))
-	if base == "libscenptoolkit2.prx" || base == "libscenptoolkit2.sprx" ||
-		base == "libscenpcppwebapi.prx" || base == "libscenpcppwebapi.sprx" {
-		return true
-	}
-	if _, ok := systemStubModules[base]; !ok {
+	if _, ok := systemStubModules[strings.ToLower(filepath.Base(name))]; !ok {
 		return false
 	}
 	if fi, err := os.Stat(name); err == nil && fi.Size() > 64*1024 {

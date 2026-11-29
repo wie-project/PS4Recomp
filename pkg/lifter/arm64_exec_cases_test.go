@@ -761,3 +761,37 @@ func TestExecPmulh(t *testing.T) {
 			code: []string{loadYmm1B, "c5f5e507", storeYmm0}},
 	})
 }
+
+// PCMPISTRI with imm 0 (unsigned bytes, equal any), as libc strchr uses it: ECX is the first
+// haystack byte equal to the needle, CF reports a match, ZF a NUL in the haystack block.
+func TestExecPcmpistriEqualAny(t *testing.T) {
+	const (
+		loadHay    = "f30f6f07"   // movdqu xmm0, [rdi]
+		loadNeedle = "f30f6f4f20" // movdqu xmm1, [rdi+0x20]
+		vex        = "c4e37963c800"
+		legacy     = "660f3a63c800"
+	)
+	regs := map[x86asm.Reg]uint64{x86asm.RDI: execMemBase + 0x100, x86asm.RCX: 0x55}
+	block := func(hay string, needle byte) map[int][]byte {
+		h := make([]byte, 16)
+		copy(h, hay)
+		return map[int][]byte{0x100: h, 0x120: {needle}}
+	}
+	var cases []execCase
+	for _, op := range []string{vex, legacy} {
+		for _, c := range []struct {
+			hay    string
+			needle byte
+		}{
+			{"bIsConfidential=", '='}, // match in the last lane, no NUL
+			{"bIsConf=dential", '='},  // match in the middle
+			{"true", '='},             // NUL, no match
+			{"abc=", '='},             // match before the NUL
+			{"abcdefghijklmnop", 'z'}, // neither
+		} {
+			cases = append(cases, execCase{name: op + " " + c.hay, regs: regs, mem: block(c.hay, c.needle),
+				code: []string{loadHay, loadNeedle, op}, cmpFlags: fCF | fZF})
+		}
+	}
+	runExecCases(t, cases)
+}

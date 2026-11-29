@@ -149,6 +149,49 @@ func runExecExpect(t *testing.T, cases []execCase, want []map[int][]byte) {
 	runExec(t, cases, want)
 }
 
+// execSse42Trampolines stand in for _recomp_vpcmpistri and _recomp_vpcmpe_stri: they keep
+// q0-q31 (the guest vector registers) across the C implementation.
+const execSse42Trampolines = `
+.macro EXEC_SSE42_TRAMP name, impl
+.globl \name
+.p2align 2
+\name:
+    stp  x29, x30, [sp, #-16]!
+    mov  x29, sp
+    sub  sp, sp, #512
+    stp  q0, q1, [sp, #0]
+    stp  q2, q3, [sp, #32]
+    stp  q4, q5, [sp, #64]
+    stp  q6, q7, [sp, #96]
+    stp  q16, q17, [sp, #256]
+    stp  q18, q19, [sp, #288]
+    stp  q20, q21, [sp, #320]
+    stp  q22, q23, [sp, #352]
+    stp  q24, q25, [sp, #384]
+    stp  q26, q27, [sp, #416]
+    stp  q28, q29, [sp, #448]
+    stp  q30, q31, [sp, #480]
+    bl   \impl
+    ldp  q0, q1, [sp, #0]
+    ldp  q2, q3, [sp, #32]
+    ldp  q4, q5, [sp, #64]
+    ldp  q6, q7, [sp, #96]
+    ldp  q16, q17, [sp, #256]
+    ldp  q18, q19, [sp, #288]
+    ldp  q20, q21, [sp, #320]
+    ldp  q22, q23, [sp, #352]
+    ldp  q24, q25, [sp, #384]
+    ldp  q26, q27, [sp, #416]
+    ldp  q28, q29, [sp, #448]
+    ldp  q30, q31, [sp, #480]
+    add  sp, sp, #512
+    ldp  x29, x30, [sp], #16
+    ret
+.endm
+EXEC_SSE42_TRAMP _recomp_vpcmpistri, _recomp_vpcmpistri_impl
+EXEC_SSE42_TRAMP _recomp_vpcmpe_stri, _recomp_vpcmpe_stri_impl
+`
+
 // runExec builds and runs the cases: against the x86 reference under Rosetta 2 when want is
 // nil, against want otherwise.
 func runExec(t *testing.T, cases []execCase, want []map[int][]byte) {
@@ -321,7 +364,19 @@ int main(int argc, char **argv) {
 		}
 		return bin
 	}
-	hostBin := build("arm64", "host", write("host.c", driver("lifted", true)), write("lifted.s", host.String()))
+	hostSrcs := []string{write("host.c", driver("lifted", true))}
+	if strings.Contains(host.String(), "_recomp_vpcmp") {
+		// The SSE4.2 string compares call into the runtime (core/recomp_sse42.c) through
+		// trampolines that keep the vector registers, as emitter/asm_trampoline.go does.
+		host.WriteString(execSse42Trampolines)
+		core, err := filepath.Abs("../runtime/core")
+		if err != nil {
+			t.Fatal(err)
+		}
+		hostSrcs = append(hostSrcs, "-I", core, filepath.Join(core, "recomp_sse42.c"))
+	}
+	hostSrcs = append(hostSrcs, write("lifted.s", host.String()))
+	hostBin := build("arm64", "host", hostSrcs...)
 	x86Bin := ""
 	if want == nil {
 		x86Bin = build("x86_64", "x86", write("x86.c", driver("native", false)), write("native.s", native.String()))
