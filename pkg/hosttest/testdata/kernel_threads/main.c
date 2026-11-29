@@ -2,14 +2,17 @@
 
 // Guest pthreads and their synchronization objects against shadPS4's kernel/threads (pthread.cpp,
 // pthread_attr.cpp, pthread_spec.cpp, pthread_clean.cpp, mutex.cpp, condvar.cpp, rwlock.cpp,
-// barrier.cpp): attribute defaults and checks, thread creation with attributes (scheduling
+// barrier.cpp, exception.cpp): attribute defaults and checks, thread creation with attributes (scheduling
 // inheritance, the runtime's and the guest's own stacks, names), join and detach, thread-specific
 // data and the exit order, deferred cancellation at its cancellation points, mutex, condition
-// variable, rwlock and barrier calls, pthread_once, suspension and user contexts. Each guest
+// variable, rwlock and barrier calls, pthread_once, suspension and user contexts, and guest
+// signals (sets, actions, the signal mask, pthread_kill delivery through the host SIGUSR1,
+// sigwait, sigsuspend, the alternate stack, SCE exception handlers). Each guest
 // thread is a real host thread running ps4_threading.c's runner; "guest functions" are C
 // functions in the dispatch table that return like guest code (popping the return address).
 #include "ps4_barrier.h"
 #include "ps4_semaphore.h"
+#include "ps4_signals.h"
 #include "ps4_sync.h"
 #include "ps4_threading.h"
 #include <errno.h>
@@ -77,6 +80,8 @@ GuestContext *recomp_create_thread_context_on_stack(GuestContext *parent, uint64
 void recomp_free_thread_context(GuestContext *ctx) { free(ctx); }
 int32_t sceKernelIsNeoMode(void) { return 0; } // ps4_kernel_time.c's CPU frequency (unused here)
 bool recomp_pc_in_guest_code(uint64_t pc) { return (void)pc, false; }
+bool ps4_fiber_threads_mode(void) { return false; }
+bool ps4_fiber_endpoint_host_thread(const GuestContext *ctx, pthread_t *out) { return (void)ctx, (void)out, false; }
 uint64_t recomp_tls_module_offset(uint64_t module_id) { return (void)module_id, 0; }
 
 // ---- Guest functions and calls.
@@ -876,6 +881,218 @@ static void test_suspend(void) {
     puts("PASS suspend");
 }
 
+// ---- signals: sets, sigaction/signal, delivery, mask, sigwait, sigsuspend, sigaltstack, SCE.
+
+#define G_ERRNO(c) (*(int32_t *)(mem + (c)->fs_base + RECOMP_TCB_ERRNO_SLOT))
+#define SIGUSR1_ 30
+#define SIGUSR2_ 31
+#define MC 0x40
+
+// What the last handler saw: [0] sig, [1] rsi, [2] rdx, [3] rsp, [4] calls, [5] its signal mask
+// word 0, [6] the alternate stack flags, [7] siginfo signo, [8] siginfo code.
+static uint64_t g_sig_rec;
+
+static void sig_handler(GuestContext *c) {
+    uint64_t *r = u64p(g_sig_rec);
+    r[0] = c->rdi, r[1] = c->rsi, r[2] = c->rdx, r[3] = c->rsp;
+    const uint64_t m = galloc(16), alt = galloc(24);
+    // The handler's calls go through a scratch frame of its own stack.
+    const uint64_t saved_rdi = c->rdi, saved_rsi = c->rsi, saved_rdx = c->rdx;
+    CHECK(CALL(c, shim_pthread_sigmask, 1, 0, m) == 0);
+    r[5] = *(uint32_t *)(mem + m);
+    CHECK(CALL(c, shim_sigaltstack, 0, alt) == 0);
+    r[6] = *(uint32_t *)(mem + alt + 16);
+    c->rdi = saved_rdi, c->rsi = saved_rsi, c->rdx = saved_rdx;
+    if (c->rdx && (c->rsi & 0xf) == 0 && c->rsi + 0x50 <= c->rdx) {
+        r[7] = (uint64_t)*i32p(c->rsi);
+        r[8] = (uint64_t)*i32p(c->rsi + 8);
+    }
+    __atomic_fetch_add(&r[4], 1, __ATOMIC_ACQ_REL);
+    GUEST_RET(c, 0);
+}
+
+// A handler that changes the interrupted rbx in its ucontext (SA_SIGINFO: rdx).
+static void sig_set_rbx(GuestContext *c) {
+    *u64p(c->rdx + MC + 0x40) = 0x5151;
+    __atomic_fetch_add(&u64p(g_sig_rec)[4], 1, __ATOMIC_ACQ_REL);
+    GUEST_RET(c, 0);
+}
+
+// An SCE exception handler: (signum, ucontext).
+static void sce_handler(GuestContext *c) {
+    uint64_t *r = u64p(g_sig_rec);
+    r[0] = c->rdi, r[1] = c->rsi;
+    __atomic_fetch_add(&r[4], 1, __ATOMIC_ACQ_REL);
+    GUEST_RET(c, 0);
+}
+
+static uint64_t sigset_of(int sig) {
+    const uint64_t s = galloc(16);
+    if (sig) ((uint32_t *)(mem + s))[(sig - 1) >> 5] |= 1u << ((sig - 1) & 31);
+    return s;
+}
+
+static void set_action(GuestContext *m, int sig, uint64_t handler, int32_t flags) {
+    const uint64_t act = galloc(32);
+    *u64p(act) = handler;
+    *i32p(act + 8) = flags;
+    CHECK(CALL(m, shim_sigaction, sig, act, 0) == 0);
+}
+
+static uint64_t calls(void) { return __atomic_load_n(&u64p(g_sig_rec)[4], __ATOMIC_ACQUIRE); }
+
+// A thread that blocks SIGUSR1 and takes it with sigwait: d[0] ready, d[1] the signal.
+static void entry_sigwait(GuestContext *c) {
+    const uint64_t d = c->rdi, set = sigset_of(SIGUSR1_), out = galloc(8);
+    CHECK(CALL(c, shim_pthread_sigmask, 1, set, 0) == 0);
+    set_flag(d, 1);
+    CHECK(CALL(c, shim_sigwait, set, out) == 0);
+    u64p(d)[1] = (uint64_t)*i32p(out);
+    GUEST_RET(c, 0);
+}
+
+// A thread that blocks SIGUSR2, then waits in sigsuspend with an empty mask: d[0] ready, d[1] go,
+// d[2] sigsuspend's result, d[3] its errno, d[4] whether SIGUSR2 is blocked again afterwards.
+static void entry_sigsuspend(GuestContext *c) {
+    const uint64_t d = c->rdi, set = sigset_of(SIGUSR2_), empty = sigset_of(0), now = galloc(16);
+    CHECK(CALL(c, shim_pthread_sigmask, 1, set, 0) == 0);
+    set_flag(d, 1);
+    wait_flag(d + 8);
+    u64p(d)[2] = CALL(c, shim_sigsuspend, empty);
+    u64p(d)[3] = (uint64_t)G_ERRNO(c);
+    CHECK(CALL(c, shim_pthread_sigmask, 1, 0, now) == 0);
+    u64p(d)[4] = *(uint32_t *)(mem + now) == *(uint32_t *)(mem + set);
+    GUEST_RET(c, 0);
+}
+
+static void test_signals(void) {
+    GuestContext *m = g_proc;
+    g_sig_rec = galloc(0x80);
+    const uint64_t set = galloc(16);
+
+    // Sets: signals 1..128; a bad one is -1 with EINVAL.
+    CHECK(CALL(m, shim_sigfillset, set) == 0 && u64p(set)[0] == ~0ull && u64p(set)[1] == ~0ull);
+    CHECK(CALL(m, shim_sigemptyset, set) == 0 && u64p(set)[0] == 0 && u64p(set)[1] == 0);
+    CHECK(CALL(m, shim_sigaddset, set, 128) == 0 && *(uint32_t *)(mem + set + 12) == 0x80000000u);
+    CHECK(CALL(m, shim_sigaddset, set, 1) == 0 && *(uint32_t *)(mem + set) == 1);
+    CHECK(CALL(m, shim_sigismember, set, 128) == 1 && CALL(m, shim_sigismember, set, 2) == 0);
+    CHECK(CALL(m, shim_sigdelset, set, 128) == 0 && CALL(m, shim_sigismember, set, 128) == 0);
+    G_ERRNO(m) = 0;
+    CHECK((int64_t)CALL(m, shim_sigaddset, set, 0) == -1 && G_ERRNO(m) == EINVAL);
+    CHECK((int64_t)CALL(m, shim_sigismember, set, 129) == -1);
+
+    // sigaction: no action for 0, SIGKILL, SIGSTOP, SIGTHR or 129; the old action comes back.
+    const uint64_t act = galloc(32), oact = galloc(32);
+    for (int bad = 0; bad < 5; bad++) {
+        static const int sigs[] = {0, 9, 17, 32, 129};
+        G_ERRNO(m) = 0;
+        CHECK((int64_t)CALL(m, shim_sigaction, sigs[bad], 0, oact) == -1 && G_ERRNO(m) == EINVAL);
+    }
+    const uint64_t h = guest_fn(sig_handler);
+    *u64p(act) = h, *i32p(act + 8) = 0x40;
+    *(uint32_t *)(mem + act + 12) = 1u << (SIGUSR1_ - 1);
+    CHECK(CALL(m, shim_sigaction, SIGUSR2_, act, 0) == 0);
+    CHECK(CALL(m, shim_sigaction, SIGUSR2_, 0, oact) == 0 && *u64p(oact) == h && *i32p(oact + 8) == 0x40 &&
+          *(uint32_t *)(mem + oact + 12) == 1u << (SIGUSR1_ - 1));
+    // signal(): the old handler, SA_RESTART (the image has no _sigintr), SIG_ERR for a bad signal.
+    CHECK(CALL(m, shim_signal, 20, 1) == 0);
+    CHECK(CALL(m, shim_sigaction, 20, 0, oact) == 0 && *u64p(oact) == 1 && *i32p(oact + 8) == 0x2);
+    CHECK(CALL(m, shim_signal, 20, 0) == 1);
+    CHECK(CALL(m, shim_signal, 9, h) == (uint64_t)-1);
+
+    // pthread_kill on the calling thread runs the handler before it returns, with
+    // (sig, siginfo, ucontext), the action's mask and the signal itself blocked.
+    const uint64_t self = CALL(m, shim_pthread_self);
+    const uint64_t sp = m->rsp;
+    CHECK(CALL(m, shim_pthread_kill, self, SIGUSR2_) == 0);
+    uint64_t *r = u64p(g_sig_rec);
+    CHECK(calls() == 1 && r[0] == SIGUSR2_ && r[7] == SIGUSR2_ && r[8] == 0x10007);
+    CHECK(r[5] == ((1u << (SIGUSR1_ - 1)) | (1u << (SIGUSR2_ - 1))));
+    CHECK(r[2] + 0x500 <= sp - 8 - 128 && r[3] < r[1]); // below the red zone, the frame below that
+    CHECK(m->rsp == sp);
+    // The interrupted registers are in the ucontext; the mask is back.
+    CHECK(CALL(m, shim_pthread_sigmask, 1, 0, set) == 0 && u64p(set)[0] == 0);
+    CHECK(CALL(m, shim_pthread_kill, self, 0) == EINVAL && CALL(m, shim_pthread_kill, self, 129) == EINVAL);
+    CHECK(CALL(m, shim_pthread_kill, 0xdead0000ull, SIGUSR2_) == ESRCH);
+
+    // A blocked signal stays pending (sigpending) until pthread_sigmask unblocks it.
+    CHECK(CALL(m, shim_pthread_sigmask, 1, sigset_of(SIGUSR2_), 0) == 0);
+    CHECK(CALL(m, shim_raise, SIGUSR2_) == 0 && calls() == 1);
+    CHECK(CALL(m, shim_sigpending, set) == 0 && *(uint32_t *)(mem + set) == 1u << (SIGUSR2_ - 1));
+    CHECK(CALL(m, shim_pthread_sigmask, 2, sigset_of(SIGUSR2_), 0) == 0);
+    CHECK(calls() == 2);
+    CHECK(CALL(m, shim_sigpending, set) == 0 && *(uint32_t *)(mem + set) == 0);
+    CHECK(CALL(m, shim_pthread_sigmask, 9, set, 0) == EINVAL);
+
+    // SIG_IGN drops the signal; SA_RESETHAND resets the action to SIG_DFL when it runs.
+    set_action(m, SIGUSR2_, 1, 0);
+    CHECK(CALL(m, shim_raise, SIGUSR2_) == 0 && calls() == 2);
+    set_action(m, SIGUSR2_, h, 0x4);
+    CHECK(CALL(m, shim_raise, SIGUSR2_) == 0 && calls() == 3 && r[0] == SIGUSR2_);
+    CHECK(CALL(m, shim_sigaction, SIGUSR2_, 0, oact) == 0 && *u64p(oact) == 0);
+
+    // Register values the handler writes into the ucontext go back to the interrupted code.
+    set_action(m, SIGUSR2_, guest_fn(sig_set_rbx), 0x40);
+    m->rbx = 0x1111;
+    CHECK(CALL(m, shim_raise, SIGUSR2_) == 0 && calls() == 4 && m->rbx == 0x5151);
+
+    // The alternate stack: argument checks, then a SA_ONSTACK handler runs on it.
+    const uint64_t ss = galloc(24), old = galloc(24), alt = galloc(0x8000);
+    *u64p(ss) = alt, *u64p(ss + 8) = 0x8000, *(uint32_t *)(ss + 16 + mem) = 2;
+    CHECK((int64_t)CALL(m, shim_sigaltstack, ss, 0) == -1 && G_ERRNO(m) == EINVAL);
+    *(uint32_t *)(mem + ss + 16) = 1; // SS_ONSTACK is not settable
+    CHECK((int64_t)CALL(m, shim_sigaltstack, ss, 0) == -1 && G_ERRNO(m) == EINVAL);
+    *(uint32_t *)(mem + ss + 16) = 0, *u64p(ss + 8) = 1024;
+    CHECK((int64_t)CALL(m, shim_sigaltstack, ss, 0) == -1 && G_ERRNO(m) == ENOMEM);
+    *u64p(ss + 8) = 0x8000;
+    CHECK(CALL(m, shim_sigaltstack, ss, old) == 0 && *u64p(old) == 0);
+    CHECK(CALL(m, shim_sigaltstack, 0, old) == 0 && *u64p(old) == alt && *u64p(old + 8) == 0x8000);
+    set_action(m, SIGUSR2_, h, 0x40 | 0x1);
+    CHECK(CALL(m, shim_raise, SIGUSR2_) == 0 && calls() == 5);
+    CHECK(r[3] >= alt && r[3] < alt + 0x8000 && r[6] == 1);
+    CHECK(CALL(m, shim_sigaltstack, 0, old) == 0 && *(uint32_t *)(mem + old + 16) == 0);
+    *(uint32_t *)(mem + ss + 16) = 4; // SS_DISABLE: the handler runs on the thread's stack
+    CHECK(CALL(m, shim_sigaltstack, ss, 0) == 0);
+    CHECK(CALL(m, shim_raise, SIGUSR2_) == 0 && calls() == 6 && !(r[3] >= alt && r[3] < alt + 0x8000));
+
+    // sigwait on another thread takes the signal it blocks, without a handler.
+    set_action(m, SIGUSR1_, h, 0x40);
+    const uint64_t d = galloc(64);
+    uint64_t t = spawn(entry_sigwait, d);
+    wait_flag(d);
+    CHECK(CALL(m, shim_pthread_kill, t, SIGUSR1_) == 0);
+    join(t);
+    CHECK(u64p(d)[1] == SIGUSR1_ && calls() == 6);
+
+    // sigsuspend: a signal pending (blocked) before the call, which its mask unblocks, runs the
+    // handler on that thread; sigsuspend then fails with EINTR and the old mask is back.
+    set_action(m, SIGUSR2_, h, 0x40);
+    memset(mem + d, 0, 64);
+    t = spawn(entry_sigsuspend, d);
+    wait_flag(d);
+    CHECK(CALL(m, shim_pthread_kill, t, SIGUSR2_) == 0);
+    sleep_ms(20);
+    CHECK(calls() == 6); // blocked: still pending
+    set_flag(d + 8, 1);
+    join(t);
+    CHECK(calls() == 7 && r[0] == SIGUSR2_);
+    CHECK((int64_t)u64p(d)[2] == -1 && u64p(d)[3] == EINTR && u64p(d)[4] == 1);
+
+    // SCE exception handlers: the allowed signals only, one at a time, handler(signum, uc).
+    CHECK((uint32_t)sceKernelInstallExceptionHandler(2, h) == SCE(EINVAL));
+    const uint64_t sh = guest_fn(sce_handler);
+    CHECK(sceKernelInstallExceptionHandler(SIGUSR1_, sh) == 0);
+    CHECK((uint32_t)sceKernelInstallExceptionHandler(SIGUSR1_, sh) == SCE(EAGAIN));
+    CHECK((uint32_t)sceKernelRaiseException(self, SIGUSR2_) == SCE(EINVAL));
+    CHECK((uint32_t)sceKernelRaiseException(0xdead0000ull, SIGUSR1_) == SCE(ESRCH));
+    CHECK(CALL(m, shim_sceKernelRaiseException, self, SIGUSR1_) == 0);
+    CHECK(calls() == 8 && r[0] == SIGUSR1_ && *u64p(r[1] + MC + 0x40) == m->rbx);
+    CHECK(sceKernelRemoveExceptionHandler(SIGUSR1_) == 0);
+    CHECK(CALL(m, shim_sigaction, SIGUSR1_, 0, oact) == 0 && *u64p(oact) == 0);
+    CHECK((uint32_t)sceKernelRemoveExceptionHandler(3) == SCE(EINVAL));
+    puts("PASS signals");
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     mem = mmap(NULL, MEM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
@@ -896,6 +1113,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(c, "barrier")) test_barrier();
     else if (!strcmp(c, "once")) test_once();
     else if (!strcmp(c, "suspend")) test_suspend();
+    else if (!strcmp(c, "signals")) test_signals();
     else return 2;
     return 0;
 }

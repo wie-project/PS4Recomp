@@ -5,7 +5,7 @@ package elfloader
 import "encoding/binary"
 
 // The host data page holds the data symbols the runtime's HLE libraries export (shadPS4's
-// LIB_OBJ): the stack canary, and libSceNet's in6addr constants. The page sits right after the
+// LIB_OBJ): the stack canary, libSceNet's in6addr constants and libkernel's _sigintr. The page sits right after the
 // image, in the writable guest image like any other data, so each export is the guest's own
 // writable copy (shadPS4 gives every LIB_OBJ its own object too). GLOB_DAT and R_X86_64_64
 // import slots of these symbols get the address of their copy at build time.
@@ -47,6 +47,9 @@ var hostDataSymbols = []hostDataSymbol{
 	{nid: "2uSWyOKYc1M", name: "sce_net_in6addr_linklocal_allrouters", offset: 0x60, value: in6Addr(0xff, 2, 2)},
 	{nid: "P3AeWBvPrkg", name: "sce_net_in6addr_loopback", offset: 0x70, value: in6Addr(0, 0, 1)},
 	{nid: "PgNI+j4zxzM", name: "sce_net_in6addr_nodelocal_allnodes", offset: 0x80, value: in6Addr(0xff, 1, 1)},
+	// libkernel (shadPS4 kernel/threads/exception.cpp RegisterException): the sigset of signals
+	// siginterrupt made interrupting, read by posix_signal (ps4_signal_set_sigintr_addr).
+	{nid: "nQVWJEGHObc", name: "_sigintr", offset: 0x90, value: make([]byte, 16)},
 }
 
 // HostDataOffset returns the offset in the host data page of the data symbol an import names
@@ -63,6 +66,16 @@ func HostDataOffset(symName string) (uint64, bool) {
 		}
 	}
 	return 0, false
+}
+
+// HostDataSymbolAddr returns the guest address of a host data symbol's copy (by plaintext
+// name), or 0 when the image has no host data page.
+func (l *LoadedELF) HostDataSymbolAddr(name string) uint64 {
+	off, ok := HostDataOffset(name)
+	if !ok || l.HostDataAddr == 0 {
+		return 0
+	}
+	return l.HostDataAddr + off
 }
 
 // IsHostDataSymbol reports whether an import is served by the host data page.

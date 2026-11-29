@@ -61,6 +61,7 @@ var boundaryRuntimeSources = []string{
 	"core/recomp_x87.c",
 	"kernel/threading/ps4_threading.c",
 	"kernel/threading/ps4_pthread_attr.c",
+	"kernel/threading/ps4_signals.c",
 	"kernel/threading/ps4_stall_profile.c",
 	"modules/libSceFiber/ps4_fiber.c",
 	"modules/libkernel/ps4_kernel_sys.c",

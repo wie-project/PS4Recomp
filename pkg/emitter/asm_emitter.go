@@ -713,6 +713,7 @@ static void *guest_main(void *p) {
 %s
 
     recomp_init_process_param(ctx, 0x%xULL);
+%s
 
     recomp_modules_start_preloaded(ctx);
 
@@ -750,9 +751,19 @@ int main(int argc, char **argv) {
     ps4_host_run_main_loop();
     return 0;
 }
-`, vfsInitArg, forceHint, tlsInitSource(e.elf.TLSModules), e.elf.ProcParamAddr, entryAddr, entryName, entryAddr, entryAddr, entryAddr, vfsInitArg, forceHint)
+`, vfsInitArg, forceHint, tlsInitSource(e.elf.TLSModules), e.elf.ProcParamAddr, hostDataInitSource(e.elf), entryAddr, entryName, entryAddr, entryAddr, entryAddr, vfsInitArg, forceHint)
 
 	return writeFileIfChanged(path, []byte(content))
+}
+
+// hostDataInitSource returns the main.c statements that tell the runtime where the image's
+// copies of the host data symbols it reads live (elfloader host data page).
+func hostDataInitSource(elf *elfloader.LoadedELF) string {
+	addr := elf.HostDataSymbolAddr("_sigintr")
+	if addr == 0 {
+		return "    // No host data page: _sigintr stays the runtime's empty set."
+	}
+	return fmt.Sprintf("    extern void ps4_signal_set_sigintr_addr(uint64_t addr);\n    ps4_signal_set_sigintr_addr(0x%xULL);", addr)
 }
 
 // tlsInitSource returns the main.c statements that hand the process's static TLS layout

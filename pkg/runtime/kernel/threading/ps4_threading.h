@@ -64,6 +64,16 @@ typedef struct Ps4Cpuset {
   uint64_t reserved;
 } Ps4Cpuset;
 
+// The number of guest signals (1..128) and a thread's alternate signal stack (FreeBSD stack_t,
+// shadPS4 OrbisKernelExceptionHandlerStack, guest layout).
+#define PS4_NSIG 128
+typedef struct Ps4SigAltStack {
+  uint64_t ss_sp;
+  uint64_t ss_size;
+  uint32_t ss_flags;
+  uint32_t pad;
+} Ps4SigAltStack;
+
 // A thread attribute (shadPS4 PthreadAttr). The guest's ScePthreadAttr variable holds a host
 // pointer to one. stackaddr_attr is a guest address; cpuset is a host allocation owned by the
 // attribute (or thread) holding it.
@@ -143,6 +153,17 @@ typedef struct RecompThread {
 
   PthreadAttr attr;
 
+  // Guest signals (shadPS4 Pthread signal state; ps4_signals.c): the count of each pending
+  // signal, the guest signal mask, and what sigwait and sigsuspend sleep on.
+  _Atomic uint32_t sig_pending[PS4_NSIG];
+  _Atomic uint32_t sig_mask[4];
+  uint32_t sig_sema; // a Mach semaphore (shadPS4 signal_sema): signalled from signal handlers
+  _Atomic bool in_sigwait;
+  _Atomic bool in_sigsuspend;
+  _Atomic bool sigsuspend_interrupted;
+  uint32_t sigwait_set[4];
+  Ps4SigAltStack sigaltstack;
+
   struct RecompThread *next;
 } RecompThread;
 
@@ -171,6 +192,12 @@ int ps4_create_host_entry_thread(GuestContext *ctx, uint64_t thread_out, const P
 // Joins the thread with the given ScePthread handle; *ret (when not NULL) receives its return
 // value.
 int ps4_join_guest_thread(uint64_t handle, uint64_t *ret);
+
+// The live thread with this handle, referenced and with t->lock held (shadPS4
+// ThreadState::FindThread): 0, or ESRCH when there is none. ps4_thread_unref_locked drops the
+// reference and releases the lock.
+int ps4_thread_find_locked(uint64_t handle, RecompThread **out);
+void ps4_thread_unref_locked(RecompThread *t);
 
 // Cancellation points of blocking calls outside this file (condition variables, semaphores).
 // With mx locked, ps4_thread_cancel_wait_begin publishes the mutex and condition the calling
@@ -245,7 +272,6 @@ void shim_pthread_suspend_np(GuestContext *ctx);
 void shim_pthread_resume_np(GuestContext *ctx);
 void shim_pthread_get_user_context_np(GuestContext *ctx);
 void shim_pthread_set_user_context_np(GuestContext *ctx);
-void shim_pthread_sigmask(GuestContext *ctx);
 void shim___tls_get_addr(GuestContext *ctx);
 
 void shim_scePthreadCreate(GuestContext *ctx);

@@ -5,6 +5,7 @@
 #include "ps4_fiber.h"
 #include "ps4_threading.h"
 #include "ps4_kernel_sys.h"
+#include "ps4_signals.h"
 
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -633,6 +634,9 @@ static void test_signal_after_helper(void) {
   expect("sceKernelInstallExceptionHandler", (uint64_t)(int64_t)sceKernelInstallExceptionHandler(30, ADDR_UC_CHECK), 0);
   g_signal_self_port = pthread_mach_thread_np(pthread_self());
   g_uc_rsp = g_proc->rsp - 8;
+  // The window sends the bare host SIGUSR1 (no guest pthread_kill): each one delivers one of
+  // the guest signals made pending here.
+  for (int i = 0; i < 200; i++) expect("ps4_signal_queue", (uint64_t)ps4_signal_queue(1000, 30), 0);
   recomp_call_guest(g_proc, ADDR_HELPER_WINDOW);
   expect("exceptions handled", (uint64_t)atomic_load(&g_uc_seen), 200);
   expect("handler invocations with a stale interrupted state", (uint64_t)atomic_load(&g_uc_bad), 0);

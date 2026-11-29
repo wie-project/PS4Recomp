@@ -41,11 +41,12 @@ func TestUsbStorage(t *testing.T) {
 // TestKernelThreads runs testdata/kernel_threads/main.c: guest pthreads and their mutexes,
 // condition variables, rwlocks, barriers and pthread_once against shadPS4's kernel/threads
 // (pthread.cpp, pthread_attr.cpp, pthread_spec.cpp, pthread_clean.cpp, mutex.cpp, condvar.cpp,
-// rwlock.cpp, barrier.cpp), on real host threads running ps4_threading.c's thread runner.
+// rwlock.cpp, barrier.cpp, exception.cpp), on real host threads running ps4_threading.c's thread runner.
 func TestKernelThreads(t *testing.T) {
-	bin := buildHostCFlags(t, "kernel_threads", []string{kernelInclude},
+	bin := buildHostCFlags(t, "kernel_threads", []string{kernelInclude, "-I../runtime/modules/libSceFiber"},
 		"../runtime/kernel/threading/ps4_threading.c",
 		"../runtime/kernel/threading/ps4_pthread_attr.c",
+		"../runtime/kernel/threading/ps4_signals.c",
 		"../runtime/kernel/threading/ps4_stall_profile.c",
 		"../runtime/kernel/sync/ps4_sync.c",
 		"../runtime/kernel/sync/ps4_sync_objects.c",
@@ -55,5 +56,5 @@ func TestKernelThreads(t *testing.T) {
 		"../runtime/modules/libkernel/ps4_kernel_time.c",
 	)
 	runHostCases(t, bin, []string{"attr", "create", "join", "keys", "cancel", "mutex", "cond", "rwlock",
-		"barrier", "once", "suspend"})
+		"barrier", "once", "suspend", "signals"})
 }

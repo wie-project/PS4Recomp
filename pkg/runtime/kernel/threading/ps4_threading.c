@@ -28,6 +28,7 @@
 #include <errno.h>
 #include <sched.h>
 #include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -125,6 +126,14 @@ static void thread_init_locks(RecompThread *t) {
   pthread_cond_init(&t->join_wait_cv, NULL);
   pthread_mutex_init(&t->cancel_lk, NULL);
   atomic_store_explicit(&t->cancel_enable, true, memory_order_relaxed);
+#if defined(__APPLE__)
+  semaphore_t sema = MACH_PORT_NULL;
+  if (semaphore_create(mach_task_self(), &sema, SYNC_POLICY_FIFO, 0) != KERN_SUCCESS) {
+    fprintf(stderr, "[ps4-threading] semaphore_create failed\n");
+    abort();
+  }
+  t->sig_sema = sema;
+#endif
 }
 
 static void thread_free(RecompThread *t) {
@@ -137,6 +146,9 @@ static void thread_free(RecompThread *t) {
   pthread_mutex_destroy(&t->join_wait_mutex);
   pthread_cond_destroy(&t->join_wait_cv);
   pthread_mutex_destroy(&t->cancel_lk);
+#if defined(__APPLE__)
+  semaphore_destroy(mach_task_self(), (semaphore_t)t->sig_sema);
+#endif
   free(t);
 }
 
@@ -231,6 +243,10 @@ static int thread_find_locked(uint64_t handle, RecompThread **out) {
   *out = t;
   return 0;
 }
+
+int ps4_thread_find_locked(uint64_t handle, RecompThread **out) { return thread_find_locked(handle, out); }
+
+void ps4_thread_unref_locked(RecompThread *t) { thread_unref_locked(t); }
 
 RecompThread *recomp_get_current_thread(void) {
   return g_current_thread;
@@ -1414,11 +1430,6 @@ static int set_user_context(uint64_t handle, uint64_t uc_addr) {
 }
 
 void shim_pthread_set_user_context_np(GuestContext *ctx) { RET_POSIX(set_user_context(ctx->rdi, ctx->rsi)); }
-
-void shim_pthread_sigmask(GuestContext *ctx) {
-  ctx->rax = 0;
-  SHIM_RETURN();
-}
 
 void shim___tls_get_addr(GuestContext *ctx) {
   uint64_t ti_addr = ctx->rdi;

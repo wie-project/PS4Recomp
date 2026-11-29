@@ -39,7 +39,6 @@ typedef struct {
     int8_t bufferSet[MAX_FRAME_BUFFERS]; // set of each buffer index, -1 = not registered
     VideoOutBufferSet sets[PS4_VIDEO_OUT_MAX_BUFFER_SETS];
     OrbisKernelEqueue flipQueues[MAX_EQUEUES_PER_PORT];
-    void *flipQueueUdatas[MAX_EQUEUES_PER_PORT];
     int flipQueueCount;
     int32_t flipRate;
     OrbisVideoOutFlipStatus flipStatus;
@@ -48,7 +47,6 @@ typedef struct {
     pthread_cond_t vblankCond;
     SceVideoOutVblankStatus vblankStatus;
     OrbisKernelEqueue vblankQueues[MAX_EQUEUES_PER_PORT];
-    void *vblankUdatas[MAX_EQUEUES_PER_PORT];
     int vblankQueueCount;
 
     // Flip labels (sceVideoOutGetBufferLabelAddress): one 64-bit word per buffer index, in guest
@@ -113,7 +111,8 @@ static void *vblank_thread_func(void *arg) {
 
             for (int q = 0; q < vh->vblankQueueCount; q++) {
                 if (vh->vblankQueues[q] > 0) {
-                    ps4_equeue_post_event(vh->vblankQueues[q], 0x7 /* Vblank */, ORBIS_KERNEL_EVFILT_VIDEO_OUT, (int64_t)vblank_event_data, vh->vblankUdatas[q]);
+                    ps4_equeue_trigger_event(vh->vblankQueues[q], VIDEO_OUT_EVENT_VBLANK, ORBIS_KERNEL_EVFILT_VIDEO_OUT,
+                                             (int64_t)vblank_event_data);
                 }
             }
             pthread_mutex_unlock(&vh->mutex);
@@ -155,14 +154,12 @@ int32_t sceVideoOutOpen(int32_t userId, int32_t busType, int32_t index, const vo
     memset(vh->sets, 0, sizeof(vh->sets));
     vh->flipQueueCount = 0;
     memset(vh->flipQueues, 0, sizeof(vh->flipQueues));
-    memset(vh->flipQueueUdatas, 0, sizeof(vh->flipQueueUdatas));
     vh->flipRate = 0;
     vh->vblankQueueCount = 0;
     memset(&vh->attr, 0, sizeof(vh->attr));
     memset(&vh->flipStatus, 0, sizeof(vh->flipStatus));
     memset(&vh->vblankStatus, 0, sizeof(vh->vblankStatus));
     memset(vh->vblankQueues, 0, sizeof(vh->vblankQueues));
-    memset(vh->vblankUdatas, 0, sizeof(vh->vblankUdatas));
     if (vh->labels) memset(vh->labels, 0, MAX_FRAME_BUFFERS * sizeof(uint64_t));
     vh->prevIndex = -1;
     pthread_mutex_init(&vh->mutex, NULL);
@@ -342,26 +339,32 @@ int32_t sceVideoOutSetFlipRate(int32_t handle, int32_t fliprate) {
     return 0;
 }
 
+// The flip and vblank events of a port are registered in the queue as shadPS4 does
+// (sceVideoOutAddFlipEvent: ident Flip or Vblank, filter VideoOut) and triggered by the flips and
+// vblanks of the ports that list the queue.
 int32_t sceVideoOutAddFlipEvent(OrbisKernelEqueue eq, int32_t handle, void *flipArg) {
     pthread_mutex_lock(&g_video_table_mutex);
     VideoOutHandle *vh = find_video_handle_locked(handle);
     if (!vh) {
         pthread_mutex_unlock(&g_video_table_mutex);
-        return -EINVAL;
+        return (int32_t)ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE;
+    }
+    if (ps4_equeue_add_event(eq, VIDEO_OUT_EVENT_FLIP, ORBIS_KERNEL_EVFILT_VIDEO_OUT, ORBIS_KERNEL_EV_ADD, 0, 0,
+                             (uint64_t)(uintptr_t)flipArg) != 0) {
+        pthread_mutex_unlock(&g_video_table_mutex);
+        return (int32_t)ORBIS_VIDEO_OUT_ERROR_INVALID_EVENT_QUEUE;
     }
 
     pthread_mutex_lock(&vh->mutex);
     int found = 0;
     for (int i = 0; i < vh->flipQueueCount; i++) {
         if (vh->flipQueues[i] == eq) {
-            vh->flipQueueUdatas[i] = flipArg;
             found = 1;
             break;
         }
     }
     if (!found && vh->flipQueueCount < MAX_EQUEUES_PER_PORT) {
         vh->flipQueues[vh->flipQueueCount] = eq;
-        vh->flipQueueUdatas[vh->flipQueueCount] = flipArg;
         vh->flipQueueCount++;
     }
     pthread_mutex_unlock(&vh->mutex);
@@ -412,8 +415,8 @@ static void finish_flip(const PendingFlip *pf) {
         uint64_t event_data = time_12b | (counter_4b << 12) | ((uint64_t)pf->flipArg << 16);
         for (int q = 0; q < vh->flipQueueCount; q++) {
             if (vh->flipQueues[q] > 0) {
-                ps4_equeue_post_event(vh->flipQueues[q], 0x6 /* Flip */, ORBIS_KERNEL_EVFILT_VIDEO_OUT,
-                                      (int64_t)event_data, vh->flipQueueUdatas[q]);
+                ps4_equeue_trigger_event(vh->flipQueues[q], VIDEO_OUT_EVENT_FLIP, ORBIS_KERNEL_EVFILT_VIDEO_OUT,
+                                         (int64_t)event_data);
             }
         }
         pthread_mutex_unlock(&vh->mutex);
@@ -778,20 +781,26 @@ void shim_sceVideoOutUnregisterBuffers(GuestContext *ctx) {
     SHIM_RETURN();
 }
 
+// shadPS4 removes the event (handle, VideoOut), which is not the one it added; this removes the
+// Flip event.
 int32_t sceVideoOutDeleteFlipEvent(OrbisKernelEqueue eq, int32_t handle) {
     pthread_mutex_lock(&g_video_table_mutex);
     VideoOutHandle *vh = find_video_handle_locked(handle);
     if (!vh) {
         pthread_mutex_unlock(&g_video_table_mutex);
-        return -EINVAL;
+        return (int32_t)ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE;
     }
+    if (!ps4_equeue_exists(eq)) {
+        pthread_mutex_unlock(&g_video_table_mutex);
+        return (int32_t)ORBIS_VIDEO_OUT_ERROR_INVALID_EVENT_QUEUE;
+    }
+    ps4_equeue_remove_event(eq, VIDEO_OUT_EVENT_FLIP, ORBIS_KERNEL_EVFILT_VIDEO_OUT);
 
     pthread_mutex_lock(&vh->mutex);
     for (int i = 0; i < vh->flipQueueCount; i++) {
         if (vh->flipQueues[i] == eq) {
             for (int j = i; j < vh->flipQueueCount - 1; j++) {
                 vh->flipQueues[j] = vh->flipQueues[j + 1];
-                vh->flipQueueUdatas[j] = vh->flipQueueUdatas[j + 1];
             }
             vh->flipQueueCount--;
             break;
@@ -861,13 +870,17 @@ int32_t sceVideoOutAddVblankEvent(OrbisKernelEqueue eq, int32_t handle, void *ud
     VideoOutHandle *vh = find_video_handle_locked(handle);
     if (!vh) {
         pthread_mutex_unlock(&g_video_table_mutex);
-        return -EINVAL;
+        return (int32_t)ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE;
+    }
+    if (ps4_equeue_add_event(eq, VIDEO_OUT_EVENT_VBLANK, ORBIS_KERNEL_EVFILT_VIDEO_OUT, ORBIS_KERNEL_EV_ADD, 0, 0,
+                             (uint64_t)(uintptr_t)udata) != 0) {
+        pthread_mutex_unlock(&g_video_table_mutex);
+        return (int32_t)ORBIS_VIDEO_OUT_ERROR_INVALID_EVENT_QUEUE;
     }
 
     pthread_mutex_lock(&vh->mutex);
     for (int i = 0; i < vh->vblankQueueCount; i++) {
         if (vh->vblankQueues[i] == eq) {
-            vh->vblankUdatas[i] = udata;
             pthread_mutex_unlock(&vh->mutex);
             pthread_mutex_unlock(&g_video_table_mutex);
             return 0;
@@ -875,7 +888,6 @@ int32_t sceVideoOutAddVblankEvent(OrbisKernelEqueue eq, int32_t handle, void *ud
     }
     if (vh->vblankQueueCount < MAX_EQUEUES_PER_PORT) {
         vh->vblankQueues[vh->vblankQueueCount] = eq;
-        vh->vblankUdatas[vh->vblankQueueCount] = udata;
         vh->vblankQueueCount++;
     }
     pthread_mutex_unlock(&vh->mutex);
@@ -888,15 +900,19 @@ int32_t sceVideoOutDeleteVblankEvent(OrbisKernelEqueue eq, int32_t handle) {
     VideoOutHandle *vh = find_video_handle_locked(handle);
     if (!vh) {
         pthread_mutex_unlock(&g_video_table_mutex);
-        return -EINVAL;
+        return (int32_t)ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE;
     }
+    if (!ps4_equeue_exists(eq)) {
+        pthread_mutex_unlock(&g_video_table_mutex);
+        return (int32_t)ORBIS_VIDEO_OUT_ERROR_INVALID_EVENT_QUEUE;
+    }
+    ps4_equeue_remove_event(eq, VIDEO_OUT_EVENT_VBLANK, ORBIS_KERNEL_EVFILT_VIDEO_OUT);
 
     pthread_mutex_lock(&vh->mutex);
     for (int i = 0; i < vh->vblankQueueCount; i++) {
         if (vh->vblankQueues[i] == eq) {
             for (int j = i; j < vh->vblankQueueCount - 1; j++) {
                 vh->vblankQueues[j] = vh->vblankQueues[j + 1];
-                vh->vblankUdatas[j] = vh->vblankUdatas[j + 1];
             }
             vh->vblankQueueCount--;
             break;

@@ -62,9 +62,6 @@ int32_t sceKernelSetGPO(uint32_t gpo);
 int32_t sceKernelIsProspero(void);
 int32_t sigreturn(void *context);
 int __Ux86_64_setcontext(void *ucp);
-int32_t sceKernelInstallExceptionHandler(int32_t signum, uint64_t handler);
-int32_t sceKernelRemoveExceptionHandler(int32_t signum);
-int32_t sceKernelRaiseException(uint64_t thread, int32_t signum);
 
 int32_t sceKernelGetGPI(void);
 int32_t sceKernelGetPageTableStats(void *stats);
@@ -89,16 +86,12 @@ void shim__sceKernelSetThreadAtexitCount(GuestContext *ctx);
 void shim__sceKernelSetThreadDtors(GuestContext *ctx);
 void shim__sceKernelRtldSetApplicationHeapAPI(GuestContext *ctx);
 void shim___elf_phdr_match_addr(GuestContext *ctx);
-void shim_signal(GuestContext *ctx);
 void shim__is_signal_return(GuestContext *ctx);
 void shim_sceKernelSetFsstParam(GuestContext *ctx);
 void shim_sceKernelGetSanitizerNewReplaceExternal(GuestContext *ctx);
 void shim_sceKernelGetSanitizerMallocReplaceExternal(GuestContext *ctx);
 void shim_sceKernelIsAddressSanitizerEnabled(GuestContext *ctx);
 
-void shim_sceKernelInstallExceptionHandler(GuestContext *ctx);
-void shim_sceKernelRemoveExceptionHandler(GuestContext *ctx);
-void shim_sceKernelRaiseException(GuestContext *ctx);
 void shim_sceKernelDebugRaiseException(GuestContext *ctx);
 void shim_sceKernelDebugRaiseExceptionOnReleaseMode(GuestContext *ctx);
 void shim_sceKernelPrintBacktraceWithModuleInfo(GuestContext *ctx);

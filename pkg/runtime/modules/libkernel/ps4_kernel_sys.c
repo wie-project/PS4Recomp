@@ -266,11 +266,6 @@ void shim___elf_phdr_match_addr(GuestContext *ctx) {
     SHIM_RETURN();
 }
 
-void shim_signal(GuestContext *ctx) {
-    ctx->rax = 0;
-    SHIM_RETURN();
-}
-
 void shim__is_signal_return(GuestContext *ctx) {
     ctx->rax = 0;
     SHIM_RETURN();
@@ -357,283 +352,18 @@ void shim_sceKernelFutimes(GuestContext *ctx) {
     SHIM_RETURN();
 }
 
-#include <signal.h>
-#include <pthread.h>
-
 #define ORBIS_KERNEL_ERROR_ESRCH  0x80020003
 #define ORBIS_KERNEL_ERROR_EINVAL 0x80020016
-#define ORBIS_KERNEL_ERROR_EAGAIN 0x80020023
 #define ORBIS_KERNEL_ERROR_EFAULT 0x8002000e
-
-// The guest general-purpose registers and rip, laid out as at the start of GuestContext.
-typedef struct GuestGprs {
-    uint64_t rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8, r9, r10, r11, r12, r13, r14, r15, rip;
-} GuestGprs;
-#define GUEST_GPRS_FIELD(f) \
-    _Static_assert(offsetof(GuestGprs, f) == offsetof(GuestContext, f), "GuestGprs." #f " matches GuestContext")
-GUEST_GPRS_FIELD(rax);
-GUEST_GPRS_FIELD(rcx);
-GUEST_GPRS_FIELD(rdx);
-GUEST_GPRS_FIELD(rbx);
-GUEST_GPRS_FIELD(rsp);
-GUEST_GPRS_FIELD(rbp);
-GUEST_GPRS_FIELD(rsi);
-GUEST_GPRS_FIELD(rdi);
-GUEST_GPRS_FIELD(r8);
-GUEST_GPRS_FIELD(r9);
-GUEST_GPRS_FIELD(r10);
-GUEST_GPRS_FIELD(r11);
-GUEST_GPRS_FIELD(r12);
-GUEST_GPRS_FIELD(r13);
-GUEST_GPRS_FIELD(r14);
-GUEST_GPRS_FIELD(r15);
-GUEST_GPRS_FIELD(rip);
-#undef GUEST_GPRS_FIELD
-_Static_assert(offsetof(GuestContext, fs_base) == sizeof(GuestGprs), "GuestGprs is the start of GuestContext");
-
-// What running guest code changes in its GuestContext: the GPRs and rip, the flags, the vector,
-// x87, MXCSR and MMX state (cf up to mmx). fs_base and gs_base in between and everything after
-// mmx (memory, heap, TLS keys and destructors, unwind frames, the VM mutex) are thread state,
-// which a guest exception handler may change for good.
-#define GUEST_CPU_REST_BEGIN offsetof(GuestContext, cf)
-#define GUEST_CPU_REST_END offsetof(GuestContext, mem_base)
-_Static_assert(offsetof(GuestContext, cf) == offsetof(GuestContext, gs_base) + 8 &&
-                   offsetof(GuestContext, mem_base) == offsetof(GuestContext, mmx) + sizeof(((GuestContext *)0)->mmx),
-               "the guest CPU state is rax..rip and cf..mmx of GuestContext");
-typedef struct GuestCpuState {
-    GuestGprs gprs;
-    uint8_t rest[GUEST_CPU_REST_END - GUEST_CPU_REST_BEGIN];
-} GuestCpuState;
-
-static void guest_cpu_state_save(GuestCpuState *s, const GuestContext *ctx) {
-    memcpy(&s->gprs, ctx, sizeof s->gprs);
-    memcpy(s->rest, (const uint8_t *)ctx + GUEST_CPU_REST_BEGIN, sizeof s->rest);
-}
-
-static void guest_cpu_state_restore(GuestContext *ctx, const GuestCpuState *s) {
-    memcpy(ctx, &s->gprs, sizeof s->gprs);
-    memcpy((uint8_t *)ctx + GUEST_CPU_REST_BEGIN, s->rest, sizeof s->rest);
-}
-
-static uint64_t g_exception_handlers[64] = {0};
-static pthread_mutex_t g_exception_mutex = PTHREAD_MUTEX_INITIALIZER;
-static bool g_sigusr1_installed = false;
-
-// The handler table is indexed by the Orbis signal number; the host SIGUSR1 handler looks its
-// entry up by the host number, which is the same (30 on FreeBSD and macOS).
-_Static_assert(SIGUSR1 == 30, "host SIGUSR1 is Orbis signal 30");
-
-static void host_sigusr1_handler(int sig, siginfo_t *si, void *ucontext_raw) {
-    (void)si;
-    if (sig != SIGUSR1) return;
-
-    uint64_t handler = __atomic_load_n(&g_exception_handlers[sig], __ATOMIC_ACQUIRE);
-    if (!handler) return;
-
-    GuestContext *ctx = g_current_ctx;
-    if (!ctx || !ctx->mem_base || !ctx->fs_base) return;
-
-    // Guest code finds its GuestContext through the TCB slot (contract at recomp_enter_guest).
-    // When the slot names another endpoint of this guest thread, that endpoint is what the
-    // guest thread executes: in fiber thread mode it runs on its own host thread, so pass the
-    // exception on; in coroutine mode this host thread is between endpoints (a hand-over in
-    // progress) and the handler runs on ctx with the slot pointed at it.
-    uint64_t *slot = (uint64_t *)(ctx->mem_base + ctx->fs_base + RECOMP_TCB_CTX_SLOT);
-    const uint64_t saved_slot = *slot;
-    if (saved_slot != (uint64_t)(uintptr_t)ctx && ps4_fiber_threads_mode()) {
-        pthread_t target;
-        if (ps4_fiber_endpoint_host_thread((GuestContext *)(uintptr_t)saved_slot, &target) &&
-            !pthread_equal(target, pthread_self()) && pthread_kill(target, SIGUSR1) == 0)
-            return;
-        // No other host thread runs the endpoint (it is changing hands): handle it here.
-    }
-
-    // The guest CPU state in ctx when the signal arrived: the handler runs guest code on ctx, and
-    // this comes back afterwards (only the CPU state: what the handler did to the thread's TLS,
-    // heap or unwind state stays). `interrupted` holds the registers the handler gets in its
-    // ucontext: in guest code the live registers, else the ones in ctx.
-    GuestCpuState orig_cpu;
-    guest_cpu_state_save(&orig_cpu, ctx);
-    GuestGprs interrupted = orig_cpu.gprs;
-
-#if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
-    // Interrupted in recompiled guest code: the guest registers are the pinned host registers.
-    // Anywhere else (a shim, the bridge, a helper) the host registers hold host values and ctx
-    // holds the guest registers the bridge stored, which the ucontext must show.
-    if (ucontext_raw) {
-        arm_thread_state64_t *state = (arm_thread_state64_t *)&(((ucontext_t *)ucontext_raw)->uc_mcontext->__ss);
-        uint64_t host_x26 = state->__x[26];
-        if (recomp_pc_in_guest_code((uint64_t)state->__pc) &&
-            state->__x[28] == (uint64_t)ctx->mem_base &&
-            host_x26 >= 0x10000ULL && host_x26 < ctx->mem_size) {
-            interrupted.rax = state->__x[19];
-            interrupted.rbx = state->__x[20];
-            interrupted.rcx = state->__x[21];
-            interrupted.rdx = state->__x[22];
-            interrupted.rsi = state->__x[23];
-            interrupted.rdi = state->__x[24];
-            interrupted.rbp = state->__x[25];
-            interrupted.rsp = host_x26;
-            interrupted.r8  = state->__x[8];
-            interrupted.r9  = state->__x[9];
-            interrupted.r10 = state->__x[10];
-            interrupted.r11 = state->__x[11];
-            interrupted.r12 = state->__x[12];
-            interrupted.r13 = state->__x[13];
-            interrupted.r14 = state->__x[14];
-            interrupted.r15 = state->__x[15];
-        }
-    }
-#endif
-
-    if (interrupted.rsp < 0x10000ULL || interrupted.rsp > ctx->mem_size) {
-        return;
-    }
-
-    // Allocate Orbis ucontext structure on the guest stack, below the 128-byte red zone
-    uint64_t ucontext_guest_addr = (interrupted.rsp - 128ULL - 0x200ULL) & ~0xfULL;
-    if (ucontext_guest_addr + 0x200ULL <= ctx->mem_size) {
-        memset(ctx->mem_base + ucontext_guest_addr, 0, 0x200);
-        // In FreeBSD/Orbis x86_64 ucontext_t:
-        // mc_rdi=0x48, mc_rsi=0x50, mc_rdx=0x58, mc_rcx=0x60, mc_r8=0x68, mc_r9=0x70
-        // mc_rax=0x78, mc_rbx=0x80, mc_rbp=0x88, mc_r10=0x90, mc_r11=0x98, mc_r12=0xa0
-        // mc_r13=0xa8, mc_r14=0xb0, mc_r15=0xb8, mc_rip=0xe0, mc_rsp=0xf8
-        *(uint64_t *)(ctx->mem_base + ucontext_guest_addr + 0x48ULL) = interrupted.rdi;
-        *(uint64_t *)(ctx->mem_base + ucontext_guest_addr + 0x50ULL) = interrupted.rsi;
-        *(uint64_t *)(ctx->mem_base + ucontext_guest_addr + 0x58ULL) = interrupted.rdx;
-        *(uint64_t *)(ctx->mem_base + ucontext_guest_addr + 0x60ULL) = interrupted.rcx;
-        *(uint64_t *)(ctx->mem_base + ucontext_guest_addr + 0x68ULL) = interrupted.r8;
-        *(uint64_t *)(ctx->mem_base + ucontext_guest_addr + 0x70ULL) = interrupted.r9;
-        *(uint64_t *)(ctx->mem_base + ucontext_guest_addr + 0x78ULL) = interrupted.rax;
-        *(uint64_t *)(ctx->mem_base + ucontext_guest_addr + 0x80ULL) = interrupted.rbx;
-        *(uint64_t *)(ctx->mem_base + ucontext_guest_addr + 0x88ULL) = interrupted.rbp;
-        *(uint64_t *)(ctx->mem_base + ucontext_guest_addr + 0x90ULL) = interrupted.r10;
-        *(uint64_t *)(ctx->mem_base + ucontext_guest_addr + 0x98ULL) = interrupted.r11;
-        *(uint64_t *)(ctx->mem_base + ucontext_guest_addr + 0xa0ULL) = interrupted.r12;
-        *(uint64_t *)(ctx->mem_base + ucontext_guest_addr + 0xa8ULL) = interrupted.r13;
-        *(uint64_t *)(ctx->mem_base + ucontext_guest_addr + 0xb0ULL) = interrupted.r14;
-        *(uint64_t *)(ctx->mem_base + ucontext_guest_addr + 0xb8ULL) = interrupted.r15;
-        *(uint64_t *)(ctx->mem_base + ucontext_guest_addr + 0xe0ULL) = interrupted.rip;
-        *(uint64_t *)(ctx->mem_base + ucontext_guest_addr + 0xf8ULL) = interrupted.rsp;
-    }
-
-    // Set arguments for Orbis exception handler:
-    // void handler(int signum, void *context)
-    ctx->rdi = (uint64_t)sig;
-    ctx->rsi = ucontext_guest_addr;
-
-    // Push dummy return address to simulate call frame
-    ctx->rsp = ucontext_guest_addr - 8ULL;
-    *(uint64_t *)(ctx->mem_base + ctx->rsp) = 0xdeadbeefULL;
-    ctx->rip = handler;
-
-    // Execute the guest exception handler (which signals SuspendSemaphore and waits on event flag)
-    *slot = (uint64_t)(uintptr_t)ctx;
-    recomp_dispatch(ctx, handler);
-    *slot = saved_slot;
-
-    // The CPU state in ctx as before the signal. Not `interrupted`: in guest code its GPRs are the
-    // live registers, which may not hold what the code wrote to ctx just before (a helper's
-    // rcx result the lifted code has not loaded yet); the live registers come back by
-    // sigreturn anyway.
-    guest_cpu_state_restore(ctx, &orig_cpu);
-}
-
-int32_t sceKernelInstallExceptionHandler(int32_t signum, uint64_t handler) {
-    if (signum != 1 && signum != 4 && signum != 8 && signum != 10 && signum != 11 && signum != 30) {
-        return ORBIS_KERNEL_ERROR_EINVAL;
-    }
-    if (signum <= 0 || signum >= 64) {
-        return ORBIS_KERNEL_ERROR_EINVAL;
-    }
-
-    pthread_mutex_lock(&g_exception_mutex);
-    __atomic_store_n(&g_exception_handlers[signum], handler, __ATOMIC_RELEASE);
-
-    if (signum == 30 && !g_sigusr1_installed) {
-        struct sigaction sa;
-        memset(&sa, 0, sizeof(sa));
-        sa.sa_sigaction = host_sigusr1_handler;
-        sa.sa_flags = SA_SIGINFO | SA_RESTART;
-        sigemptyset(&sa.sa_mask);
-        sigaction(SIGUSR1, &sa, NULL);
-        g_sigusr1_installed = true;
-    }
-    pthread_mutex_unlock(&g_exception_mutex);
-
-    return 0;
-}
-
-int32_t sceKernelRemoveExceptionHandler(int32_t signum) {
-    if (signum <= 0 || signum >= 64) {
-        return ORBIS_KERNEL_ERROR_EINVAL;
-    }
-    pthread_mutex_lock(&g_exception_mutex);
-    __atomic_store_n(&g_exception_handlers[signum], 0, __ATOMIC_RELEASE);
-    if (signum == 30 && g_sigusr1_installed) {
-        struct sigaction sa;
-        memset(&sa, 0, sizeof(sa));
-        sa.sa_handler = SIG_DFL;
-        sigaction(SIGUSR1, &sa, NULL);
-        g_sigusr1_installed = false;
-    }
-    pthread_mutex_unlock(&g_exception_mutex);
-    return 0;
-}
-
-int32_t sceKernelRaiseException(uint64_t thread, int32_t signum) {
-    if (signum != 30) {
-        return ORBIS_KERNEL_ERROR_EINVAL;
-    }
-
-    RecompThread *t = recomp_find_thread(thread);
-    if (!t) {
-        return ORBIS_KERNEL_ERROR_ESRCH;
-    }
-    if (t->finished || !t->host_thread) {
-        return ORBIS_KERNEL_ERROR_ESRCH;
-    }
-    // The host thread that executes the guest thread now (a fiber's own host thread in fiber
-    // thread mode).
-    pthread_t target = t->host_thread;
-    pthread_t fiber_host;
-    if (t->ctx && ps4_fiber_endpoint_host_thread(t->ctx, &fiber_host)) target = fiber_host;
-    if (pthread_equal(target, pthread_self())) {
-        return ORBIS_KERNEL_ERROR_EINVAL;
-    }
-
-    int rc = pthread_kill(target, SIGUSR1);
-    if (rc != 0) {
-        if (rc == ESRCH) return ORBIS_KERNEL_ERROR_ESRCH;
-        if (rc == EINVAL) return ORBIS_KERNEL_ERROR_EINVAL;
-        return ORBIS_KERNEL_ERROR_ESRCH;
-    }
-    return 0;
-}
-
-void shim_sceKernelInstallExceptionHandler(GuestContext *ctx) {
-    int32_t signum = (int32_t)ctx->rdi;
-    uint64_t handler = ctx->rsi;
-    ctx->rax = (uint64_t)(int64_t)sceKernelInstallExceptionHandler(signum, handler);
-    SHIM_RETURN();
-}
-
-void shim_sceKernelRemoveExceptionHandler(GuestContext *ctx) {
-    int32_t signum = (int32_t)ctx->rdi;
-    ctx->rax = (uint64_t)(int64_t)sceKernelRemoveExceptionHandler(signum);
-    SHIM_RETURN();
-}
-
-void shim_sceKernelRaiseException(GuestContext *ctx) {
-    uint64_t thread = ctx->rdi;
-    int32_t signum = (int32_t)ctx->rsi;
-    ctx->rax = (uint64_t)(int64_t)sceKernelRaiseException(thread, signum);
-    SHIM_RETURN();
-}
 
 void shim_sceKernelDebugRaiseException(GuestContext *ctx) {
     uint64_t error = ctx->rdi;
     uint64_t unk = ctx->rsi;
+    if (unk != 0) {
+        ctx->rax = (uint64_t)(int64_t)(int32_t)ORBIS_KERNEL_ERROR_EINVAL;
+        SHIM_RETURN();
+        return;
+    }
     if (error == 0xa0020007ULL || error == 0xa002000cULL || error == 0xa002000dULL) {
         static int s_nonfatal_logged = 0;
         if (s_nonfatal_logged < 8) {
@@ -655,6 +385,11 @@ void shim_sceKernelDebugRaiseException(GuestContext *ctx) {
 void shim_sceKernelDebugRaiseExceptionOnReleaseMode(GuestContext *ctx) {
     uint64_t error = ctx->rdi;
     uint64_t unk = ctx->rsi;
+    if (unk != 0) {
+        ctx->rax = (uint64_t)(int64_t)(int32_t)ORBIS_KERNEL_ERROR_EINVAL;
+        SHIM_RETURN();
+        return;
+    }
     if (error == 0xa0020007ULL || error == 0xa002000cULL || error == 0xa002000dULL) {
         static int s_nonfatal_rel_logged = 0;
         if (s_nonfatal_rel_logged < 8) {

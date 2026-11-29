@@ -883,7 +883,6 @@ typedef struct GnmEqReg {
     bool in_use;
     OrbisKernelEqueue eq;
     uint64_t id;
-    uint64_t udata; // opaque guest value, copied back verbatim into the guest event
 } GnmEqReg;
 
 static pthread_mutex_t g_gnm_eq_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -919,8 +918,10 @@ int32_t sceGnmAddEqEvent(uint64_t eq, uint64_t id, void *udata) {
     g_eq_regs[slot].in_use = true;
     g_eq_regs[slot].eq = q;
     g_eq_regs[slot].id = id;
-    g_eq_regs[slot].udata = (uint64_t)(uintptr_t)udata;
     pthread_mutex_unlock(&g_gnm_eq_mutex);
+    // shadPS4: the event (id, GraphicsCore) in the queue, with data id.
+    ps4_equeue_add_event(q, id, ORBIS_KERNEL_EVFILT_GRAPHICS_CORE, ORBIS_KERNEL_EV_ADD, 0, (int64_t)id,
+                         (uint64_t)(uintptr_t)udata);
 
     printf("[ps4-gnm] sceGnmAddEqEvent(eq=%d, id=0x%llx, udata=0x%llx)\n",
            q, (unsigned long long)id, (unsigned long long)(uintptr_t)udata);
@@ -939,7 +940,7 @@ int32_t sceGnmDeleteEqEvent(uint64_t eq, uint64_t id) {
         }
     }
     pthread_mutex_unlock(&g_gnm_eq_mutex);
-    ps4_equeue_remove_events(q, id, ORBIS_KERNEL_EVFILT_GRAPHICS_CORE);
+    ps4_equeue_remove_event(q, id, ORBIS_KERNEL_EVFILT_GRAPHICS_CORE);
     return ORBIS_GNM_OK;
 }
 
@@ -961,8 +962,8 @@ void ps4_gnm_signal_interrupt(uint32_t irq_id) {
     pthread_mutex_unlock(&g_gnm_eq_mutex);
 
     for (int i = 0; i < n; i++) {
-        ps4_equeue_trigger_event(hits[i].eq, hits[i].id, ORBIS_KERNEL_EVFILT_GRAPHICS_CORE,
-                                 (int64_t)hits[i].id, (void *)(uintptr_t)hits[i].udata);
+        // Event data is the event type (sceGnmGetEqEventType), as shadPS4's interrupt handler.
+        ps4_equeue_trigger_event(hits[i].eq, hits[i].id, ORBIS_KERNEL_EVFILT_GRAPHICS_CORE, (int64_t)hits[i].id);
     }
 }
 
