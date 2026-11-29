@@ -20,11 +20,17 @@ import (
 // of CMPXCHG/CMPXCHG8B/CMPXCHG16B therefore runs a DMB ISH.
 //
 // Alignment: an LSE atomic or exclusive access must not cross a 16-byte boundary (FEAT_LSE2
-// allows any alignment inside a 16-byte granule). A misaligned guest LOCK operand that crosses
-// one raises SIGBUS; there is no split fallback, because two halves could not be updated
-// atomically anyway. x86 handles it (as a bus lock); compilers never emit it for C11/C++
-// atomics, which are naturally aligned. Ordinary loads and stores under TSO have a fenced
-// fallback for this case (orderedAccess).
+// allows any alignment inside a 16-byte granule); one that does raises SIGBUS. x86 executes such
+// a split LOCK operand atomically (as a bus lock), and games do issue them: The Order: 1886
+// bump-allocates arrays of 64-byte job records at 4-byte alignment and LOCK INCs a 64-bit
+// counter at the start of each, which always straddles a granule. Every atomic here therefore
+// checks the operand first (splitGuard, as orderedAccess does for ordinary TSO accesses): an
+// operand that crosses a 16-byte boundary takes a fallback that performs the operation with
+// plain loads and stores while holding the runtime's split-lock word (_recomp_split_lock), with
+// full barriers around it. All split operands are serialized by that one lock, so they are
+// atomic with respect to each other, which covers a field the guest always accesses at the same
+// misaligned address; a concurrent aligned atomic on part of the same bytes is not excluded by
+// it (no ARMv8 instruction can update two 16-byte granules at once). Byte operands never cross.
 //
 // The destination register of an LSE atomic is never WZR/XZR: with a zero destination the
 // instruction loses its acquire semantics (LDADDAL WZR is not an acquire). The flags are
@@ -48,7 +54,7 @@ func HasLockPrefix(inst x86asm.Inst) bool {
 	return false
 }
 
-// atomicSuffix is the size suffix of the exclusive and LSE instructions.
+// atomicSuffix is the size suffix of the exclusive and LSE instructions (and of plain LDR/STR).
 func atomicSuffix(size int) string {
 	switch size {
 	case 1:
@@ -146,6 +152,97 @@ func (l *Arm64Lifter) logicFlags(size int, armOp, old, b string) []string {
 	return []string{fmt.Sprintf("    %s w3, %s, %s", armOp, old, b), fmt.Sprintf("    lsl w3, w3, #%d", sh), "    tst w3, w3"}
 }
 
+// splitLockSym is the runtime's split-lock word (emitter trampoline): 0 free, 1 held.
+const splitLockSym = "_recomp_split_lock"
+
+// The ALU instructions of the split fallback of LDCLR (old & ~operand) and LDSET (old | operand).
+const (
+	armBic = "bic"
+	armOrr = "orr"
+)
+
+// splitGuard emits atomic, the atomic form of a locked operation on the size-byte operand at
+// [x16], behind a check that the operand stays inside one 16-byte granule. When it crosses one,
+// slow runs instead with the split lock held: slow performs the operation with plain accesses
+// to [x16] and may use x17 and x30 (and must keep x16). The check and the lock use only x17 and
+// x30 and no flags: x17 is free before every atomic here (it receives the old value), and x30
+// is reloaded from the host frame before every return or tail jump. Acquiring the lock (SWPA)
+// is followed by DMB ISH and releasing it (STLR) by another one, so the fallback is a full
+// barrier like the LOCK it replaces.
+func (l *Arm64Lifter) splitGuard(size int, atomic, slow []string) []string {
+	if size == 1 {
+		return atomic
+	}
+	l.labelCounter++
+	n := uitoa(uint64(l.labelCounter))
+	split, spin, done := "L_split_"+n, "L_split_spin_"+n, "L_split_done_"+n
+	out := make([]string, 0, len(atomic)+len(slow)+18)
+	out = append(out,
+		fmt.Sprintf("    add x17, x16, #%d", size-1),
+		"    eor x17, x17, x16",
+		"    tbnz x17, #4, "+split, // the last byte is in the next 16-byte granule
+	)
+	out = append(out, atomic...)
+	out = append(out, "    b "+done,
+		split+":",
+		"    adrp x30, "+splitLockSym+"@PAGE",
+		"    add x30, x30, "+splitLockSym+"@PAGEOFF",
+		spin+":",
+		"    mov w17, #1",
+		"    swpa w17, w17, [x30]",
+		"    cbnz w17, "+spin,
+		"    dmb ish")
+	out = append(out, slow...)
+	return append(out,
+		"    adrp x30, "+splitLockSym+"@PAGE",
+		"    add x30, x30, "+splitLockSym+"@PAGEOFF",
+		"    stlr wzr, [x30]",
+		"    dmb ish",
+		done+":")
+}
+
+// lseAtomic emits the LSE atomic op ("ldadd", "ldclr", "ldeor", "ldset", "swp" or "cas") with
+// acquire and release semantics on the size-byte operand at [x16]: rs is the operand (the
+// compare value for cas, which receives the old value), rt receives the old value (the new
+// value for cas). Neither may be x17 except rt of the load-ops and swp, nor x30. A split operand
+// takes the locked plain-access form (splitGuard).
+func (l *Arm64Lifter) lseAtomic(op string, size int, rs, rt string) []string {
+	s := atomicSuffix(size)
+	atomic := []string{fmt.Sprintf("    %sal%s %s, %s, [x16]", op, s, rs, rt)}
+	ms := s // plain ldr/str take the same size suffix
+	r30, r17 := sizedReg(size, 30), sizedReg(size, 17)
+	var slow []string
+	switch op {
+	case "swp":
+		slow = []string{fmt.Sprintf("    ldr%s %s, [x16]", ms, rt), fmt.Sprintf("    str%s %s, [x16]", ms, rs)}
+	case "cas":
+		l.labelCounter++
+		skip := "L_split_cas_" + uitoa(uint64(l.labelCounter))
+		slow = []string{
+			fmt.Sprintf("    ldr%s %s, [x16]", ms, r17),
+			fmt.Sprintf("    eor %s, %s, %s", r30, r17, rs),
+			fmt.Sprintf("    cbnz %s, %s", r30, skip),
+			fmt.Sprintf("    str%s %s, [x16]", ms, rt),
+			skip + ":",
+			fmt.Sprintf("    mov %s, %s", rs, r17),
+		}
+	default:
+		alu := op[2:] // ldadd, ldeor: add, eor
+		switch op {
+		case "ldclr":
+			alu = armBic
+		case "ldset":
+			alu = armOrr
+		}
+		slow = []string{
+			fmt.Sprintf("    ldr%s %s, [x16]", ms, rt),
+			fmt.Sprintf("    %s %s, %s, %s", alu, r30, rt, rs),
+			fmt.Sprintf("    str%s %s, [x16]", ms, r30),
+		}
+	}
+	return l.splitGuard(size, atomic, slow)
+}
+
 // exclusiveLoop wraps body (which computes the new value in w1/x1 from the old value in
 // w17/x17) in an LDAXR/STLXR retry loop on [x16], followed by DMB ISH: the exclusive pair alone
 // is acquire/release, not the full barrier of x86 LOCK. body must not read or write NZCV, as it
@@ -156,10 +253,15 @@ func (l *Arm64Lifter) exclusiveLoop(size int, body []string) []string {
 	s := atomicSuffix(size)
 	lines := []string{fmt.Sprintf("%s:", lbl), fmt.Sprintf("    ldaxr%s %s, [x16]", s, sizedReg(size, 17))}
 	lines = append(lines, body...)
-	return append(lines,
+	lines = append(lines,
 		fmt.Sprintf("    stlxr%s w5, %s, [x16]", s, sizedReg(size, 1)),
 		fmt.Sprintf("    cbnz w5, %s", lbl),
 		"    dmb ish")
+	// a split operand: the body once, between a plain load and store under the split lock
+	slow := []string{fmt.Sprintf("    ldr%s %s, [x16]", s, sizedReg(size, 17))}
+	slow = append(slow, body...)
+	slow = append(slow, fmt.Sprintf("    str%s %s, [x16]", s, sizedReg(size, 1)))
+	return l.splitGuard(size, lines, slow)
 }
 
 // failBarrier runs DMB ISH when the compare of a compare-and-swap failed (Z = 0): a failed CAS
@@ -184,7 +286,6 @@ func (l *Arm64Lifter) liftLocked(inst disasm.Instruction, nextPC uint64, lines [
 	if size != 1 && size != 2 && size != 4 && size != 8 {
 		return lines, false
 	}
-	s := atomicSuffix(size)
 	old := sizedReg(size, 17)
 	r0 := sizedReg(size, 0)
 	flags := !inst.SkipFlags
@@ -199,30 +300,30 @@ func (l *Arm64Lifter) liftLocked(inst disasm.Instruction, nextPC uint64, lines [
 		lines = append(lines, lockAddr(mem, nextPC)...)
 		switch op {
 		case x86asm.ADD:
-			lines = append(lines, fmt.Sprintf("    ldaddal%s %s, %s, [x16]", s, b, old))
+			lines = append(lines, l.lseAtomic("ldadd", size, b, old)...)
 			if flags {
 				lines = append(lines, l.addFlags(size, old, b)...)
 			}
 		case x86asm.SUB:
-			lines = append(lines, fmt.Sprintf("    neg %s, %s", r0, b),
-				fmt.Sprintf("    ldaddal%s %s, %s, [x16]", s, r0, old))
+			lines = append(lines, fmt.Sprintf("    neg %s, %s", r0, b))
+			lines = append(lines, l.lseAtomic("ldadd", size, r0, old)...)
 			if flags {
 				lines = append(lines, l.subFlags(size, old, b)...)
 			}
 		case x86asm.AND:
 			// LDCLR clears the bits set in its operand: old & b = clear(old, ~b).
-			lines = append(lines, fmt.Sprintf("    mvn %s, %s", r0, b),
-				fmt.Sprintf("    ldclral%s %s, %s, [x16]", s, r0, old))
+			lines = append(lines, fmt.Sprintf("    mvn %s, %s", r0, b))
+			lines = append(lines, l.lseAtomic("ldclr", size, r0, old)...)
 			if flags {
 				lines = append(lines, l.logicFlags(size, "and", old, b)...)
 			}
 		case x86asm.OR:
-			lines = append(lines, fmt.Sprintf("    ldsetal%s %s, %s, [x16]", s, b, old))
+			lines = append(lines, l.lseAtomic("ldset", size, b, old)...)
 			if flags {
 				lines = append(lines, l.logicFlags(size, "orr", old, b)...)
 			}
 		default:
-			lines = append(lines, fmt.Sprintf("    ldeoral%s %s, %s, [x16]", s, b, old))
+			lines = append(lines, l.lseAtomic("ldeor", size, b, old)...)
 			if flags {
 				lines = append(lines, l.logicFlags(size, "eor", old, b)...)
 			}
@@ -240,7 +341,7 @@ func (l *Arm64Lifter) liftLocked(inst disasm.Instruction, nextPC uint64, lines [
 			arith = "sub"
 			lines = append(lines, fmt.Sprintf("    mov %s, #-1", r0))
 		}
-		lines = append(lines, fmt.Sprintf("    ldaddal%s %s, %s, [x16]", s, r0, old))
+		lines = append(lines, l.lseAtomic("ldadd", size, r0, old)...)
 		switch {
 		case !flags:
 		case size < 4:
@@ -270,8 +371,8 @@ func (l *Arm64Lifter) liftLocked(inst disasm.Instruction, nextPC uint64, lines [
 
 	case x86asm.NOT:
 		lines = append(lines, lockAddr(mem, nextPC)...)
-		lines = append(lines, fmt.Sprintf("    mov %s, #-1", r0),
-			fmt.Sprintf("    ldeoral%s %s, %s, [x16]", s, r0, old))
+		lines = append(lines, fmt.Sprintf("    mov %s, #-1", r0))
+		lines = append(lines, l.lseAtomic("ldeor", size, r0, old)...)
 		return lines, true
 
 	case x86asm.NEG:
@@ -396,10 +497,9 @@ func (l *Arm64Lifter) liftLockedBt(inst disasm.Instruction, mem x86asm.Mem, next
 			"    mov x0, #1", "    lsl x0, x0, x1")
 	}
 	lines = append(lines, "    add x16, x28, x16")
-	s := atomicSuffix(size)
 	old := sizedReg(size, 17)
-	at := map[x86asm.Op]string{x86asm.BTS: "ldsetal", x86asm.BTR: "ldclral", x86asm.BTC: "ldeoral"}[inst.Inst.Op]
-	lines = append(lines, fmt.Sprintf("    %s%s %s, %s, [x16]", at, s, r0, old))
+	at := map[x86asm.Op]string{x86asm.BTS: "ldset", x86asm.BTR: "ldclr", x86asm.BTC: "ldeor"}[inst.Inst.Op]
+	lines = append(lines, l.lseAtomic(at, size, r0, old)...)
 	if !inst.CarryDead {
 		if isImm {
 			lines = append(lines, fmt.Sprintf("    ubfx x2, x17, #%d, #1", k))
@@ -420,7 +520,7 @@ func (l *Arm64Lifter) liftAtomicXadd(inst disasm.Instruction, mem x86asm.Mem, sr
 	lines = append(lines, src...)
 	lines = append(lines, lockAddr(mem, nextPC)...)
 	old := sizedReg(size, 17)
-	lines = append(lines, fmt.Sprintf("    ldaddal%s %s, %s, [x16]", atomicSuffix(size), b, old))
+	lines = append(lines, l.lseAtomic("ldadd", size, b, old)...)
 	if !inst.SkipFlags {
 		lines = append(lines, l.addFlags(size, old, b)...)
 	}
@@ -434,7 +534,7 @@ func (l *Arm64Lifter) liftAtomicXchg(mem x86asm.Mem, reg x86asm.Reg, nextPC uint
 	src, b, _ := lockSource(reg, size)
 	lines = append(lines, src...)
 	lines = append(lines, lockAddr(mem, nextPC)...)
-	lines = append(lines, fmt.Sprintf("    swpal%s %s, %s, [x16]", atomicSuffix(size), b, sizedReg(size, 17)))
+	lines = append(lines, l.lseAtomic("swp", size, b, sizedReg(size, 17))...)
 	wc, _ := writeRegFrom(reg, "x17", "w17")
 	return append(lines, wc...)
 }
@@ -458,7 +558,7 @@ func (l *Arm64Lifter) liftAtomicCmpxchg(mem x86asm.Mem, srcReg x86asm.Reg, nextP
 	}
 	lines = append(lines, lockAddr(mem, nextPC)...)
 	r0 := sizedReg(size, 0)
-	lines = append(lines, fmt.Sprintf("    casal%s %s, %s, [x16]", atomicSuffix(size), r0, b))
+	lines = append(lines, l.lseAtomic("cas", size, r0, b)...)
 	switch size {
 	case 8:
 		lines = append(lines, "    cmp x19, x0", "    mov x19, x0")
@@ -493,7 +593,7 @@ func (l *Arm64Lifter) liftCmpxchg8b(inst disasm.Instruction, nextPC uint64, line
 		"    mov w2, w20", "    bfi x2, x21, #32, #32", // new ECX:EBX
 	)
 	lines = append(lines, lockAddr(mem, nextPC)...)
-	lines = append(lines, "    casal x0, x2, [x16]")
+	lines = append(lines, l.lseAtomic("cas", 8, "x0", "x2")...)
 	flags := !inst.SkipFlags
 	if flags {
 		lines = append(lines, "    mrs x5, nzcv")

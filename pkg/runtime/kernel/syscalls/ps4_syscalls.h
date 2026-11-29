@@ -41,6 +41,7 @@ void shim_chmod(GuestContext *ctx);
 void shim_fchmod(GuestContext *ctx);
 void shim_utimes(GuestContext *ctx);
 void shim_futimes(GuestContext *ctx);
+void shim_sceKernelFutimes(GuestContext *ctx);
 void shim_fsync(GuestContext *ctx);
 void shim_sceKernelFsync(GuestContext *ctx);
 void shim_ftruncate(GuestContext *ctx);

@@ -375,6 +375,11 @@ int main(int argc, char **argv) {
 		}
 		hostSrcs = append(hostSrcs, "-I", core, filepath.Join(core, "recomp_sse42.c"))
 	}
+	if strings.Contains(host.String(), "_recomp_split_lock") {
+		// The split-lock word of locked operands that cross a 16-byte boundary, which
+		// emitter/asm_trampoline.go defines in a game.
+		host.WriteString(".data\n.p2align 6\n.globl _recomp_split_lock\n_recomp_split_lock: .long 0\n")
+	}
 	hostSrcs = append(hostSrcs, write("lifted.s", host.String()))
 	hostBin := build("arm64", "host", hostSrcs...)
 	x86Bin := ""

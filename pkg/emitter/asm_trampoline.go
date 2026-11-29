@@ -642,4 +642,11 @@ Lret_nonlocal_host:
     LOAD_Q0_31
     mov  sp, x17
     br   x16
+
+// ---- Split locks --------------------------------------------------------------------------
+// _recomp_split_lock: the lock word of guest LOCK operations whose operand crosses a 16-byte
+// boundary, which no ARMv8 atomic can update (the lifter's splitGuard): 0 free, 1 held. It has
+// a cache line of its own.
+.globl _recomp_split_lock
+.zerofill __DATA,__bss,_recomp_split_lock,64,6
 `

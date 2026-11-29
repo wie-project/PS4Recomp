@@ -4065,7 +4065,11 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
         // their full extent; differently shaped volumes need an explicit conversion.
         if (is3d != (c->tex_type == MTLTextureType3D)) return false;
         if (is3d && (c->width != width || c->height != height || c->depth != depth || c->levels < levels)) return false;
+        // shadPS4 (ResolveOverlap) reuses a cached image only when num_bits * num_samples match:
+        // with the texel size equal, a T# with another sample count reads a different surface
+        // layout, and Metal cannot view a multisampled texture as a single-sampled one.
         if (GetPixelFormat(c->dfmt, c->nfmt).bytes_per_block != img.pixel.bytes_per_block) return false;
+        if (c->samples != img.num_samples) return false;
         if (!ensure_image_layout()) return false;
         uint64_t bytes = image_layout.total_size;
         // The slices POW2PAD adds hold no texels: a cube's 6 rendered faces are all of it.

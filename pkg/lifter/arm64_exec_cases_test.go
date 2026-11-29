@@ -824,3 +824,73 @@ func TestExecLeaAddr32(t *testing.T) {
 		{name: "lea eax, [ecx-1]", regs: map[x86asm.Reg]uint64{x86asm.RCX: 0x5_0000_0000}, code: []string{"678d41ff"}},
 	})
 }
+
+// Locked operands that cross a 16-byte boundary: x86 executes them atomically (a bus lock),
+// LSE atomics and exclusives raise SIGBUS on them. The Order: 1886 LOCK INCs a 64-bit counter
+// at a 4-byte aligned address that straddles a granule. Each operation runs on an operand at
+// 0x10c (8 bytes, crossing 0x110), 0x10e (4 bytes) and 0x10f (2 bytes) and, for comparison,
+// on an aligned one; memory, registers and flags must match the native result.
+func TestExecLockSplitOperands(t *testing.T) {
+	const cmpxchgQ, cmpxchg8b = "f0480fb10f", "f00fc70f" // lock cmpxchg [rdi],rcx; lock cmpxchg8b [rdi]
+	pattern := []byte{0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01,
+		0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x80, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88}
+	mem := map[int][]byte{0x100: pattern}
+	type op struct {
+		name     string
+		code     string
+		size     int // operand bytes (selects the split offset)
+		regs     map[x86asm.Reg]uint64
+		flags    uint64
+		cmpFlags uint64
+	}
+	ops := []op{
+		{"lock inc qword [rdi]", "f048ff07", 8, nil, fCF, 0},
+		{"lock dec dword [rdi]", "f0ff0f", 4, nil, 0, 0},
+		{"lock add word [rdi],ax", "66f00107", 2, map[x86asm.Reg]uint64{x86asm.RAX: 0x8001}, 0, 0},
+		{"lock sub qword [rdi],rax", "f0482907", 8, map[x86asm.Reg]uint64{x86asm.RAX: 0x123456789}, 0, 0},
+		{"lock and qword [rdi],rax", "f0482107", 8, map[x86asm.Reg]uint64{x86asm.RAX: 0xff00ff00ff00ff00}, 0, 0},
+		{"lock or dword [rdi],eax", "f00907", 4, map[x86asm.Reg]uint64{x86asm.RAX: 0x80000001}, 0, 0},
+		{"lock xor qword [rdi],rax", "f0483107", 8, map[x86asm.Reg]uint64{x86asm.RAX: 0x5555aaaa5555aaaa}, 0, 0},
+		{"lock not qword [rdi]", "f048f717", 8, nil, fCF | fZF, 0},
+		{"lock neg dword [rdi]", "f0f71f", 4, nil, 0, 0},
+		{"lock adc qword [rdi],rax", "f0481107", 8, map[x86asm.Reg]uint64{x86asm.RAX: 0x7fffffffffffffff}, fCF, 0},
+		{"lock sbb word [rdi],ax", "66f01907", 2, map[x86asm.Reg]uint64{x86asm.RAX: 0x1234}, fCF, 0},
+		{"lock xadd qword [rdi],rax", "f0480fc107", 8, map[x86asm.Reg]uint64{x86asm.RAX: 0x1000000001}, 0, 0},
+		{"xchg dword [rdi],esi", "8737", 4, map[x86asm.Reg]uint64{x86asm.RSI: 0xdeadbeef}, 0, 0},
+		{"lock bts qword [rdi],5", "f0480fba2f05", 8, nil, 0, fCF},
+		{"lock btr dword [rdi],esi", "f00fb337", 4, map[x86asm.Reg]uint64{x86asm.RSI: 6}, 0, fCF},
+		// cmpxchg with a mismatching RAX (the success cases follow); only ZF is compared, the
+		// other flags are not what this test is about.
+		{"lock cmpxchg qword [rdi],rcx (fail)", cmpxchgQ, 8,
+			map[x86asm.Reg]uint64{x86asm.RAX: 1, x86asm.RCX: 0x1111222233334444}, 0, fZF},
+	}
+	at := func(size int) int { return 0x110 - size + map[int]int{8: 4, 4: 2, 2: 1}[size] }
+	var cases []execCase
+	add := func(o op, off int, suffix string) {
+		regs := map[x86asm.Reg]uint64{x86asm.RDI: execMemBase + uint64(off)}
+		for r, v := range o.regs {
+			regs[r] = v
+		}
+		cases = append(cases, execCase{name: o.name + suffix, code: []string{o.code}, regs: regs,
+			flags: o.flags, mem: mem, cmpFlags: o.cmpFlags})
+	}
+	for _, o := range ops {
+		add(o, at(o.size), " split")
+		add(o, 0x110, " aligned")
+	}
+	// cmpxchg success on the split qword at 0x10c, and cmpxchg8b on it (EDX:EAX matches)
+	old := uint64(0)
+	for i := 7; i >= 0; i-- {
+		old = old<<8 | uint64(pattern[0xc+i])
+	}
+	cases = append(cases,
+		execCase{name: "lock cmpxchg qword [rdi],rcx split (success)", code: []string{cmpxchgQ}, mem: mem,
+			regs: map[x86asm.Reg]uint64{x86asm.RDI: execMemBase + 0x10c, x86asm.RAX: old, x86asm.RCX: 0x1111222233334444}},
+		execCase{name: "lock cmpxchg8b [rdi] split (success)", code: []string{cmpxchg8b}, mem: mem, cmpFlags: fZF,
+			regs: map[x86asm.Reg]uint64{x86asm.RDI: execMemBase + 0x10c, x86asm.RAX: old & 0xffffffff,
+				x86asm.RDX: old >> 32, x86asm.RBX: 0xaaaabbbb, x86asm.RCX: 0xccccdddd}},
+		execCase{name: "lock cmpxchg8b [rdi] split (fail)", code: []string{cmpxchg8b}, mem: mem, cmpFlags: fZF,
+			regs: map[x86asm.Reg]uint64{x86asm.RDI: execMemBase + 0x10c, x86asm.RAX: 5, x86asm.RBX: 0xaaaabbbb}},
+	)
+	runExecCases(t, cases)
+}

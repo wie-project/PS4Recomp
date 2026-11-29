@@ -993,27 +993,44 @@ void shim_utimes(GuestContext *ctx) {
   SHIM_RETURN();
 }
 
-// futimes
-void shim_futimes(GuestContext *ctx) {
-  int fd = (int)ctx->rdi;
-  uint64_t times_addr = ctx->rsi;
+// futimes: shadPS4 posix_futimes. Times hold two OrbisKernelTimeval (int64 tv_sec,
+// int64 tv_usec); NULL sets both to the current time. Returns 0 or a host errno.
+static int futimes_impl(GuestContext *ctx, int fd, uint64_t times_addr) {
   const struct timeval *host_times = NULL;
   struct timeval tv[2];
-  if (times_addr && ctx->mem_base) {
-    const int64_t *guest_tv = (const int64_t *)(ctx->mem_base + times_addr);
+  if (times_addr) {
+    if (!ctx->mem_base || times_addr > ctx->mem_size || ctx->mem_size - times_addr < 4 * sizeof(int64_t)) {
+      return EFAULT;
+    }
+    int64_t guest_tv[4];
+    memcpy(guest_tv, ctx->mem_base + times_addr, sizeof(guest_tv));
+    if (guest_tv[1] < 0 || guest_tv[1] >= 1000000 || guest_tv[3] < 0 || guest_tv[3] >= 1000000) {
+      return EINVAL;
+    }
     tv[0].tv_sec = (time_t)guest_tv[0];
     tv[0].tv_usec = (suseconds_t)guest_tv[1];
     tv[1].tv_sec = (time_t)guest_tv[2];
     tv[1].tv_usec = (suseconds_t)guest_tv[3];
     host_times = tv;
   }
-  int ret = futimes(fd, host_times);
-  if (ret < 0) {
-    set_guest_errno(ctx, errno);
+  return futimes(fd, host_times) < 0 ? errno : 0;
+}
+
+void shim_futimes(GuestContext *ctx) {
+  const int err = futimes_impl(ctx, (int)ctx->rdi, ctx->rsi);
+  if (err) {
+    set_guest_errno(ctx, err);
     ctx->rax = (uint64_t)-1;
   } else {
     ctx->rax = 0;
   }
+  SHIM_RETURN();
+}
+
+// sceKernelFutimes: posix_futimes with the error as an ORBIS kernel code (shadPS4).
+void shim_sceKernelFutimes(GuestContext *ctx) {
+  const int err = futimes_impl(ctx, (int)ctx->rdi, ctx->rsi);
+  ctx->rax = err ? (uint64_t)(int64_t)(int32_t)(0x80020000u | (uint32_t)err) : 0;
   SHIM_RETURN();
 }
 

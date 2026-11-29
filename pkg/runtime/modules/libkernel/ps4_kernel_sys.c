@@ -347,11 +347,6 @@ void shim_sceKernelGetPrtAperture(GuestContext *ctx) {
   SHIM_RETURN();
 }
 
-void shim_sceKernelFutimes(GuestContext *ctx) {
-    shim_futimes(ctx);
-    SHIM_RETURN();
-}
-
 #define ORBIS_KERNEL_ERROR_ESRCH  0x80020003
 #define ORBIS_KERNEL_ERROR_EINVAL 0x80020016
 #define ORBIS_KERNEL_ERROR_EFAULT 0x8002000e
