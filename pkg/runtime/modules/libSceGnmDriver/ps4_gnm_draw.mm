@@ -6138,6 +6138,23 @@ void BumpDepthVersion(id<MTLTexture> t) {
     S.depth_last_write[(__bridge void*)t] = ++S.depth_write_clock;
 }
 
+// A draw that may change the values of depth texture t. Its companion copy (R32F) is outdated from
+// the draw on; a draw that also samples it gets the values from before itself, so a copy made for it
+// is outdated again once it is encoded.
+struct DepthWriteScope {
+    id<MTLTexture> t = nil;
+    void Writes(id<MTLTexture> depth) {
+        t = depth;
+        S.depth_version[(__bridge void*)t]++;
+    }
+    ~DepthWriteScope() {
+        if (!t) return;
+        const auto c = S.depth_comp.find((__bridge void*)t);
+        uint64_t& v = S.depth_version[(__bridge void*)t];
+        if (c != S.depth_comp.end() && ps4gnm::CompanionCurrent(c->second.tex != nil, c->second.version, v)) v++;
+    }
+};
+
 bool HasStencil(MTLPixelFormat f);
 id<MTLTexture> DepthFromMemory(const ImageDesc& img, bool encode);
 
@@ -11745,6 +11762,7 @@ void EncodeTessDraw(DrawRec& r) {
     uint32_t color_fmt[8] = {}, write_mask[8] = {};
     ClearReq clr;
     MetaTakeUndo meta_undo;
+    DepthWriteScope depth_written;
     uint32_t rt_w = 16384, rt_h = 16384, samples = 0;
     bool any_rt = false;
     const uint32_t mrt_mask = ps ? ps->info.mrt_mask : 0;
@@ -11828,7 +11846,7 @@ void EncodeTessDraw(DrawRec& r) {
             key.depth_size = db.slice_bytes ? (uint64_t)db.slice_bytes * std::max(1u, db.num_slices)
                                             : (uint64_t)db.pitch * db.height * 4;
             key.stencil_addr = db.stencil_read_address;
-            key.stencil_size = key.depth_size;
+            key.stencil_size = db.StencilBytes();
             hold[8] = t;
             depth_fmt = (uint32_t)t.pixelFormat;
             rt_w = std::min<uint32_t>(rt_w, (uint32_t)t.width);
@@ -11838,7 +11856,7 @@ void EncodeTessDraw(DrawRec& r) {
             const uint32_t dc = regs[0xA200];
             const bool depth_enable = (dc >> 1) & 1, depth_write = (dc >> 2) & 1;
             if (depth_write || rs.ds.stencil_test || db.depth_clear_enable || db.stencil_clear_enable)
-                BumpDepthVersion(t);
+                S.depth_last_write[(__bridge void*)t] = ++S.depth_write_clock; // SyncDepthSibling
             uint64_t htile_seq = 0;
             const uint32_t htile_slice = std::min<uint32_t>(db.base_slice, 63);
             const bool htile_clear =
@@ -11854,6 +11872,7 @@ void EncodeTessDraw(DrawRec& r) {
                     S.tex->NoteExactWrite(za, t, za + (uint64_t)db.base_slice * db.slice_bytes,
                                           za + (uint64_t)(db.base_slice + 1) * db.slice_bytes, seq);
             }
+            if (ps4gnm::DepthValuesChange(rs.ds.depth_test, rs.ds.depth_write, clr.depth)) depth_written.Writes(t);
             if (db.stencil_clear_enable && HasStencil(t.pixelFormat)) {
                 clr.stencil = true;
                 clr.stencil_value = db.stencil_clear;
@@ -12266,6 +12285,7 @@ void EncodeGsDraw(DrawRec& r) {
     uint32_t color_fmt[8] = {}, write_mask[8] = {};
     ClearReq clr;
     MetaTakeUndo meta_undo;
+    DepthWriteScope depth_written;
     uint32_t rt_w = 16384, rt_h = 16384, samples = 0;
     bool any_rt = false;
     const uint32_t mrt_mask = ps ? ps->info.mrt_mask : 0;
@@ -12349,7 +12369,7 @@ void EncodeGsDraw(DrawRec& r) {
             key.depth_size = db.slice_bytes ? (uint64_t)db.slice_bytes * std::max(1u, db.num_slices)
                                             : (uint64_t)db.pitch * db.height * 4;
             key.stencil_addr = db.stencil_read_address;
-            key.stencil_size = key.depth_size;
+            key.stencil_size = db.StencilBytes();
             hold[8] = t;
             depth_fmt = (uint32_t)t.pixelFormat;
             rt_w = std::min<uint32_t>(rt_w, (uint32_t)t.width);
@@ -12359,7 +12379,7 @@ void EncodeGsDraw(DrawRec& r) {
             const uint32_t dc = regs[0xA200];
             const bool depth_enable = (dc >> 1) & 1, depth_write = (dc >> 2) & 1;
             if (depth_write || rs.ds.stencil_test || db.depth_clear_enable || db.stencil_clear_enable)
-                BumpDepthVersion(t);
+                S.depth_last_write[(__bridge void*)t] = ++S.depth_write_clock; // SyncDepthSibling
             uint64_t htile_seq = 0;
             const uint32_t htile_slice = std::min<uint32_t>(db.base_slice, 63);
             const bool htile_clear =
@@ -12375,6 +12395,7 @@ void EncodeGsDraw(DrawRec& r) {
                     S.tex->NoteExactWrite(za, t, za + (uint64_t)db.base_slice * db.slice_bytes,
                                           za + (uint64_t)(db.base_slice + 1) * db.slice_bytes, seq);
             }
+            if (ps4gnm::DepthValuesChange(rs.ds.depth_test, rs.ds.depth_write, clr.depth)) depth_written.Writes(t);
             if (db.stencil_clear_enable && HasStencil(t.pixelFormat)) {
                 clr.stencil = true;
                 clr.stencil_value = db.stencil_clear;
@@ -12889,7 +12910,7 @@ void ApplyPassLookahead(const DrawRec& cur, PassKey& key, __strong id<MTLTexture
         uint64_t cand_caddr[8] = {}, cand_csize[8] = {};
         id<MTLTexture> cand_depth = nil;
         uint32_t cand_dslice = 0;
-        uint64_t cand_daddr = 0, cand_saddr = 0, cand_dsize = 0;
+        uint64_t cand_daddr = 0, cand_saddr = 0, cand_dsize = 0, cand_ssize = 0;
         bool nx_any_rt = false;
         bool stop = false;
 
@@ -12990,6 +13011,7 @@ void ApplyPassLookahead(const DrawRec& cur, PassKey& key, __strong id<MTLTexture
                 cand_dslice = dsl;
                 cand_daddr = ndb.z_read_address;
                 cand_saddr = ndb.stencil_read_address;
+                cand_ssize = ndb.StencilBytes();
                 cand_dsize = ndb.slice_bytes ? (uint64_t)ndb.slice_bytes * std::max(1u, ndb.num_slices)
                                              : (uint64_t)ndb.pitch * ndb.height * 4;
                 cand.depth = dt;
@@ -12997,7 +13019,7 @@ void ApplyPassLookahead(const DrawRec& cur, PassKey& key, __strong id<MTLTexture
                 cand.depth_addr = cand_daddr;
                 cand.depth_size = cand_dsize;
                 cand.stencil_addr = cand_saddr;
-                cand.stencil_size = cand_dsize;
+                cand.stencil_size = cand_ssize;
             }
         }
         if (!nx_any_rt) {
@@ -13046,7 +13068,7 @@ void ApplyPassLookahead(const DrawRec& cur, PassKey& key, __strong id<MTLTexture
                 key.depth_addr = cand_daddr;
                 key.depth_size = cand_dsize;
                 key.stencil_addr = cand_saddr;
-                key.stencil_size = cand_dsize;
+                key.stencil_size = cand_ssize;
                 hold[8] = cand_depth;
                 depth_fmt = (uint32_t)cand_depth.pixelFormat;
                 g_pass_splits.la_added++;
@@ -13102,6 +13124,7 @@ void DrawEncode(DrawRec& r) {
         uint32_t color_fmt[8] = {}, write_mask[8] = {};
         ClearReq clr;
         MetaTakeUndo meta_undo; // the fast clears taken below, given back if the pass does not begin
+        DepthWriteScope depth_written;
         uint32_t rt_w = 16384, rt_h = 16384, samples = 0;
         bool any_rt = false;
         const uint32_t mrt_mask = ps ? ps->info.mrt_mask : 0;
@@ -13210,7 +13233,7 @@ void DrawEncode(DrawRec& r) {
                 key.depth_size = db.slice_bytes ? (uint64_t)db.slice_bytes * std::max(1u, db.num_slices)
                                                 : (uint64_t)db.pitch * db.height * 4;
                 key.stencil_addr = db.stencil_read_address;
-                key.stencil_size = key.depth_size;
+                key.stencil_size = db.StencilBytes();
                 hold[8] = t;
                 depth_fmt = (uint32_t)t.pixelFormat;
                 rt_w = std::min<uint32_t>(rt_w, (uint32_t)t.width);
@@ -13220,7 +13243,7 @@ void DrawEncode(DrawRec& r) {
                 const uint32_t dc = regs[0xA200];
                 const bool depth_enable = (dc >> 1) & 1, depth_write = (dc >> 2) & 1;
                 if (depth_write || rs.ds.stencil_test || db.depth_clear_enable || db.stencil_clear_enable)
-                    BumpDepthVersion(t);
+                    S.depth_last_write[(__bridge void*)t] = ++S.depth_write_clock; // SyncDepthSibling
                 uint64_t htile_seq = 0;
                 const uint32_t htile_slice = std::min<uint32_t>(db.base_slice, 63);
                 const bool htile_clear =
@@ -13239,6 +13262,7 @@ void DrawEncode(DrawRec& r) {
                         S.tex->NoteExactWrite(za, t, za + (uint64_t)db.base_slice * db.slice_bytes,
                                               za + (uint64_t)(db.base_slice + 1) * db.slice_bytes, seq);
                 }
+                if (ps4gnm::DepthValuesChange(rs.ds.depth_test, rs.ds.depth_write, clr.depth)) depth_written.Writes(t);
                 if (db.stencil_clear_enable && HasStencil(t.pixelFormat)) {
                     clr.stencil = true;
                     clr.stencil_value = db.stencil_clear;
