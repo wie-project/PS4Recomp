@@ -914,7 +914,14 @@ private:
                 frame.info.details.video.width = width;
                 frame.info.details.video.height = height;
                 frame.info.details.video.pitch = pitch;
-                frame.info.details.video.aspect_ratio = (raw_frame->height > 0) ? ((float)raw_frame->width / (float)raw_frame->height) : 1.777f;
+                // As shadPS4 (AvPlayerSource::PrepareVideoFrame): the sample aspect ratio, and the
+                // padding to the 64-byte pitch and the 16-row height reported as right and bottom
+                // crop, so the game takes only the decoded picture out of the padded frame.
+                frame.info.details.video.aspect_ratio = (float)av_q2d(raw_frame->sample_aspect_ratio);
+                frame.info.details.video.crop_left_offset = (uint32_t)raw_frame->crop_left;
+                frame.info.details.video.crop_right_offset = (uint32_t)(raw_frame->crop_right + (pitch - (uint32_t)raw_frame->width));
+                frame.info.details.video.crop_top_offset = (uint32_t)raw_frame->crop_top;
+                frame.info.details.video.crop_bottom_offset = (uint32_t)(raw_frame->crop_bottom + (height - (uint32_t)raw_frame->height));
                 frame.info.details.video.luma_bit_depth = 8;
                 frame.info.details.video.chroma_bit_depth = 8;
 

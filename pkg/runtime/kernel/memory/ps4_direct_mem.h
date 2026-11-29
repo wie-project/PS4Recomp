@@ -24,19 +24,23 @@ extern "C" {
 #define PS4_MEM_NO_EXTENDED_1_NEO_MIB 256ULL     // taken in Neo mode without extended memory 1
 #define PS4_MEM_SDK_EXTENDED_ALWAYS 0x05000000u  // from SDK 5.00 on, both extended memories are on
 
+// SceKernelVirtualQueryInfo (72 bytes, shadPS4 OrbisVirtualQueryInfo): the flags are one byte,
+// the name follows it.
 typedef struct OrbisKernelVirtualQueryInfo {
     void *start;
     void *end;
     off_t offset;
     int32_t prot;
-    int32_t flags;
-    unsigned isFlexibleMemory : 1;
-    unsigned isDirectMemory : 1;
-    unsigned isStack : 1;
-    unsigned isPooledMemory : 1;
-    unsigned isCommitted : 1;
+    int32_t memoryType;
+    uint8_t isFlexibleMemory : 1;
+    uint8_t isDirectMemory : 1;
+    uint8_t isStack : 1;
+    uint8_t isPooledMemory : 1;
+    uint8_t isCommitted : 1;
     char name[32];
 } OrbisKernelVirtualQueryInfo;
+_Static_assert(sizeof(OrbisKernelVirtualQueryInfo) == 72, "SceKernelVirtualQueryInfo is 72 bytes");
+_Static_assert(__builtin_offsetof(OrbisKernelVirtualQueryInfo, name) == 0x21, "name follows the flag byte");
 
 // SceKernelBatchMapEntry (32 bytes), the element of sceKernelBatchMap's array. `start` holds a
 // guest address and is written back by the map operations.
@@ -86,8 +90,10 @@ int sceKernelGetDirectMemoryType(off_t addr, int32_t *directMemoryTypeOut, void 
 size_t sceKernelGetDirectMemorySize(void);
 size_t sceKernelAvailableDirectMemorySize(void);
 int sceKernelMapDirectMemory(GuestContext *ctx, void **addrInOut, size_t length, int prot, int flags, off_t physAddr, size_t alignment);
-int sceKernelReleaseDirectMemory(off_t physAddr, size_t length);
-int sceKernelCheckedReleaseDirectMemory(off_t physAddr, size_t length);
+// Release direct memory [physAddr, physAddr + length) and unmap every guest mapping of it
+// (shadPS4 DmemManager::Free); the checked form requires the whole range to be allocated.
+int sceKernelReleaseDirectMemory(GuestContext *ctx, off_t physAddr, size_t length);
+int sceKernelCheckedReleaseDirectMemory(GuestContext *ctx, off_t physAddr, size_t length);
 int sceKernelDirectMemoryQuery(off_t offset, int flags, OrbisDirectMemoryQueryInfo *info, size_t infoSize);
 
 // Flexible Memory & VMM

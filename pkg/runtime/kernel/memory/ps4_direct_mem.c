@@ -450,40 +450,105 @@ int sceKernelMapDirectMemory(GuestContext *ctx, void **addrInOut, size_t length,
     return 0;
 }
 
-int sceKernelReleaseDirectMemory(off_t physAddr, size_t length) {
-    (void)length;
+// Splits the block holding phys at phys, so that a block starts there. Caller holds
+// g_direct_mutex. False when out of memory.
+static bool dm_split_at(off_t phys) {
+    for (DirectMemBlock *b = g_direct_blocks; b; b = b->next) {
+        if (phys <= b->phys_offset || phys >= b->phys_offset + (off_t)b->size) continue;
+        DirectMemBlock *tail = (DirectMemBlock *)calloc(1, sizeof(*tail));
+        if (!tail) return false;
+        *tail = *b;
+        tail->phys_offset = phys;
+        tail->size = b->size - (size_t)(phys - b->phys_offset);
+        tail->prev = b;
+        if (b->next) b->next->prev = tail;
+        b->next = tail;
+        b->size -= tail->size;
+        return true;
+    }
+    return true;
+}
+
+// Releases direct memory [physAddr, physAddr + length), as shadPS4's DmemManager::Free: start
+// and length must be 16 KiB aligned; the checked form fails with ENOENT unless the whole range
+// is allocated. Every guest mapping of the range is unmapped first (UnmapPhysical), then the
+// allocated parts of the range, and only those, become free; the rest of their blocks stays
+// allocated.
+static int dm_release(GuestContext *ctx, off_t physAddr, size_t length, bool checked) {
+    if (physAddr < 0 || ((uint64_t)physAddr & 0x3fffULL) || (length & 0x3fffULL)) return 0x80020016; // EINVAL
+    if (length == 0) return 0;
     ps4_direct_mem_init();
+    const off_t start = physAddr, end = physAddr + (off_t)length;
 
     pthread_mutex_lock(&g_direct_mutex);
-    DirectMemBlock *curr = g_direct_blocks;
-    while (curr) {
-        if (!curr->is_free && curr->phys_offset == physAddr) {
-            curr->is_free = 1;
-            curr->mapped_guest_vaddr = 0;
-
-            // Merge with next if free
-            if (curr->next && curr->next->is_free) {
-                DirectMemBlock *next = curr->next;
-                curr->size += next->size;
-                curr->next = next->next;
-                if (next->next) next->next->prev = curr;
-                free(next);
-            }
-            // Merge with prev if free
-            if (curr->prev && curr->prev->is_free) {
-                DirectMemBlock *prev = curr->prev;
-                prev->size += curr->size;
-                prev->next = curr->next;
-                if (curr->next) curr->next->prev = prev;
-                free(curr);
-            }
-            pthread_mutex_unlock(&g_direct_mutex);
-            return 0;
+    if (checked) {
+        off_t cursor = start;
+        for (DirectMemBlock *b = g_direct_blocks; b && cursor < end; b = b->next) {
+            const off_t bend = b->phys_offset + (off_t)b->size;
+            if (bend <= cursor) continue;
+            if (b->phys_offset > cursor || b->is_free) break;
+            cursor = bend;
         }
-        curr = curr->next;
+        if (cursor < end) {
+            pthread_mutex_unlock(&g_direct_mutex);
+            return 0x80020002; // ENOENT
+        }
+    }
+    // The guest ranges that map the physical range.
+    size_t n = 0;
+    for (DirectMapping *m = g_dmaps; m; m = m->next) {
+        if (m->phys < (uint64_t)end && m->phys + m->size > (uint64_t)start) n++;
+    }
+    uint64_t (*unmap)[2] = n ? (uint64_t (*)[2])malloc(n * sizeof *unmap) : NULL;
+    if (n && !unmap) {
+        pthread_mutex_unlock(&g_direct_mutex);
+        return 0x8002000c; // ENOMEM
+    }
+    size_t k = 0;
+    for (DirectMapping *m = g_dmaps; m && k < n; m = m->next) {
+        const uint64_t pstart = m->phys > (uint64_t)start ? m->phys : (uint64_t)start;
+        const uint64_t pend = m->phys + m->size < (uint64_t)end ? m->phys + m->size : (uint64_t)end;
+        if (pstart >= pend) continue;
+        unmap[k][0] = m->vaddr + (pstart - m->phys);
+        unmap[k][1] = pend - pstart;
+        k++;
     }
     pthread_mutex_unlock(&g_direct_mutex);
-    return 0x80020016; // ORBIS_KERNEL_ERROR_EINVAL
+    // recomp_vm_free detaches the aliasing (ps4_direct_mem_on_unmap takes g_direct_mutex).
+    for (size_t i = 0; i < k; i++) {
+        if (ctx) recomp_vm_free(ctx, unmap[i][0], (size_t)unmap[i][1]);
+    }
+    free(unmap);
+
+    pthread_mutex_lock(&g_direct_mutex);
+    if (!dm_split_at(start) || !dm_split_at(end)) {
+        pthread_mutex_unlock(&g_direct_mutex);
+        return 0x8002000c; // ENOMEM
+    }
+    for (DirectMemBlock *b = g_direct_blocks; b; b = b->next) {
+        if (b->phys_offset >= start && b->phys_offset < end && !b->is_free) {
+            b->is_free = 1;
+            b->mapped_guest_vaddr = 0;
+        }
+    }
+    // Coalesce neighbouring free blocks.
+    for (DirectMemBlock *b = g_direct_blocks; b && b->next;) {
+        DirectMemBlock *next = b->next;
+        if (b->is_free && next->is_free) {
+            b->size += next->size;
+            b->next = next->next;
+            if (next->next) next->next->prev = b;
+            free(next);
+        } else {
+            b = next;
+        }
+    }
+    pthread_mutex_unlock(&g_direct_mutex);
+    return 0;
+}
+
+int sceKernelReleaseDirectMemory(GuestContext *ctx, off_t physAddr, size_t length) {
+    return dm_release(ctx, physAddr, length, false);
 }
 
 int sceKernelMapNamedFlexibleMemory(GuestContext *ctx, void **addrInOut, size_t length, int prot, int flags, const char *name) {
@@ -609,37 +674,73 @@ size_t sceKernelAvailableFlexibleMemorySize(GuestContext *ctx) {
     return (size_t)(total_fmem - used);
 }
 
+// As shadPS4 MemoryManager::VirtualQuery: the mapping that holds addr (with flags bit 0, the
+// next one above an unmapped addr; EACCES without). Direct memory is committed, with its
+// physical offset and the memory type of its allocation, its range limited to that allocation;
+// any other mapping is committed flexible memory; a reserved range has no flags and no access.
 int sceKernelVirtualQuery(GuestContext *ctx, const void *addr, int flags, OrbisKernelVirtualQueryInfo *info, size_t infoSize) {
-    (void)flags;
     if (!ctx || !info || infoSize < sizeof(OrbisKernelVirtualQueryInfo)) {
-        return -EINVAL;
+        return 0x80020016; // ORBIS_KERNEL_ERROR_EINVAL
     }
+    GuestContext *proc = ctx->process_ctx ? ctx->process_ctx : ctx;
     uint64_t vaddr = (uint64_t)addr;
-    GuestVMExtent *extent = recomp_vm_find(ctx, vaddr);
-    if (!extent) {
-        return -EFAULT;
+    GuestVMExtent e;
+    bool found = false, have_next = false;
+    GuestVMExtent next;
+    pthread_mutex_lock(&proc->vm_mutex);
+    for (GuestVMExtent *c = proc->vm_extents; c; c = c->next) {
+        if (c->is_free) continue;
+        if (vaddr >= c->addr && vaddr < c->addr + c->size) {
+            e = *c;
+            found = true;
+            break;
+        }
+        if (c->addr > vaddr && (!have_next || c->addr < next.addr)) {
+            next = *c;
+            have_next = true;
+        }
+    }
+    pthread_mutex_unlock(&proc->vm_mutex);
+    if (!found) {
+        if (!(flags & 1) || !have_next) return 0x8002000d; // ORBIS_KERNEL_ERROR_EACCES
+        e = next;
+        vaddr = e.addr;
     }
 
-    memset(info, 0, infoSize);
-    info->start = (void *)extent->addr;
-    info->end = (void *)(extent->addr + extent->size);
-    info->prot = extent->prot ? extent->prot : (PROT_READ | PROT_WRITE);
-    info->flags = extent->flags;
-    info->isCommitted = extent->is_free ? 0 : 1;
-    info->isFlexibleMemory = (strstr(extent->name, "flexible") != NULL) ? 1 : 0;
-    info->isDirectMemory = (strstr(extent->name, "direct") != NULL) ? 1 : 0;
-    info->isPooledMemory = (strstr(extent->name, "pool") != NULL) ? 1 : 0;
-    strncpy(info->name, extent->name, sizeof(info->name) - 1);
+    memset(info, 0, sizeof(*info));
+    strncpy(info->name, e.name, sizeof(info->name) - 1);
+    info->start = (void *)e.addr;
+    info->end = (void *)(e.addr + e.size);
+    const bool reserved = e.is_reserved || strstr(e.name, "reserved") != NULL;
+    info->prot = reserved ? 0 : e.prot;
+
     uint64_t ds, de, dp;
     if (dm_lookup(vaddr, &ds, &de, &dp)) {
-        info->start = (void *)ds;
-        info->end = (void *)de;
-        info->offset = (off_t)dp;
         info->isDirectMemory = 1;
-        info->isFlexibleMemory = 0;
         info->isCommitted = 1;
+        // Limit the range to the allocation (merged with neighbours of its type) that backs it.
+        const int64_t relofs = (int64_t)dp - (int64_t)ds;
+        int32_t mtype = 0;
+        void *as = NULL, *ae = NULL;
+        uint64_t start = ds, end = de;
+        if (sceKernelGetDirectMemoryType((off_t)(vaddr + relofs), &mtype, &as, &ae) == 0) {
+            const uint64_t lo = (uint64_t)((int64_t)(uintptr_t)as - relofs);
+            const uint64_t hi = (uint64_t)((int64_t)(uintptr_t)ae - relofs);
+            if (lo > start) start = lo;
+            if (hi < end) end = hi;
+            info->memoryType = mtype;
+        }
+        info->start = (void *)start;
+        info->end = (void *)end;
+        info->offset = (off_t)((int64_t)start + relofs);
+        return 0;
     }
-
+    if (!reserved) {
+        info->isFlexibleMemory = 1;
+        info->isCommitted = 1;
+        info->isStack = strstr(e.name, "stack") != NULL;
+        info->isPooledMemory = strstr(e.name, "pool") != NULL;
+    }
     return 0;
 }
 
@@ -913,7 +1014,7 @@ void shim_sceKernelMapDirectMemory(GuestContext *ctx) {
 void shim_sceKernelReleaseDirectMemory(GuestContext *ctx) {
     off_t physAddr = (off_t)ctx->rdi;
     size_t length = (size_t)ctx->rsi;
-    ctx->rax = (uint64_t)(int64_t)sceKernelReleaseDirectMemory(physAddr, length);
+    ctx->rax = (uint64_t)(int64_t)sceKernelReleaseDirectMemory(ctx, physAddr, length);
     SHIM_RETURN();
 }
 
@@ -1011,7 +1112,7 @@ void shim_sceKernelVirtualQuery(GuestContext *ctx) {
     size_t infoSize = (size_t)ctx->rcx;
 
     if (!infoGuest) {
-        ctx->rax = (uint64_t)(int64_t)-EINVAL;
+        ctx->rax = (uint64_t)(int64_t)(int32_t)0x80020016; // ORBIS_KERNEL_ERROR_EINVAL
         SHIM_RETURN();
     }
 
@@ -1212,21 +1313,17 @@ void shim_sceKernelDirectMemoryQuery(GuestContext *ctx) {
     SHIM_RETURN();
 }
 
-int sceKernelCheckedReleaseDirectMemory(off_t physAddr, size_t length) {
+int sceKernelCheckedReleaseDirectMemory(GuestContext *ctx, off_t physAddr, size_t length) {
     printf("[ps4-mem] sceKernelCheckedReleaseDirectMemory: phys=0x%llx len=%zu\n",
            (unsigned long long)physAddr, length);
     fflush(stdout);
-    if ((physAddr & 0x3fff) != 0 || (length & 0x3fff) != 0) {
-        return 0x80020016; // ORBIS_KERNEL_ERROR_EINVAL
-    }
-    if (length == 0) return 0;
-    return sceKernelReleaseDirectMemory(physAddr, length);
+    return dm_release(ctx, physAddr, length, true);
 }
 
 void shim_sceKernelCheckedReleaseDirectMemory(GuestContext *ctx) {
     off_t physAddr = (off_t)ctx->rdi;
     size_t length = (size_t)ctx->rsi;
-    int rc = sceKernelCheckedReleaseDirectMemory(physAddr, length);
+    int rc = sceKernelCheckedReleaseDirectMemory(ctx, physAddr, length);
     ctx->rax = (uint64_t)(int64_t)rc;
     SHIM_RETURN();
 }
