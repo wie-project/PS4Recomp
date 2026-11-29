@@ -44,6 +44,8 @@ void InverseBallotEliminationPass(IR::Program& program);
 // compute shader on 32-wide subgroups in predicated mode where their code needs the whole wave
 // (cross-lane operations, barriers, LDS of a one-wave workgroup). Structured program, before
 // SsaRewritePass.
+void UniformReadFirstLanePass(IR::Program& program, const RuntimeInfo& runtime_info,
+                              const Profile& profile);
 void PredicateWave64Pass(IR::Program& program, const RuntimeInfo& runtime_info,
                          const Profile& profile);
 void LowerWaveOpsPass(IR::Program& program, const RuntimeInfo& runtime_info,

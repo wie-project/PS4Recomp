@@ -35,7 +35,55 @@ static uint32_t kCode[] = { // word 0 is set per run
     0xBF810000u,              // s_endpgm
 };
 
-static int Run(uint32_t* code, size_t code_bytes, uint32_t first, uint32_t (*want)(uint32_t), const char* what) {
+// A loop the lanes leave in different iterations: v2 + 1 of them, counted in v60. v_readfirstlane
+// of the counter inside the loop is the same in every lane still in it.
+static uint32_t kCounterInLoop[] = {
+    0x36040083u, // v_and_b32 v2, 3, v0
+    0x3A040483u, // v_xor_b32 v2, 3, v2
+    0x7E780280u, // v_mov_b32 v60, 0
+    0x7E060280u, // v_mov_b32 v3, 0
+    0xBEBA047Eu, // s_mov_b64 s[58:59], exec
+    0x7E18053Cu, // loop: v_readfirstlane_b32 s12, v60
+    0x4A06060Cu, // v_add_i32 v3, vcc, s12, v3
+    0x4A787881u, // v_add_i32 v60, vcc, 1, v60
+    0x7D86053Cu, // v_cmp_le_u32 vcc, v60, v2
+    0x87FE6A7Eu, // s_and_b64 exec, exec, vcc
+    0xBF89FFFAu, // s_cbranch_execnz loop
+    0xBEFE043Au, // s_mov_b64 exec, s[58:59]
+    0x34020082u, // v_lshlrev_b32 v1, 2, v0
+    0xE0701000u, 0x80000301u, // buffer_store_dword v3, v1, s[0:3], 0 offen
+    0xBF810000u, // s_endpgm
+};
+
+// The same loop, the counter read after it: the first lane's, whatever the lane's own is.
+static uint32_t kCounterAfterLoop[] = {
+    0x36040083u, 0x3A040483u, 0x7E780280u, 0xBEBA047Eu,
+    0x4A787881u, // loop: v_add_i32 v60, vcc, 1, v60
+    0x7D86053Cu, // v_cmp_le_u32 vcc, v60, v2
+    0x87FE6A7Eu, // s_and_b64 exec, exec, vcc
+    0xBF89FFFCu, // s_cbranch_execnz loop
+    0xBEFE043Au, // s_mov_b64 exec, s[58:59]
+    0x7E18053Cu, // v_readfirstlane_b32 s12, v60
+    0x7E06020Cu, // v_mov_b32 v3, s12
+    0x34020082u, 0xE0701000u, 0x80000301u, 0xBF810000u,
+};
+
+// The counter steps by a different amount in the two halves of the wave: not the same in every lane.
+static uint32_t kLaneCounter[] = {
+    0x2C140085u, // v_lshrrev_b32 v10, 5, v0
+    0x4A141481u, // v_add_i32 v10, vcc, 1, v10
+    0x7E040283u, // v_mov_b32 v2, 3
+    0x7E780280u, 0x7E060280u, 0xBEBA047Eu,
+    0x7E18053Cu, // loop: v_readfirstlane_b32 s12, v60
+    0x4A06060Cu, // v_add_i32 v3, vcc, s12, v3
+    0x4A78790Au, // v_add_i32 v60, vcc, v10, v60
+    0x7D86053Cu, // v_cmp_le_u32 vcc, v60, v2
+    0x87FE6A7Eu, 0xBF89FFFAu, 0xBEFE043Au, 0x34020082u, 0xE0701000u, 0x80000301u, 0xBF810000u,
+};
+
+// want_barriers: whether the translation exchanges values between the halves of the wave (-1: either)
+static int Run(uint32_t* code, size_t code_bytes, uint32_t first, uint32_t (*want)(uint32_t), const char* what,
+               int want_barriers = -1) {
     code[0] = first;
     @autoreleasepool {
         gcn_runtime_info rt;
@@ -62,6 +110,10 @@ static int Run(uint32_t* code, size_t code_bytes, uint32_t first, uint32_t (*wan
         d.flags = GCN_COMPILE_EMIT_MSL | GCN_COMPILE_ALLOW_NO_FOOTER;
         if (gcn_compile(&d, &sh, err, sizeof(err)) != GCN_OK || !gcn_shader_msl(sh)) {
             fprintf(stderr, "FAIL: compile: %s\n", sh ? gcn_shader_msl_error(sh) : err);
+            return 1;
+        }
+        if (want_barriers >= 0 && (strstr(gcn_shader_msl(sh), "threadgroup_barrier(") != nullptr) != (want_barriers != 0)) {
+            fprintf(stderr, "FAIL: %s: %s\n%s\n", what, want_barriers ? "no exchange" : "exchange", gcn_shader_msl(sh));
             return 1;
         }
         const std::string msl = ps4gnm::AddLoopBudget(gcn_shader_msl(sh), 1000u, false, 0);
@@ -129,5 +181,12 @@ int main() {
     // v_and_b32 v66, 7, v0: each half holds all eight values
     if (Run(kCode, sizeof(kCode), 0x36840087u, [](uint32_t i) { return i & 7u; }, "values in both halves")) return 1;
     // v_lshrrev_b32 v66, 3, v0: values 4..7 are in lanes 32-63 only
-    return Run(kCode, sizeof(kCode), 0x2C840083u, [](uint32_t i) { return i >> 3; }, "values per half");
+    if (Run(kCode, sizeof(kCode), 0x2C840083u, [](uint32_t i) { return i >> 3; }, "values per half")) return 1;
+    const auto in_loop = [](uint32_t i) { const uint32_t n = (i & 3u) ^ 3u; return n * (n + 1) / 2; };
+    if (Run(kCounterInLoop, sizeof(kCounterInLoop), kCounterInLoop[0], in_loop, "counter read in its loop", 0)) return 1;
+    if (Run(kCounterAfterLoop, sizeof(kCounterAfterLoop), kCounterAfterLoop[0], [](uint32_t) { return 4u; },
+            "counter read after its loop", 1))
+        return 1;
+    return Run(kLaneCounter, sizeof(kLaneCounter), kLaneCounter[0], [](uint32_t i) { return i < 32 ? 6u : 1u; },
+               "counter that differs between lanes", 1);
 }
