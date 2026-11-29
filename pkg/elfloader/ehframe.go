@@ -689,6 +689,59 @@ func (l *LoadedELF) InFuncExtent(addr uint64) bool {
 	return rangeContains(l.FuncBounds, addr)
 }
 
+// InUnwindGap reports whether addr lies between unwind function extents of its module: past
+// the start of the module's first extent, before the end of its last one, and inside none.
+// A module only partly built with unwind tables keeps the rest of its .text in these gaps,
+// so a code pointer there can be a function entry. Outside the span the module's
+// executable range holds the PLT and read-only data, not unwind-less code.
+func (l *LoadedELF) InUnwindGap(addr uint64) bool {
+	if l == nil || len(l.FuncBounds) == 0 {
+		return false
+	}
+	bounds := l.FuncBounds
+	if len(l.UnwindRanges) > 0 {
+		i, ok := slices.BinarySearchFunc(l.UnwindRanges, addr, func(r AddrRange, addr uint64) int {
+			if addr >= r.End {
+				return -1
+			}
+			if addr < r.Start {
+				return 1
+			}
+			return 0
+		})
+		if !ok {
+			return false
+		}
+		scope := l.UnwindRanges[i]
+		lo, _ := slices.BinarySearchFunc(bounds, scope.Start, func(r AddrRange, a uint64) int {
+			if r.Start < a {
+				return -1
+			}
+			if r.Start > a {
+				return 1
+			}
+			return 0
+		})
+		hi, _ := slices.BinarySearchFunc(bounds, scope.End, func(r AddrRange, a uint64) int {
+			if r.Start < a {
+				return -1
+			}
+			if r.Start > a {
+				return 1
+			}
+			return 0
+		})
+		bounds = bounds[lo:hi]
+		if len(bounds) == 0 {
+			return false
+		}
+	}
+	if addr < bounds[0].Start || addr >= bounds[len(bounds)-1].End {
+		return false
+	}
+	return !l.InFuncExtent(addr)
+}
+
 // IsFuncEntry reports whether addr is the start of an unwind function extent.
 func (l *LoadedELF) IsFuncEntry(addr uint64) bool {
 	if l == nil || len(l.FuncBounds) == 0 {

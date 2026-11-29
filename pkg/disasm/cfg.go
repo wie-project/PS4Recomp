@@ -415,16 +415,12 @@ func (d *Disassembler) isTailCallTarget(addr uint64) bool {
 }
 
 // seedableFunc reports whether a RIP-relative address is worth queuing as a
-// new function. With unwind extents, only real entries qualify. Otherwise the
-// prologue heuristic is the filter.
+// new function: see codePointerEntry.
 func (d *Disassembler) seedableFunc(addr uint64) bool {
 	if d == nil || d.elf == nil || !d.inCode(addr) {
 		return false
 	}
-	if d.elf.InUnwindScope(addr) {
-		return d.elf.IsFuncEntry(addr)
-	}
-	return looksLikeFuncStart(d.elf.MemoryImage, addr)
+	return codePointerEntry(d.elf, addr)
 }
 
 // AnalyzeReachable traverses and discovers all functions reachable from the given entry addresses.

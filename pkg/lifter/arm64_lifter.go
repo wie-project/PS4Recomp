@@ -1992,7 +1992,7 @@ func (l *Arm64Lifter) liftInstructionInternal(inst disasm.Instruction, nextPC ui
 	case x86asm.PMULDQ, x86asm.VPMULDQ:
 		return l.liftPmuldq(inst, nextPC, lines)
 
-	case x86asm.PMULHW, x86asm.VPMULHW:
+	case x86asm.PMULHW, x86asm.VPMULHW, x86asm.PMULHUW, x86asm.VPMULHUW:
 		return l.liftPmulhw(inst, nextPC, lines)
 
 	case x86asm.VPHMINPOSUW:

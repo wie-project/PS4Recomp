@@ -29,19 +29,21 @@ func SeedEntryPoints(loaded *elfloader.LoadedELF, allSymbols bool) []uint64 {
 		entries = append(entries, addr)
 	}
 	// Pointer relocations name function entries. When the target module carries unwind
-	// extents, the entry has to be one of those starts. A PC-relative reloc
-	// addend is not a pointer and is ignored.
-	addPtr := func(addr uint64) {
-		if loaded.InUnwindScope(addr) {
+	// extents, the entry has to be one of those starts, or a prologue in a gap between
+	// them (code built without unwind tables; see codePointerEntry). Values read from
+	// read-only data without a relocation are no such evidence: an integer there
+	// collides with code addresses, so in unwind scope only extent starts count.
+	// A PC-relative reloc addend is not a pointer and is ignored.
+	addPtr := func(addr uint64, relocated bool) {
+		if loaded.InUnwindScope(addr) && !relocated {
 			if loaded.IsFuncEntry(addr) {
 				add(addr)
 			}
 			return
 		}
-		if !looksLikeFuncStart(loaded.MemoryImage, addr) {
-			return
+		if codePointerEntry(loaded, addr) {
+			add(addr)
 		}
-		add(addr)
 	}
 
 	add(loaded.EntryPoint)
@@ -77,7 +79,7 @@ func SeedEntryPoints(loaded *elfloader.LoadedELF, allSymbols bool) []uint64 {
 			continue
 		}
 		val := binary.LittleEndian.Uint64(loaded.MemoryImage[rel.Offset : rel.Offset+8])
-		addPtr(val)
+		addPtr(val, true)
 	}
 
 	// Dense RO-segment scan recovers function pointer tables (vtables, relro)
@@ -104,7 +106,7 @@ func SeedEntryPoints(loaded *elfloader.LoadedELF, allSymbols bool) []uint64 {
 			if val&3 != 0 {
 				continue
 			}
-			addPtr(val)
+			addPtr(val, false)
 		}
 	}
 
@@ -115,6 +117,35 @@ func SeedEntryPoints(loaded *elfloader.LoadedELF, allSymbols bool) []uint64 {
 	}
 
 	return entries
+}
+
+// codePointerEntry reports whether an explicit code pointer (a pointer relocation or a
+// RIP-relative address) names a function entry. In a module with unwind extents that is an
+// extent start, or, in the gaps between extents that code built without unwind tables
+// occupies, a plausible prologue; a pointer into an extent's middle is not an entry.
+// Elsewhere only the prologue heuristic applies.
+func codePointerEntry(loaded *elfloader.LoadedELF, addr uint64) bool {
+	if loaded.InUnwindScope(addr) {
+		if loaded.IsFuncEntry(addr) {
+			return true
+		}
+		return loaded.InUnwindGap(addr) && looksLikeGapFuncStart(loaded.MemoryImage, addr)
+	}
+	return looksLikeFuncStart(loaded.MemoryImage, addr)
+}
+
+// looksLikeGapFuncStart is the entry test for an explicit pointer into the code between unwind
+// extents: a prologue-like first instruction, or any valid one at the 16-byte alignment the
+// compiler gives functions (a leaf can start with whatever its body needs, e.g. mov cl, [rdi+8]).
+func looksLikeGapFuncStart(img []byte, addr uint64) bool {
+	if addr&15 != 0 {
+		return looksLikeFuncStart(img, addr)
+	}
+	if addr >= uint64(len(img)) {
+		return false
+	}
+	inst, err := x86asm.Decode(img[addr:], 64)
+	return err == nil && inst.Len != 0 && !isPrivileged(inst.Op)
 }
 
 func looksLikeFuncStart(img []byte, addr uint64) bool {

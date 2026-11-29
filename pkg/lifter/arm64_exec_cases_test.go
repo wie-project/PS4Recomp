@@ -727,3 +727,37 @@ func TestExecVcvtMem256(t *testing.T) {
 			code: []string{"660fe607", "0f114740"}},
 	})
 }
+
+// High halves of 16-bit lane products, signed and unsigned, on lanes whose top bit is set
+// (where the two differ), in the SSE, VEX.128 and VEX.256 forms.
+func TestExecPmulh(t *testing.T) {
+	a := make([]byte, 32)
+	b := make([]byte, 32)
+	for i := 0; i < 16; i++ {
+		binary.LittleEndian.PutUint16(a[2*i:], uint16(0x8001+0x1357*i))
+		binary.LittleEndian.PutUint16(b[2*i:], uint16(0xfff0-0x0b31*i))
+	}
+	const (
+		loadXmm0B = "0f104720"   // movups xmm0, [rdi+0x20]
+		loadXmm1B = "c5f8104f20" // vmovups xmm1, [rdi+0x20]
+		loadYmm1B = "c5fc104f20" // vmovups ymm1, [rdi+0x20]
+		storeXmm0 = "0f114740"   // movups [rdi+0x40], xmm0
+		storeYmm0 = "c5fc114740" // vmovups [rdi+0x40], ymm0
+	)
+	regs := map[x86asm.Reg]uint64{x86asm.RDI: execMemBase + 0x100}
+	mem := map[int][]byte{0x100: a, 0x120: b}
+	runExecCases(t, []execCase{
+		{name: "pmulhuw xmm0, [rdi]", regs: regs, mem: mem,
+			code: []string{loadXmm0B, "660fe407", storeXmm0}},
+		{name: "pmulhw xmm0, [rdi]", regs: regs, mem: mem,
+			code: []string{loadXmm0B, "660fe507", storeXmm0}},
+		{name: "pmulhuw xmm0, xmm1", regs: regs, mem: mem,
+			code: []string{loadXmm0B, "0f100f", "660fe4c1", storeXmm0}}, // movups xmm1, [rdi]
+		{name: "vpmulhuw xmm0, xmm1, [rdi]", regs: regs, mem: mem,
+			code: []string{loadXmm1B, "c5f1e407", storeYmm0}}, // the upper half stored is zeroed
+		{name: "vpmulhuw ymm0, ymm1, [rdi]", regs: regs, mem: mem,
+			code: []string{loadYmm1B, "c5f5e407", storeYmm0}},
+		{name: "vpmulhw ymm0, ymm1, [rdi]", regs: regs, mem: mem,
+			code: []string{loadYmm1B, "c5f5e507", storeYmm0}},
+	})
+}

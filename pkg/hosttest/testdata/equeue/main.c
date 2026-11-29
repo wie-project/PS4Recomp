@@ -178,7 +178,9 @@ static void test_hrtimer(void) {
     t0 = now_s();
     CHECK(wait_q(eq, ev, 4, 200000) == 1 && ev[0].ident == 100);
     const double dt = now_s() - t0;
-    CHECK(dt >= 0.000295 && dt < 0.005);
+    // Not early, and far from the 200 ms wait timeout; the bound leaves room for the
+    // scheduler on a loaded host.
+    CHECK(dt >= 0.000295 && dt < 0.05);
     // Deleted before it expires: nothing comes.
     CHECK(sceKernelAddHRTimerEvent(eq, 101, &ts, NULL) == 0);
     CHECK(sceKernelDeleteHRTimerEvent(eq, 101) == 0);

@@ -98,6 +98,47 @@ func TestSeedIgnoresNonPointerAddend(t *testing.T) {
 	}
 }
 
+// Code built without unwind tables sits in the gaps between a module's extents: a pointer
+// relocation to a prologue there (or to any valid instruction at function alignment) names a function, one into an extent's middle or past the
+// last extent (PLT, read-only data) does not, and neither does an unrelocated RO value.
+func TestSeedUnwindGapPointers(t *testing.T) {
+	img := make([]byte, 0x200)
+	img[0x40] = 0x55 // push rbp: extent entry
+	img[0x48] = 0x55 // inside the first extent
+	img[0x60] = 0x55 // gap between extents
+	img[0x70] = 0x2f // gap, not a prologue
+	img[0xa0] = 0x55 // past the last extent
+	img[0x90] = 0x55 // second extent
+	// mov cl, [rdi+8]: no prologue byte, an entry only at function alignment.
+	copy(img[0x64:], []byte{0x8a, 0x4f, 0x08})
+	copy(img[0x80:], []byte{0x8a, 0x4f, 0x08})
+	ptrs := []uint64{0x48, 0x60, 0x64, 0x70, 0x80, 0xa0}
+	loaded := imageELF(img, []elfloader.AddrRange{{Start: 0x40, End: 0x50}, {Start: 0x90, End: 0x98}})
+	loaded.ExecRanges = []elfloader.AddrRange{{Start: 0, End: 0x100}}
+	loaded.UnwindRanges = loaded.ExecRanges
+	for i, p := range ptrs {
+		off := uint64(0x100 + 8*i)
+		binary.LittleEndian.PutUint64(img[off:], p)
+		loaded.Relocations = append(loaded.Relocations, elfloader.Relocation{Type: elfloader.R_X86_64_RELATIVE, Offset: off, Addend: int64(p)})
+	}
+	got := map[uint64]bool{}
+	for _, e := range SeedEntryPoints(loaded, false) {
+		got[e] = true
+	}
+	if !got[0x60] || !got[0x80] || got[0x48] || got[0x64] || got[0x70] || got[0xa0] {
+		t.Fatalf("seeds = %v", got)
+	}
+
+	// The same gap pointer without a relocation (read-only data scan) is not evidence.
+	loaded.Relocations = nil
+	loaded.Segments = []*elfloader.Segment{{Vaddr: 0x100, Memsz: 0x20, Flags: elf.PF_R}}
+	for _, e := range SeedEntryPoints(loaded, false) {
+		if e == 0x60 {
+			t.Fatal("unrelocated gap value seeded")
+		}
+	}
+}
+
 func TestNoReturnTerminatesBlock(t *testing.T) {
 	img := make([]byte, 0x200)
 	// Entry at 0x10: call abort (at 0x80)

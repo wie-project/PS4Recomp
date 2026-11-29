@@ -374,7 +374,8 @@ func (l *Arm64Lifter) liftPmuldq(inst disasm.Instruction, nextPC uint64, lines [
 	return lines, nil
 }
 
-// liftPmulhw handles PMULHW and VPMULHW.
+// liftPmulhw handles PMULHW, PMULHUW, VPMULHW and VPMULHUW: the high halves of the
+// signed (unsigned for the U forms) 16x16-bit lane products.
 func (l *Arm64Lifter) liftPmulhw(inst disasm.Instruction, nextPC uint64, lines []string) ([]string, error) {
 	lines, handled, err := l.liftMmxBinary(inst, nextPC, lines)
 	if err != nil {
@@ -385,7 +386,11 @@ func (l *Arm64Lifter) liftPmulhw(inst disasm.Instruction, nextPC uint64, lines [
 	}
 
 	op := inst.Inst.Op
-	isAvx := (op == x86asm.VPMULHW)
+	isAvx := op == x86asm.VPMULHW || op == x86asm.VPMULHUW
+	mull, mull2 := "smull", "smull2"
+	if op == x86asm.PMULHUW || op == x86asm.VPMULHUW {
+		mull, mull2 = "umull", "umull2"
+	}
 
 	var dstReg, s1Reg x86asm.Reg
 	var src2 x86asm.Arg
@@ -402,7 +407,7 @@ func (l *Arm64Lifter) liftPmulhw(inst disasm.Instruction, nextPC uint64, lines [
 	isYmm, _, _, dLowV, dHighV, _, _, okD := getVectorDesc(dstReg)
 	_, _, _, s1LowV, s1HighV, _, _, okS1 := getVectorDesc(s1Reg)
 	if !okD || !okS1 {
-		lines = append(lines, l.emitUnsupported(inst, "pmulhw invalid dst/s1")...)
+		lines = append(lines, l.emitUnsupported(inst, "pmulh(u)w invalid dst/s1")...)
 		return lines, nil
 	}
 
@@ -423,8 +428,8 @@ func (l *Arm64Lifter) liftPmulhw(inst disasm.Instruction, nextPC uint64, lines [
 
 	emitLanePmulhw := func(dLane, s1Lane, s2Lane string) {
 		lines = append(lines,
-			fmt.Sprintf("    smull  v20.4s, %s.4h, %s.4h", s1Lane, s2Lane),
-			fmt.Sprintf("    smull2 v21.4s, %s.8h, %s.8h", s1Lane, s2Lane),
+			fmt.Sprintf("    %-6s v20.4s, %s.4h, %s.4h", mull, s1Lane, s2Lane),
+			fmt.Sprintf("    %-6s v21.4s, %s.8h, %s.8h", mull2, s1Lane, s2Lane),
 			fmt.Sprintf("    uzp2   %s.8h, v20.8h, v21.8h", dLane),
 		)
 	}
