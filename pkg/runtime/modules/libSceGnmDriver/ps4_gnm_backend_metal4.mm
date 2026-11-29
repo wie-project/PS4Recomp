@@ -706,6 +706,7 @@ bool Metal4Backend::BeginRender(const GnmPassDesc& d) {
         if (d.stencil.load == GnmLoad::Clear) rp.stencilAttachment.clearStencil = d.clear_stencil;
         rp.stencilAttachment.storeAction = StoreOf(d.stencil.store);
     }
+    rp.renderTargetArrayLength = d.array_length;
     if (d.width) rp.renderTargetWidth = d.width;
     if (d.height) rp.renderTargetHeight = d.height;
     if (d.default_samples) rp.defaultRasterSampleCount = d.default_samples;
@@ -924,14 +925,15 @@ void Metal4Backend::CopyTextureRegion(id<MTLTexture> src, uint32_t src_slice, ui
     x.copied = true;
 }
 
-void Metal4Backend::CopyTextureToBuffer(id<MTLTexture> src, MTLSize size, id<MTLBuffer> dst, uint64_t row_bytes) {
+void Metal4Backend::CopyTextureToBuffer(id<MTLTexture> src, MTLSize size, id<MTLBuffer> dst, uint64_t row_bytes,
+                                        uint64_t dst_off, uint32_t src_slice) {
     BeforeCommand();
     if (check_residency_) CheckResident(src, "copy source"), CheckResident(dst, "copy destination");
     TargetState& x = Cur();
     Keep(x, src);
     BeforeCopy(x);
-    [x.cenc copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-                 sourceSize:size toBuffer:dst destinationOffset:0 destinationBytesPerRow:row_bytes
+    [x.cenc copyFromTexture:src sourceSlice:src_slice sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                 sourceSize:size toBuffer:dst destinationOffset:dst_off destinationBytesPerRow:row_bytes
    destinationBytesPerImage:0];
     x.copied = true;
 }
@@ -1096,12 +1098,13 @@ void Metal4Backend::OpSampler(GnmBackend* b, GnmStage st, uint32_t slot, __unsaf
     const MTLResourceID none = {};
     [static_cast<Metal4Backend*>(b)->Cur().table[(int)st] setSamplerState:s ? s.gpuResourceID : none atIndex:slot];
 }
-// A buffer reached through an argument buffer (gpuAddress tables): Metal 4 has no useResource;
-// the buffer is resident because every window, arena chunk and built-in is in a residency set
-// from its creation (GnmResidency). PS4_GNM_RESIDENCY_CHECK=1 checks that here.
-void Metal4Backend::OpUse(GnmBackend* b, GnmStage, __unsafe_unretained id<MTLBuffer> buf, bool) {
+// A resource reached through an argument buffer: Metal 4 has no useResource; a buffer is resident
+// because every window, arena chunk and built-in is in a residency set from its creation, a texture
+// as a bound one is (GnmResidency). PS4_GNM_RESIDENCY_CHECK=1 checks that here.
+void Metal4Backend::OpUse(GnmBackend* b, GnmStage, __unsafe_unretained id<MTLResource> buf, bool) {
     Metal4Backend* m = static_cast<Metal4Backend*>(b);
     if (m->check_residency_) m->CheckResident(buf, "use");
+    if ([buf conformsToProtocol:@protocol(MTLTexture)]) Keep(m->Cur(), (id<MTLTexture>)buf);
 }
 
 } // namespace ps4gnm

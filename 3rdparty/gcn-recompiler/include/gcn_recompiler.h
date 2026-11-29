@@ -62,7 +62,10 @@ extern "C" {
 #define GCN_API
 #endif
 
-#define GCN_RECOMPILER_API_VERSION 1
+#define GCN_RECOMPILER_API_VERSION 2
+
+/* ceil((56 buffer + 128 image resource slots) / 64) */
+#define GCN_STAGE_RESOURCE_MASK_WORDS 9
 
 typedef enum gcn_status {
     GCN_OK = 0,
@@ -285,6 +288,8 @@ enum {
     GCN_COMPILE_WAVE64_FALLBACK = 1u << 2,
 };
 
+typedef struct gcn_shader gcn_shader;
+
 typedef struct gcn_compile_desc {
     uint32_t hw_stage;        /* gcn_hw_stage */
     uint32_t sw_stage;        /* gcn_sw_stage */
@@ -299,9 +304,14 @@ typedef struct gcn_compile_desc {
     void* read_ctx;
     uint32_t flags;                  /* GCN_COMPILE_* */
     const gcn_msl_options* msl;      /* NULL => defaults */
+    /* The permutations of the program that exist already (may be NULL). The T# tables of the new
+     * one get room for the entries any of them has, as far as the stage's image slots allow, and
+     * a grown table some headroom: draws whose tables grow and shrink independently then share a
+     * few permutations instead of one per combination. The choice of entries never depends on
+     * them for a program without T# tables. */
+    const gcn_shader* const* pool;
+    uint32_t pool_count;
 } gcn_compile_desc;
-
-typedef struct gcn_shader gcn_shader;
 
 /* On GCN_OK or GCN_ERR_MSL, *out is a new shader (destroy with gcn_shader_destroy). On error a
  * NUL-terminated message is written to err (if err_size > 0). */
@@ -374,10 +384,11 @@ typedef struct gcn_shader_info {
     uint32_t msl_first_free_buffer;   /* first buffer slot not used by the shader */
     uint32_t msl_num_textures, msl_num_samplers;
     /* [[buffer(n)]] of the argument buffer holding the guest storage buffers that did not fit
-     * in max_buffer_slots discrete slots, -1 if none. Its layout (Metal 3, tier 2) is a plain
+     * in max_buffer_slots discrete slots and the sampled images past Metal's 128, -1 if none. Its layout (Metal 3, tier 2) is a plain
      * array of msl_argument_buffer_entries 64-bit GPU addresses: bind
      * entry[gcn_buffer_binding.msl_arg_index] = MTLBuffer.gpuAddress + offset of the V# base
-     * (unused entries: any valid buffer address), and make each buffer resident with
+     * (unused entries: any valid buffer address), entry[gcn_image_binding.msl_arg_index] =
+     * MTLTexture.gpuResourceID (0: no texture), and make each resident with
      * useResource:usage: on the encoder. */
     int32_t msl_argument_buffer;
     uint32_t msl_argument_buffer_entries;
@@ -525,6 +536,10 @@ typedef struct gcn_image_binding {
     uint32_t post_op;
     gcn_sharp_fetch sharp;     /* 8 dwords (4 when is_r128) */
     uint32_t msl_texture;      /* [[texture(n)]] (first of num_bindings) */
+    /* Entry in the argument buffer (gcn_shader_info.msl_argument_buffer) when the stage has more
+     * textures than Metal slots and the image is reached through it (msl_texture is then
+     * UINT32_MAX); UINT32_MAX otherwise. */
+    uint32_t msl_arg_index;
     /* Entry table_entry of T# table `table` (gcn_shader_get_image_table): a T# the SRT walker
      * copies from a table the shader indexes at run time; UINT32_MAX (both) for other images.
      * Entries that hold no T# Metal can create fetch as false (gcn_shader_fetch_image_sharp). */
@@ -535,11 +550,14 @@ typedef struct gcn_image_binding {
  * index of a guest buffer). Its entries a draw can reach are images (gcn_image_binding.table);
  * the shader uses the entry whose offset it loaded the T# from. */
 typedef enum gcn_image_table_kind {
-    GCN_IMAGE_TABLE_NONE = 0,    /* no bound fits (more than 8 entries): its reads read the null
-                                    image (counted in gcn_shader_info.null_image_reads) */
+    GCN_IMAGE_TABLE_NONE = 0,    /* no bound fits: its reads read the null image
+                                    (counted in gcn_shader_info.null_image_reads) */
     GCN_IMAGE_TABLE_RECORDS = 1, /* the table buffer's V# bounds it */
     GCN_IMAGE_TABLE_INDEXED = 2, /* the index is read from a bounded buffer (index_buffer) */
     GCN_IMAGE_TABLE_LOOP = 3,    /* the index is a loop counter with a count in the user data */
+    GCN_IMAGE_TABLE_BITSCAN = 4, /* the index is a bit position from FindILsb32 */
+    GCN_IMAGE_TABLE_SCALAR_INDEX = 5, /* one index loaded from a scalar float constant */
+    GCN_IMAGE_TABLE_RUNS = 6,    /* contiguous runs of identical T# entries in the table */
 } gcn_image_table_kind;
 
 typedef struct gcn_image_table {
@@ -686,9 +704,11 @@ GCN_API gcn_draw_spec* gcn_draw_spec_create(const gcn_shader* base, const uint32
                                             const gcn_runtime_info* runtime, gcn_read_guest_fn read,
                                             void* ctx);
 GCN_API void gcn_draw_spec_destroy(gcn_draw_spec* spec);
-GCN_API void gcn_draw_spec_mask(const gcn_draw_spec* spec, uint64_t mask[2]);
-GCN_API uint64_t gcn_draw_spec_hash(const gcn_draw_spec* spec, const uint64_t mask[2]);
-GCN_API uint64_t gcn_shader_spec_hash(const gcn_shader* s, const uint64_t mask[2]);
+GCN_API void gcn_draw_spec_mask(const gcn_draw_spec* spec, uint64_t mask[GCN_STAGE_RESOURCE_MASK_WORDS]);
+GCN_API uint64_t gcn_draw_spec_hash(const gcn_draw_spec* spec,
+                                    const uint64_t mask[GCN_STAGE_RESOURCE_MASK_WORDS]);
+GCN_API uint64_t gcn_shader_spec_hash(const gcn_shader* s,
+                                      const uint64_t mask[GCN_STAGE_RESOURCE_MASK_WORDS]);
 GCN_API bool gcn_shader_same_resource_layout(const gcn_shader* a, const gcn_shader* b);
 /* gcn_shader_is_compatible(s, user_data, runtime, read, ctx) for the draw `spec` was built for. */
 GCN_API bool gcn_shader_matches_draw_spec(const gcn_shader* s, const gcn_draw_spec* spec,
@@ -806,7 +826,9 @@ GCN_API gcn_shader* gcn_shader_clone(const gcn_shader* s, uint64_t code_addr);
  *  2. A vertex-to-vertex buffer memory barrier, then expand_msl: 6 vertices (two triangles) per
  *     rectangle and no vertex inputs. [[buffer(0)]] the captured vertices, [[buffer(1)]] uint
  *     slots[3 * rectangles] (capture index of each rectangle's vertices, the index buffer values
- *     of an indexed draw), [[buffer(2)]] uint n as above. The corner is the vertex that shares x
+ *     of an indexed draw), [[buffer(2)]] uint n as above, then uint sequential: not 0 when vertex
+ *     k of the draw has capture index k, and slots is not read (an indirect draw, whose count only
+ *     the GPU knows). The corner is the vertex that shares x
  *     with one of the others and y with the other (vertex 0 if none does); the 4th vertex is the
  *     sum of the other two minus the corner, for the position and every output. The output
  *     struct is the vertex shader's, so the fragment shader links unchanged.
@@ -999,6 +1021,8 @@ typedef struct gcn_gs_shader_set {
     };
     uint32_t num_varyings;      /* number of non-Position output locations */
     uint32_t gs_local_size[3];  /* {64, 1, 1} */
+    bool writes_layer;          /* vs_msl writes [[render_target_array_index]]: the pipeline needs an
+                                 * input topology and the pass a render target array length */
     union {
         char* error;            /* malloc'd error string on failure (NULL on success) */
         char* err;

@@ -2162,8 +2162,8 @@ Value IREmitter::ImageSampleImplicitLod(const Value& handle, const Value& coords
 }
 
 Value IREmitter::ImageSampleExplicitLod(const Value& handle, const Value& coords, const F32& lod,
-                                        const Value& offset, TextureInstInfo info) {
-    return Inst(Opcode::ImageSampleExplicitLod, Flags{info}, handle, coords, lod, offset);
+                                        const Value& offset, TextureInstInfo info, const U1& cond) {
+    return Inst(Opcode::ImageSampleExplicitLod, Flags{info}, handle, coords, lod, offset, cond);
 }
 
 Value IREmitter::ImageSampleDrefImplicitLod(const Value& handle, const Value& coords,
@@ -2175,23 +2175,25 @@ Value IREmitter::ImageSampleDrefImplicitLod(const Value& handle, const Value& co
 
 Value IREmitter::ImageSampleDrefExplicitLod(const Value& handle, const Value& coords,
                                             const F32& dref, const F32& lod, const Value& offset,
-                                            TextureInstInfo info) {
-    return Inst(Opcode::ImageSampleDrefExplicitLod, Flags{info}, handle, coords, dref, lod, offset);
+                                            TextureInstInfo info, const U1& cond) {
+    return Inst(Opcode::ImageSampleDrefExplicitLod, Flags{info}, handle, coords, dref, lod, offset,
+                cond);
 }
 
 Value IREmitter::ImageGather(const Value& handle, const Value& coords, const Value& offset,
-                             TextureInstInfo info) {
-    return Inst(Opcode::ImageGather, Flags{info}, handle, coords, offset);
+                             TextureInstInfo info, const U1& cond) {
+    return Inst(Opcode::ImageGather, Flags{info}, handle, coords, offset, cond);
 }
 
 Value IREmitter::ImageGatherDref(const Value& handle, const Value& coords, const Value& offset,
-                                 const F32& dref, TextureInstInfo info) {
-    return Inst(Opcode::ImageGatherDref, Flags{info}, handle, coords, offset, dref);
+                                 const F32& dref, TextureInstInfo info, const U1& cond) {
+    return Inst(Opcode::ImageGatherDref, Flags{info}, handle, coords, offset, dref, cond);
 }
 
 Value IREmitter::ImageQueryDimension(const Value& handle, const IR::U32& lod,
-                                     const IR::U1& skip_mips, TextureInstInfo info) {
-    return Inst(Opcode::ImageQueryDimensions, Flags{info}, handle, lod, skip_mips);
+                                     const IR::U1& skip_mips, TextureInstInfo info,
+                                     const U1& cond) {
+    return Inst(Opcode::ImageQueryDimensions, Flags{info}, handle, lod, skip_mips, cond);
 }
 
 Value IREmitter::ImageQueryLod(const Value& handle, const Value& coords, TextureInstInfo info) {
@@ -2206,8 +2208,8 @@ Value IREmitter::ImageGradient(const Value& handle, const Value& coords,
 }
 
 Value IREmitter::ImageRead(const Value& handle, const Value& coords, const U32& lod,
-                           const U32& multisampling, TextureInstInfo info) {
-    return Inst(Opcode::ImageRead, Flags{info}, handle, coords, lod, multisampling);
+                           const U32& multisampling, TextureInstInfo info, const U1& cond) {
+    return Inst(Opcode::ImageRead, Flags{info}, handle, coords, lod, multisampling, cond);
 }
 
 void IREmitter::ImageWrite(const Value& handle, const Value& coords, const U32& lod,

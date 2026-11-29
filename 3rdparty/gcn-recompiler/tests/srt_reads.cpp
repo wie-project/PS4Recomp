@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "shader_recompiler/ir/passes/srt.h"
+#include "shader_recompiler/info.h"
 
 namespace {
 using Shader::LoopCompare;
@@ -34,9 +35,9 @@ struct Read {
 
 struct Fixture {
     const char* name;
-    std::array<u8, 4096> memory{};
+    std::array<u8, 8192> memory{};
     std::array<u32, 16> ud{};
-    std::array<u32, 256> flat{};
+    std::array<u32, 2048> flat{};
     std::vector<Read> observed;
     std::vector<Read> requested;
     std::vector<u64> failures;
@@ -214,38 +215,156 @@ void IndexedCopies() {
     f.Put<u32>(0x214, 51);
     f.Put<u32>(0x218, 52);
     Check(f.Run({Op(SrtOp::CollectIndices), 16, 0, 4, 8, 4, 40,
-                 Op(SrtOp::CopyIndexedDwords), 20, 0, 1, 2, 42, 3, 60, 70,
+                 Op(SrtOp::CopyIndexedDwords), 20, 0, 1, 2, 42, 3, 320, 330,
                  // Wrap tfirst + tstride * index in 32 bits: UINT_MAX + 2 * 2 == 3.
-                 Op(SrtOp::CopyIndexedDwords), 20, 16, 0xFFFFFFFFu, 2, 42, 2, 64, 71,
+                 Op(SrtOp::CopyIndexedDwords), 20, 16, 0xFFFFFFFFu, 2, 42, 2, 324, 331,
                  Op(SrtOp::End)}), f.name, "walker succeeds");
     Check(f.flat[40] == 3 && f.flat[41] == 0 && f.flat[42] == 2 && f.flat[43] == 1,
           f.name, "zero first, deduplication and record order");
-    for (u32 i = 44; i <= 48; ++i) Check(f.flat[i] == 0, f.name, "unused indices zero");
-    Check(f.flat[70] == 5 && f.flat[60] == 51 && f.flat[61] == 52 && f.flat[62] == 0 &&
-          f.flat[71] == 3 && f.flat[64] == 0 && f.flat[65] == 0,
+    for (u32 i = 44; i <= 40 + Shader::SrtMaxTableIndices; ++i)
+        Check(f.flat[i] == 0, f.name, "unused indices zero");
+    Check(f.flat[330] == 5 && f.flat[320] == 51 && f.flat[321] == 52 && f.flat[322] == 0 &&
+          f.flat[331] == 3 && f.flat[324] == 0 && f.flat[325] == 0,
           f.name, "indexed offset, integer wrap and bounds");
     f.Trace({{0x104, 4}, {0x10C, 4}, {0x114, 4}, {0x11C, 4},
              {0x214, 4}, {0x218, 4}, {0x20C, 4}});
 }
 
+void UnusedIndexedEntries() {
+    Fixture f("unused indexed entries");
+    f.Buffer(20, 0x400, 64);
+    for (u32 i = 0; i < 16; ++i) f.Put<u32>(0x400 + i * 4, 0x100 + i);
+    f.flat[40] = 0; // the scan's first index: entry 0 is used
+    f.flat[41] = 2; // entry 1 is used
+    f.flat[42] = 0; // past the count: entry 2 is not
+    const u32 later = Shader::SrtIndexedUnusedIfZero;
+    const std::vector<u32> program{Op(SrtOp::CopyIndexedDwords), 20, 0, 1, 4, 40, 2, 100, 110,
+                                   Op(SrtOp::CopyIndexedDwords), 20, 0, 1, 4, 41 | later, 2, 102, 111,
+                                   Op(SrtOp::CopyIndexedDwordsMasked), 20, 0, 1, 4, 42 | later, 2, 104, 112, ~0u,
+                                   Op(SrtOp::End)};
+    Check(Shader::RunSrtProgram(program, f.ud.data(), f.flat.data(),
+                                [](void* ctx, u64 addr, void* dst, u64 size) {
+                                    const auto& m = static_cast<Fixture*>(ctx)->memory;
+                                    if (addr + size > m.size()) return false;
+                                    std::memcpy(dst, m.data() + addr, size);
+                                    return true;
+                                },
+                                &f),
+          f.name, "program runs");
+    Check(f.flat[110] == 1 && f.flat[100] == 0x101, f.name, "index 0 is the first entry");
+    Check(f.flat[111] == 9 && f.flat[102] == 0x109, f.name, "a later index is read");
+    Check(f.flat[112] == ~0u && f.flat[104] == 0 && f.flat[105] == 0, f.name, "an unused entry matches nothing");
+    u32 reads = 0;
+    Shader::ForEachSrtTableRead(program, f.flat.data(), [&](u64, u64) { ++reads; });
+    Check(reads == 2, f.name, "an unused entry reads nothing");
+}
+
+void MergedIndices() {
+    Fixture f("merged indices");
+    std::vector<u32> flat(1024, 0xCCCCCCCCu);
+    const auto scan = [&](u32 at, std::initializer_list<u32> v) {
+        flat[at] = u32(v.size());
+        std::fill_n(&flat[at + 1], Shader::SrtMaxTableIndices, 0u);
+        std::copy(v.begin(), v.end(), &flat[at + 1]);
+    };
+    const std::vector<u32> program{Op(SrtOp::MergeIndices), 100, 300, 500, Op(SrtOp::End)};
+    const auto run = [&] { return Shader::RunSrtProgram(program, f.ud.data(), flat.data(), nullptr, nullptr); };
+    scan(100, {0, 7, 3});
+    scan(300, {0, 3, 9});
+    run();
+    Check(flat[500] == 4 && flat[501] == 0 && flat[502] == 7 && flat[503] == 3 && flat[504] == 9 && flat[505] == 0,
+          f.name, "union, the first scan's order");
+    for (u32 i = 0; i < Shader::SrtMaxTableIndices; ++i) flat[101 + i] = i;
+    flat[100] = Shader::SrtMaxTableIndices;
+    run();
+    Check(flat[500] == Shader::SrtMaxTableIndices, f.name, "a union that fits exactly");
+    scan(300, {0, 1000});
+    run();
+    Check(flat[500] == Shader::SrtMaxTableIndices + 1, f.name, "one index too many");
+    flat[300] = ~0u;
+    run();
+    Check(flat[500] == ~0u && flat[501] == 0, f.name, "a scan of too many records");
+}
+
 void CollectionLimits() {
     Fixture f("collection record limit and distinct-index overflow");
-    f.Buffer(16, 0x100, 40);
-    for (u32 i = 0; i < 10; ++i) f.Put<u32>(0x100 + 4 * i, i + 1);
-    Check(f.Run({Op(SrtOp::CollectIndices), 16, 0, 0, 4, 9, 40,
-                 Op(SrtOp::CollectIndices), 16, 0, 0, 4, 10, 60,
-                 Op(SrtOp::CollectIndices), 16, 0, 0, 0, 10, 80,
-                 Op(SrtOp::CollectIndices), 16, 3, 0, 4, 10, 100,
+    constexpr u32 count = Shader::SrtMaxTableIndices + 2;
+    f.Buffer(16, 0x100, count * 4);
+    for (u32 i = 0; i < count; ++i) f.Put<u32>(0x100 + 4 * i, i + 1);
+    const auto at = [](u32 k) { return 40 + k * (1 + Shader::SrtMaxTableIndices); };
+    Check(f.Run({Op(SrtOp::CollectIndices), 16, 0, 0, 4, count - 1, 40,
+                 Op(SrtOp::CollectIndices), 16, 0, 0, 4, count, at(1),
+                 Op(SrtOp::CollectIndices), 16, 0, 0, 0, count, at(2),
+                 Op(SrtOp::CollectIndices), 16, 3, 0, 4, count, at(3),
                  Op(SrtOp::End)}), f.name, "walker succeeds");
-    Check(f.flat[40] == ~0u && f.flat[60] == Shader::SrtMaxTableIndices + 1 &&
-          f.flat[80] == 1 && f.flat[100] == 1, f.name, "limit and empty scan counts");
+    Check(f.flat[40] == ~0u && f.flat[at(1)] == Shader::SrtMaxTableIndices + 1 &&
+          f.flat[at(2)] == 1 && f.flat[at(3)] == 1, f.name, "limit and empty scan counts");
     for (u32 i = 0; i < Shader::SrtMaxTableIndices; ++i) {
         Check(f.flat[41 + i] == 0, f.name, "over-limit output cleared");
-        Check(f.flat[61 + i] == i, f.name, "retained distinct indices");
-        Check(f.flat[81 + i] == 0 && f.flat[101 + i] == 0, f.name, "empty output cleared");
+        Check(f.flat[at(1) + 1 + i] == i, f.name, "retained distinct indices");
+        Check(f.flat[at(2) + 1 + i] == 0 && f.flat[at(3) + 1 + i] == 0, f.name, "empty output cleared");
     }
-    f.Trace({{0x100, 4}, {0x104, 4}, {0x108, 4}, {0x10C, 4},
-             {0x110, 4}, {0x114, 4}, {0x118, 4}, {0x11C, 4}});
+    std::vector<Read> expected;
+    for (u32 i = 0; i < Shader::SrtMaxTableIndices; ++i) expected.push_back({0x100 + 4 * i, 4});
+    Check(f.observed == expected && f.requested == expected, f.name, "exact attempted-read trace");
+}
+
+void BoundedIndices() {
+    Fixture f("bounded descriptor indices");
+    f.Buffer(16, 0x100, 13, 4);
+    f.Buffer(20, 0x200, 44);
+    const u32 indices[] = {1, 2, 100, 101, 102, 103, 104, 105, 106, 107, 0x08000001u, 0x07ffffffu, 1};
+    for (u32 i = 0; i < 13; ++i) f.Put<u32>(0x100 + i * 4, indices[i]);
+    f.Put<u32>(0x220, 71);
+    f.Put<u32>(0x224, 72);
+    f.Put<u32>(0x228, 73);
+    Check(f.Run({Op(SrtOp::CollectBoundedIndices), 16, 0, 0, 4, 13, 40, 20, 0, 0, 8, 8, 0x3fffffffu,
+                 Op(SrtOp::CopyIndexedDwordsMasked), 20, 0, 0, 8, 43, 8, 120, 130, 0x3fffffffu,
+                 Op(SrtOp::End)}), f.name, "walker succeeds");
+    Check(f.flat[40] == 3 && f.flat[41] == 0 && f.flat[42] == 1 && f.flat[43] == 0x08000001u,
+          f.name, "out-of-range entries do not exhaust the table and wrapped offsets remain");
+    Check(f.flat[130] == 8 && f.flat[120] == 71 && f.flat[121] == 72 && f.flat[122] == 73 && f.flat[123] == 0,
+          f.name, "wrapped index and partially in-range descriptor are copied exactly");
+    const u32 reads_program[] = {Op(SrtOp::CollectBoundedIndices), 16, 0, 0, 4, 13, 40,
+                                 20, 0, 0, 8, 8, 0x3fffffffu,
+                                 Op(SrtOp::CopyIndexedDwordsMasked), 20, 0, 0, 8, 43, 8, 120, 130,
+                                 0x3fffffffu, Op(SrtOp::End)};
+    std::vector<Read> ranges;
+    Shader::ForEachSrtTableRead(reads_program, f.flat.data(), [&](u64 addr, u64 size) {
+        ranges.push_back({addr, size});
+    });
+    Check(ranges == std::vector<Read>{{0x100, 52}, {0x220, 12}}, f.name,
+          "capture sees the scan and the in-range descriptor bytes");
+
+    Fixture wrap("bounded index with wrapped base offset");
+    wrap.Buffer(16, 0x100, 1, 4);
+    wrap.Buffer(20, 0x200, 4);
+    wrap.Put<u32>(0x100, 0x07ffffffu);
+    wrap.Put<u32>(0x200, 99);
+    Check(wrap.Run({Op(SrtOp::CollectBoundedIndices), 16, 0, 0, 4, 1, 40, 20, 0, 8, 8, 8, 0x3fffffffu,
+                    Op(SrtOp::CopyIndexedDwordsMasked), 20, 0, 8, 8, 42, 8, 120, 130, 0x3fffffffu,
+                    Op(SrtOp::End)}), wrap.name, "walker succeeds");
+    Check(wrap.flat[40] == 2 && wrap.flat[42] == 0x07ffffffu && wrap.flat[130] == 0 && wrap.flat[120] == 99,
+          wrap.name, "overflowing byte offset wraps before its descriptor read");
+}
+
+void TableBuckets() {
+    const std::pair<u64, u32> cases[] = {{0, 1}, {1, 1}, {2, 2}, {3, 3}, {7, 7}, {8, 8},
+                                         {9, 9}, {10, 10}, {12, 12}, {13, 13}, {16, 16},
+                                         {17, 17}, {64, 64}, {128, 128}, {129, 129}};
+    for (auto [entries, expected] : cases)
+        Check(Shader::ImageTableBucketEntries(Shader::ImageTableBucket(entries)) == expected,
+              "image table buckets", "entry count is exact within the supported limit");
+    Shader::ImageTableBound bound{};
+    bound.kind = Shader::ImageTableKind::BitScan;
+    bound.count_dw = 0;
+    bound.size_imm = 32;
+    u32 flat[] = {0x100};
+    Check(bound.Entries(flat) == 9, "bit scan bounds", "bit 8 needs nine entries");
+    flat[0] = 0x80000000u;
+    Check(bound.Entries(flat) == 32, "bit scan bounds", "bit 31 needs 32 entries");
+    flat[0] = 0;
+    Check(bound.Entries(flat) == 32, "bit scan bounds", "zero mask is not assumed to index nothing");
 }
 
 void FailedReads() {
@@ -307,9 +426,74 @@ void DirectMemory() {
     f.Pointer(0, f.memory.size() - 4);
     Check(!Shader::RunSrtProgram(program, f.ud.data(), f.flat.data(), ForbiddenReader, &f,
                                 Fixture::Observe, &f), f.name, "direct unmapped reads fail");
-    Check(f.flat[32] == 0 && f.observed == std::vector<Read>{{4100, 8}, {4, 4}},
+    Check(f.flat[32] == 0 && f.observed == std::vector<Read>{{8196, 8}, {4, 4}},
           f.name, "failed direct pointer observed at original address and zeroed");
     Shader::g_srt_direct = {};
+}
+
+void TableRuns() {
+    Fixture f("contiguous table descriptor runs");
+    // Buffer at 0x100: 6 stride-32-byte (8-dword) slots, plus 4 trailing bytes (partially
+    // in-bounds 7th slot with trailing dwords 0). Slots 0..1 identical, slot 2 all zero,
+    // slots 3..5 identical.
+    f.Buffer(16, 0x100, 6 * 32 + 4);
+    for (u32 i = 0; i < 8; ++i) {
+        f.Put<u32>(0x100 + i * 4, 0x10u + i);
+        f.Put<u32>(0x120 + i * 4, 0x10u + i);
+        f.Put<u32>(0x140 + i * 4, 0u);
+        f.Put<u32>(0x160 + i * 4, 0x20u + i);
+        f.Put<u32>(0x180 + i * 4, 0x20u + i);
+        f.Put<u32>(0x1A0 + i * 4, 0x20u + i);
+    }
+    // Partially in-bounds 7th slot (4 bytes at 0x1C0): non-zero first dword, rest out of bounds -> 0.
+    f.Put<u32>(0x1C0, 0x99u);
+    const u32 prog[] = {
+        Op(SrtOp::CollectTableRuns), 16, 0, 0, 8, 8, 16, 40,
+        Op(SrtOp::CopyRunDwords), 16, 0, 41, 8, 200,
+        Op(SrtOp::CopyRunDwords), 16, 0, 43, 8, 208,
+        Op(SrtOp::CopyRunDwords), 16, 0, 45, 8, 216,
+        Op(SrtOp::CopyRunDwords), 16, 0, 47, 8, 224, // unused padding slot (start=1, end=0)
+        Op(SrtOp::End),
+    };
+    Check(Shader::RunSrtProgram(prog, f.ud.data(), f.flat.data(), Fixture::ReadMemory, &f,
+                                Fixture::Observe, &f),
+          f.name, "walker succeeds");
+    Check(f.flat[40] == 3, f.name, "three non-zero contiguous runs found");
+    Check(f.flat[41] == 0 && f.flat[42] == 8, f.name, "run 0 spans slots 0..1");
+    Check(f.flat[43] == 24 && f.flat[44] == 40, f.name, "run 1 skips zero gap and spans slots 3..5");
+    Check(f.flat[45] == 48 && f.flat[46] == 48, f.name, "run 2 captures partially in-bounds slot 6");
+    Check(f.flat[47] == 1 && f.flat[48] == 0, f.name, "unused run slot holds empty [1, 0] range");
+    for (u32 i = 0; i < 8; ++i) {
+        Check(f.flat[200 + i] == 0x10u + i, f.name, "CopyRunDwords run 0");
+        Check(f.flat[208 + i] == 0x20u + i, f.name, "CopyRunDwords run 1");
+        Check(f.flat[224 + i] == 0u, f.name, "CopyRunDwords unused slot zeroed");
+    }
+    Check(f.flat[216] == 0x99u && f.flat[217] == 0u, f.name, "CopyRunDwords partial slot OOB zeroed");
+
+    // Verify ForEachSrtTableRead covers the scanned table span and the non-empty CopyRunDwords.
+    std::vector<Read> ranges;
+    Shader::ForEachSrtTableRead(prog, f.flat.data(), [&](u64 addr, u64 size) {
+        ranges.push_back({addr, size});
+    });
+    Check(ranges == std::vector<Read>{{0x100, 6 * 32 + 4}, {0x100, 32}, {0x160, 32}, {0x1C0, 4}},
+          f.name, "capture reads cover scan span and active runs only");
+
+    // Slot-limit overflow (~0u) and > SrtMaxTableIndices distinct runs (SrtMaxTableIndices + 1).
+    Fixture ov("table run slot and distinct-run limits");
+    ov.Buffer(16, 0x100, (Shader::SrtMaxTableIndices + 2) * 32);
+    for (u32 k = 0; k < Shader::SrtMaxTableIndices + 2; ++k) {
+        ov.Put<u32>(0x100 + k * 32, k + 1);
+    }
+    Check(ov.Run({Op(SrtOp::CollectTableRuns), 16, 0, 0, 8, 8, 4, 40,
+                  Op(SrtOp::CollectTableRuns), 16, 0, 0, 8, 8, 256, 40 + 1 + 2 * Shader::SrtMaxTableIndices,
+                  Op(SrtOp::End)}),
+          ov.name, "walker succeeds on overflow");
+    Check(ov.flat[40] == ~0u, ov.name, "slot count overflow returns ~0u");
+    const u32 dst2 = 40 + 1 + 2 * Shader::SrtMaxTableIndices;
+    Check(ov.flat[dst2] == Shader::SrtMaxTableIndices + 1, ov.name,
+          "more runs than SrtMaxTableIndices caps at SrtMaxTableIndices + 1");
+    Check(ov.flat[dst2 + 1] == 1 && ov.flat[dst2 + 2] == 0, ov.name,
+          "overflowed run table resets slots to empty [1, 0]");
 }
 
 } // namespace
@@ -323,9 +507,14 @@ int main() {
     BufferCopies();
     Guards();
     IndexedCopies();
+    UnusedIndexedEntries();
+    MergedIndices();
     CollectionLimits();
+    BoundedIndices();
+    TableBuckets();
     FailedReads();
     DirectMemory();
+    TableRuns();
     Shader::g_srt_direct = saved_direct;
     std::puts("SRT interpreter read regression tests passed");
     return EXIT_SUCCESS;

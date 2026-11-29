@@ -122,7 +122,7 @@ static uint64_t DrawSpecHash(const gcn_shader* base, float bias) {
     UserData(bias, ud);
     gcn_draw_spec* spec = gcn_draw_spec_create(base, ud, &rt, NULL, NULL);
     Check(spec != NULL, "draw specialization");
-    uint64_t mask[2];
+    uint64_t mask[GCN_STAGE_RESOURCE_MASK_WORDS];
     gcn_draw_spec_mask(spec, mask);
     const uint64_t h = gcn_draw_spec_hash(spec, mask);
     gcn_draw_spec_destroy(spec);

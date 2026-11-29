@@ -317,8 +317,21 @@ static bool MakeTessEvalPull(const std::string& patch_msl, std::string& out, std
     return true;
 }
 
-// One SPIRV-Cross run. arg_ids: SPIR-V binding -> [[id(n)]] of the storage buffers to place in
-// the descriptor set 0 argument buffer (empty: every resource gets a discrete slot).
+bool HasOp(const std::vector<uint32_t>& spirv, uint32_t op) {
+    for (size_t i = 5; i < spirv.size() && spirv[i] >> 16; i += spirv[i] >> 16) {
+        if ((spirv[i] & 0xffff) == op) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Metal's texture argument table entries of a stage.
+constexpr uint32_t kMaxTextureSlots = 128;
+
+// One SPIRV-Cross run. arg_ids: SPIR-V binding -> [[id(n)]] of the storage buffers and sampled
+// images to place in the descriptor set 0 argument buffer (empty: every resource gets a discrete
+// slot).
 // capture: non-null for a vertex shader whose outputs go to a buffer instead of the rasterizer
 // (SPIRV-Cross capture_output_to_buffer).
 bool ConvertOnce(const std::vector<uint32_t>& spirv, const gcn_msl_options& opt,
@@ -331,6 +344,11 @@ bool ConvertOnce(const std::vector<uint32_t>& spirv, const gcn_msl_options& opt,
     mo.platform = CompilerMSL::Options::macOS;
     mo.set_msl_version(opt.msl_version_major ? opt.msl_version_major : 2,
                        opt.msl_version_major ? opt.msl_version_minor : 3);
+    // Image atomics are Metal's texture atomics. For an older version SPIRV-Cross emulates them
+    // through a buffer over the texture's memory at a slot of its own, which nobody binds.
+    if (!mo.supports_msl_version(3, 1) && HasOp(spirv, spv::OpImageTexelPointer)) {
+        mo.set_msl_version(3, 1);
+    }
     const bool use_arg_buffer = !arg_ids.empty();
     mo.argument_buffers = opt.argument_buffers || use_arg_buffer;
     if (use_arg_buffer) {
@@ -424,7 +442,7 @@ bool ConvertOnce(const std::vector<uint32_t>& spirv, const gcn_msl_options& opt,
 
     std::set<uint32_t> coherent_ids; // [[id]]s of Coherent/Volatile storage buffers
     if (use_arg_buffer) {
-        // Only the chosen storage buffers stay in set 0 (the argument buffer); everything else
+        // Only the chosen resources stay in set 0 (the argument buffer); everything else
         // in set 0 moves to set 1, which keeps discrete [[buffer/texture/sampler(n)]] slots.
         // Geometry kernel inter-stage buffers in set kGeometryKernelSet stay discrete in set 7.
         const auto res = msl.get_shader_resources();
@@ -452,7 +470,7 @@ bool ConvertOnce(const std::vector<uint32_t>& spirv, const gcn_msl_options& opt,
         };
         to_discrete(res.storage_buffers, true);
         to_discrete(res.uniform_buffers, false);
-        to_discrete(res.separate_images, false);
+        to_discrete(res.separate_images, true);
         to_discrete(res.storage_images, false);
         to_discrete(res.sampled_images, false);
         to_discrete(res.separate_samplers, false);
@@ -467,6 +485,7 @@ bool ConvertOnce(const std::vector<uint32_t>& spirv, const gcn_msl_options& opt,
             rb.binding = b;
             rb.count = 1;
             rb.msl_buffer = id;
+            rb.msl_texture = id;
             msl.add_msl_resource_binding(rb);
         }
         // The argument buffer itself takes slot 0; automatic discrete slots start after it.
@@ -496,7 +515,10 @@ bool ConvertOnce(const std::vector<uint32_t>& spirv, const gcn_msl_options& opt,
             const size_t ls = body.rfind('\n', p);
             const std::string member = body.substr(ls + 1, p - ls - 1);
             const std::string want = "[[id(" + std::to_string(n) + ")]]";
-            if (member.find('*') == std::string::npos || member.find(want) == std::string::npos) {
+            const bool handle = member.find('*') != std::string::npos ||
+                                member.find("texture") != std::string::npos ||
+                                member.find("depth") != std::string::npos;
+            if (!handle || member.find(want) == std::string::npos) {
                 throw CompilerError("unexpected argument buffer member: " + member);
             }
             // SPIRV-Cross drops the Coherent -> volatile qualifier on argument buffer members;
@@ -557,6 +579,9 @@ bool ConvertOnce(const std::vector<uint32_t>& spirv, const gcn_msl_options& opt,
     uint32_t max_tex = 0;
     const auto add_tex = [&](const Resource& r) {
         const uint32_t b = msl.get_decoration(r.id, spv::DecorationBinding);
+        if (use_arg_buffer && msl.get_decoration(r.id, spv::DecorationDescriptorSet) == 0) {
+            return; // in the argument buffer
+        }
         const uint32_t slot = msl.get_automatic_msl_resource_binding(r.id);
         if (slot == uint32_t(-1)) {
             return;
@@ -610,7 +635,12 @@ bool Convert(const std::vector<uint32_t>& spirv, const gcn_msl_options& opt, std
              const StageVariant* variant, TessLayout* layout) {
     try {
         uint32_t slots = 0;
-        ConvertOnce(spirv, opt, {}, out, bindings, &slots, nullptr, variant, layout);
+        Bindings b1;
+        ConvertOnce(spirv, opt, {}, out, &b1, &slots, nullptr, variant, layout);
+        const uint32_t textures = b1.num_textures;
+        if (bindings) {
+            *bindings = std::move(b1);
+        }
         const bool is_tess_or_gs = variant && variant->role != StageRole::Plain;
         const uint32_t default_limit = is_tess_or_gs ? 8u : 31u;
         const uint32_t limit = opt.max_buffer_slots
@@ -620,8 +650,10 @@ bool Convert(const std::vector<uint32_t>& spirv, const gcn_msl_options& opt, std
                                    : default_limit;
         const bool force_arg_buf =
             is_tess_or_gs && arg_candidates && arg_candidates->size() > 8;
-        if ((slots <= limit && !force_arg_buf) || !arg_candidates || arg_candidates->empty() ||
-            opt.argument_buffers) {
+        const bool move_buffers = (slots > limit || force_arg_buf) && arg_candidates &&
+                                  !arg_candidates->empty();
+        const bool move_textures = textures > kMaxTextureSlots && arg_candidates;
+        if ((!move_buffers && !move_textures) || opt.argument_buffers) {
             return true;
         }
         // Too many discrete buffers for Metal (or > 8 buffers in a tessellation / geometry stage
@@ -639,10 +671,29 @@ bool Convert(const std::vector<uint32_t>& spirv, const gcn_msl_options& opt, std
         }
         std::map<uint32_t, uint32_t> arg_ids;
         for (const auto& [b, n] : count) {
-            if (n == 1 && std::find(arg_candidates->begin(), arg_candidates->end(), b) !=
+            if (move_buffers && n == 1 && std::find(arg_candidates->begin(), arg_candidates->end(), b) !=
                               arg_candidates->end()) {
                 const uint32_t id = uint32_t(arg_ids.size());
                 arg_ids[b] = id;
+            }
+        }
+        if (move_textures) {
+            // The sampled images with the highest bindings (T# table entries come last); arrays
+            // of mip levels and storage images keep discrete slots.
+            count.clear();
+            for (const auto& r : res.separate_images) {
+                if (probe.get_decoration(r.id, spv::DecorationDescriptorSet) == 0 &&
+                    probe.get_type(r.type_id).array.empty()) {
+                    count[probe.get_decoration(r.id, spv::DecorationBinding)]++;
+                }
+            }
+            uint32_t excess = textures - kMaxTextureSlots;
+            for (auto it = count.rbegin(); it != count.rend() && excess != 0; ++it) {
+                if (it->second == 1) {
+                    const uint32_t id = uint32_t(arg_ids.size());
+                    arg_ids[it->first] = id;
+                    --excess;
+                }
             }
         }
         if (arg_ids.empty()) {
@@ -955,6 +1006,7 @@ GCN_API bool gcn_compile_gs_shaders_msl(const GcnShader* es, const GcnShader* gs
     out->output_primitive = static_cast<uint32_t>(rewrite.info.output);
     out->max_vertices = rewrite.info.max_vertices;
     out->num_varyings = static_cast<uint32_t>(rewrite.info.varyings.size());
+    out->writes_layer = rewrite.info.layer;
     out->gs_local_size[0] = GcnSpirv::kGeometryThreads;
     out->gs_local_size[1] = 1;
     out->gs_local_size[2] = 1;

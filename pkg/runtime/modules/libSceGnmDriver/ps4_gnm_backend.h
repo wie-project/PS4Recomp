@@ -102,6 +102,7 @@ struct GnmPassDesc {
     uint32_t clear_stencil = 0;        // stencil.load == Clear
     uint32_t width = 0, height = 0;    // renderTargetWidth / renderTargetHeight; 0: not set
     uint32_t default_samples = 0;      // defaultRasterSampleCount; 0: not set
+    uint32_t array_length = 0;         // renderTargetArrayLength: layers from each attachment's slice
     uint32_t num_sample_positions = 0; // programmable sample positions; 0: the defaults
     MTLSamplePosition sample_positions[4] = {};
     // visibilityResultBuffer (occlusion queries: SetVisibilityResultMode); nil: none. It must be
@@ -182,7 +183,7 @@ void GnmUnsetBindBufferOffset(GnmBackend*, GnmStage, uint32_t, uint64_t);
 void GnmUnsetBindBytes(GnmBackend*, GnmStage, uint32_t, const void*, size_t);
 void GnmUnsetBindTexture(GnmBackend*, GnmStage, uint32_t, __unsafe_unretained id<MTLTexture>);
 void GnmUnsetBindSampler(GnmBackend*, GnmStage, uint32_t, __unsafe_unretained id<MTLSamplerState>);
-void GnmUnsetBindUse(GnmBackend*, GnmStage, __unsafe_unretained id<MTLBuffer>, bool);
+void GnmUnsetBindUse(GnmBackend*, GnmStage, __unsafe_unretained id<MTLResource>, bool);
 
 // The per-bind operations, called through this table: one indirect call per bind, no virtual
 // dispatch (the renderer's dedupe has already dropped unchanged binds). A backend fills the table
@@ -195,8 +196,8 @@ struct GnmBindOps {
     void (*texture)(GnmBackend*, GnmStage, uint32_t slot, __unsafe_unretained id<MTLTexture> t) = GnmUnsetBindTexture;
     void (*sampler)(GnmBackend*, GnmStage, uint32_t slot,
                     __unsafe_unretained id<MTLSamplerState> s) = GnmUnsetBindSampler;
-    // a buffer reached through an argument buffer (gpuAddress tables): Metal 3 useResource
-    void (*use)(GnmBackend*, GnmStage, __unsafe_unretained id<MTLBuffer> b, bool written) = GnmUnsetBindUse;
+    // a buffer or texture reached through an argument buffer: Metal 3 useResource
+    void (*use)(GnmBackend*, GnmStage, __unsafe_unretained id<MTLResource> b, bool written) = GnmUnsetBindUse;
 };
 
 class GnmBackend {
@@ -310,7 +311,7 @@ public:
     void BindSampler(GnmStage st, uint32_t slot, __unsafe_unretained id<MTLSamplerState> s) {
         ops_.sampler(this, st, slot, s);
     }
-    void UseResource(GnmStage st, __unsafe_unretained id<MTLBuffer> b, bool written) { ops_.use(this, st, b, written); }
+    void UseResource(GnmStage st, __unsafe_unretained id<MTLResource> b, bool written) { ops_.use(this, st, b, written); }
 
     // ---- work
     virtual void Draw(const GnmDraw& d) = 0;
@@ -331,7 +332,8 @@ public:
     virtual void CopyTextureRegion(id<MTLTexture> src, uint32_t src_slice, uint32_t src_level, MTLOrigin src_origin,
                                    MTLSize size, id<MTLTexture> dst, uint32_t dst_slice, uint32_t dst_level,
                                    MTLOrigin dst_origin) = 0;
-    virtual void CopyTextureToBuffer(id<MTLTexture> src, MTLSize size, id<MTLBuffer> dst, uint64_t row_bytes) = 0;
+    virtual void CopyTextureToBuffer(id<MTLTexture> src, MTLSize size, id<MTLBuffer> dst, uint64_t row_bytes,
+                                     uint64_t dst_off = 0, uint32_t src_slice = 0) = 0;
     virtual void CopyBufferToTexture(id<MTLBuffer> src, uint64_t src_off, uint64_t row_bytes, uint64_t image_bytes,
                                      MTLSize size, id<MTLTexture> dst, uint32_t slice, uint32_t level,
                                      MTLOrigin origin) = 0;

@@ -124,7 +124,7 @@ struct Entry {
 // Permutations of a bucket indexed by their specialization hash under one draw slot mask
 // (gcn_draw_spec_mask): a lookup compares only the entries whose hash equals the draw's.
 struct MaskIndex {
-    uint64_t mask[2] = {0, 0};
+    uint64_t mask[GCN_STAGE_RESOURCE_MASK_WORDS] = {};
     std::unordered_map<uint64_t, std::vector<uint32_t>> by_hash; // spec hash -> entry indexes, ascending
 };
 
@@ -514,7 +514,7 @@ gcn_shader* Lookup(const Key& key, uint64_t code_addr, const uint32_t ud[16], gc
     // The draw's specialization, built once outside the lock (it walks guest pointer chains).
     // Templates are immutable once inserted and never removed.
     gcn_draw_spec* ds = gcn_draw_spec_create(base, ud, &key.rt, read, ctx);
-    uint64_t mask[2] = {0, 0};
+    uint64_t mask[GCN_STAGE_RESOURCE_MASK_WORDS] = {};
     uint64_t dh = 0;
     if (ds) {
         gcn_draw_spec_mask(ds, mask);
@@ -540,13 +540,19 @@ gcn_shader* Lookup(const Key& key, uint64_t code_addr, const uint32_t ud[16], gc
         };
         MaskIndex* mi = nullptr;
         if (ds) {
-            for (MaskIndex& m : b.masks)
-                if (m.mask[0] == mask[0] && m.mask[1] == mask[1]) mi = &m;
+            for (MaskIndex& m : b.masks) {
+                bool same_mask = true;
+                for (size_t i = 0; i < GCN_STAGE_RESOURCE_MASK_WORDS; ++i) {
+                    same_mask &= m.mask[i] == mask[i];
+                }
+                if (same_mask) mi = &m;
+            }
             if (!mi && b.masks.size() < kMaxMasks) {
                 // first draw with this slot mask: index the bucket's entries under it (hashing only)
                 MaskIndex& m = b.masks.emplace_back();
-                m.mask[0] = mask[0];
-                m.mask[1] = mask[1];
+                for (size_t i = 0; i < GCN_STAGE_RESOURCE_MASK_WORDS; ++i) {
+                    m.mask[i] = mask[i];
+                }
                 const gcn_shader* b0 = b.entries[0].tmpl;
                 for (uint32_t i = 0; i < b.entries.size(); ++i)
                     if (gcn_shader_same_resource_layout(b.entries[i].tmpl, b0))

@@ -30,6 +30,18 @@ int main(void) {
     Check(ClearColorFor(MTLPixelFormatRG8Unorm_sRGB, 0xFF00, 0, &c) && Near(c.red, 0.0) && Near(c.green, 1.0),
           "RG8 sRGB channels");
     Check(ClearColorFor(MTLPixelFormatR8Unorm, 0x80, 0, &c) && Near(c.red, 128 / 255.0), "R8 unorm stays linear");
+    // DCC fills: Hogwarts Legacy clears its translucency target by filling its DCC with 0x40404040;
+    // ignored, the target kept alpha 0 and the composite multiplied the whole scene by it.
+    using ps4gnm_clear::DccClearColorFor;
+    const MTLPixelFormat f = MTLPixelFormatRGBA16Float;
+    const uint32_t codes[4] = {0x00000000u, 0x40404040u, 0x80808080u, 0xC0C0C0C0u};
+    for (int i = 0; i < 4; ++i) {
+        Check(DccClearColorFor(f, codes[i], 0x12345678u, 0x9abcdef0u, &c), "DCC clear code decodes");
+        Check(c.red == (i >> 1) && c.green == c.red && c.blue == c.red && c.alpha == (i & 1), "DCC clear code color");
+    }
+    Check(DccClearColorFor(f, 0x20202020u, 0, 0x3c000000u, &c) && c.red == 0 && c.alpha == 1, "DCC register color");
+    Check(!DccClearColorFor(f, 0xFFFFFFFFu, 0, 0, &c) && !DccClearColorFor(f, 0x40404041u, 0, 0, &c),
+          "not a DCC clear");
     puts("clear colors: 8-bit sRGB fast clears decode and are linearised");
     return 0;
 }

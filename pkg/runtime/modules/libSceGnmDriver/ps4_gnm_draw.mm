@@ -64,6 +64,7 @@
 #include "ps4_gnm_guest_window.h"
 #include "ps4_gnm_membudget.h"
 #include "ps4_gnm_pending_writes.h"
+#include "ps4_gnm_buffer_fill.h"
 #include "ps4_gnm_rectlist.h"
 #include "ps4_gnm_push_data.h"
 #include "ps4_gnm_clear_color.h"
@@ -71,11 +72,13 @@
 #include "ps4_gnm_shader_cache.h"
 #include "ps4_gnm_pipeline_archive.h"
 #include "ps4_gnm_library_store.h"
+#include "ps4_gnm_loop_budget.h"
 #include "ps4_gnm_capture.h"
 #include "ps4_gnm_kernel_compile.h"
 #include "ps4_gnm_backend.h"
 #include "ps4_gnm_backend_metal3.h"
 #include "ps4_gnm_tessellator.h"
+#include "ps4_gnm_upload_arena.h"
 #include "ps4_gnm_util_passes.h"
 #include "ps4_gnm_vertex_layout.h"
 #include "ps4_metal_screen.h"
@@ -513,56 +516,6 @@ inline float AsF(uint32_t v) {
 // =====================================================================================
 // Global state
 // =====================================================================================
-struct UploadArena {
-    static const size_t kChunk = 4u << 20;
-    struct Chunk {
-        id<MTLBuffer> buf;
-        size_t used;
-    };
-    std::vector<Chunk> cur;
-    std::mutex free_mu;
-    std::vector<id<MTLBuffer>> free_list;
-    // residency (Metal 4, set by Init): a chunk made (on_new), dropped by the encoder while no
-    // uncommitted work uses it (on_drop), or dropped by CommitDoneFn after the seq that used it
-    // completed (on_retired)
-    void (*on_new)(id<MTLBuffer>) = nullptr;
-    void (*on_drop)(id<MTLBuffer>) = nullptr;
-    void (*on_retired)(id<MTLBuffer>, uint64_t seq) = nullptr;
-
-    bool Alloc(id<MTLDevice> dev, size_t size, size_t align, __strong id<MTLBuffer>* out, size_t* off,
-               void** ptr) {
-        if (size == 0) size = 4;
-        if (!cur.empty()) {
-            Chunk& c = cur.back();
-            size_t o = (c.used + align - 1) & ~(align - 1);
-            if (o + size <= c.buf.length) {
-                c.used = o + size;
-                *out = c.buf;
-                *off = o;
-                *ptr = (uint8_t*)c.buf.contents + o;
-                return true;
-            }
-        }
-        id<MTLBuffer> b = nil;
-        if (size <= kChunk) {
-            std::lock_guard<std::mutex> lk(free_mu);
-            if (!free_list.empty()) {
-                b = free_list.back();
-                free_list.pop_back();
-            }
-        }
-        if (!b) {
-            b = [dev newBufferWithLength:std::max(size, kChunk) options:MTLResourceStorageModeShared];
-            if (b && on_new) on_new(b);
-        }
-        if (!b) return false;
-        cur.push_back({b, size});
-        *out = b;
-        *off = 0;
-        *ptr = b.contents;
-        return true;
-    }
-};
 
 struct Shader {
     gcn_shader* sh = nullptr;
@@ -616,16 +569,19 @@ struct PassKey {
     uint32_t width = 0, height = 0;
     uint32_t samples = 1;
     uint32_t sample_locs = 0; // PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0 of multisampled passes
+    bool layered = false; // the draw picks the layer of each primitive (render target index)
     bool has_hazard = false;
     bool operator==(const PassKey& o) const {
         for (int i = 0; i < 8; ++i)
             if (color[i] != o.color[i] || color_slice[i] != o.color_slice[i]) return false;
         return depth == o.depth && depth_slice == o.depth_slice && width == o.width && height == o.height &&
-               samples == o.samples && sample_locs == o.sample_locs;
+               samples == o.samples && sample_locs == o.sample_locs &&
+               layered == o.layered;
     }
     bool operator!=(const PassKey& o) const { return !(*this == o); }
     bool CanSubsume(const PassKey& child, bool allow_depth_omit = false) const {
         if (child.has_hazard) return false;
+        if (child.layered && !layered) return false;
         if (sample_locs != child.sample_locs || samples != child.samples) return false;
         bool parent_has_rt = (depth != nil);
         bool child_has_rt = (child.depth != nil);
@@ -842,6 +798,10 @@ struct State {
     // quad_indices_pso: the indexed conversion, dispatched from that size; args_patch_pso: the
     // corrected offsets of an indirect triangle-list record (IndirectRecordOffsets)
     id<MTLComputePipelineState> quad_prep_pso = nil, quad_indices_pso = nil, args_patch_pso = nil;
+    // Indirect RectList draws: rect_list_prep, the capture buffer they share (kRectCaptureBytes,
+    // made by the first one) and their overflow count. Encoder thread.
+    id<MTLComputePipelineState> rect_prep_pso = nil;
+    id<MTLBuffer> rect_capture = nil, rect_overflow = nil;
     id<MTLComputePipelineState> mip_copy_pso = nil; // MipChainFor's copies inside a compute encoder
     id<MTLBuffer> quad_pattern = nil, quad_need = nil;
     uint32_t quad_pattern_quads = 0;
@@ -929,6 +889,13 @@ struct State {
     std::unordered_map<uint64_t, id<MTLSamplerState>> samplers;
     std::unordered_map<uint64_t, GuestWin> guest_bufs; // key: window base | windows << 48
     std::unordered_map<uint64_t, MetaState> meta; // cmask / htile address -> state
+    std::unordered_map<uint64_t, ColorTarget> dcc; // DCC address -> the color target last drawn with it
+    // fills with a DCC clear code of memory that is no known target's DCC (ClearUndrawnDcc)
+    struct DccFill {
+        uint64_t size;
+        uint32_t code;
+    };
+    std::unordered_map<uint64_t, DccFill> dcc_fills;
     uint64_t next_uid = 1;
     // textures with mip chains whose levels were rendered as separate render targets
     struct MipChain {
@@ -964,6 +931,8 @@ struct State {
     std::unordered_map<uint64_t, id<MTLRenderPipelineState>> eqaa_psos;
     // storage images bound by the current dispatch (address, texture)
     std::vector<std::pair<uint64_t, id<MTLTexture>>> storage_bound;
+    // linear storage images of the dispatch being encoded: their guest memory gets the result
+    std::vector<std::pair<LinearStore, id<MTLTexture>>> linear_stores;
     std::unordered_map<uint32_t, id<MTLRenderPipelineState>> depth_from_color_psos;
     std::unordered_map<void*, uint64_t> depth_last_write;
     uint64_t depth_write_clock = 0;
@@ -2216,6 +2185,7 @@ void OcclBeforeDraw(uint32_t count_control);
 // The GPU depth surface a T# at `address` reads: the last written one with the T#'s sample count
 // (a 1x surface and its 2x checkerboard twin share the memory), else the last written one.
 id<MTLTexture> DepthTargetFor(uint64_t address, const ImageDesc& img);
+id<MTLTexture> DepthTargetAsColor(const ImageDesc& img);
 id<MTLTexture> MipChainFor(ImageDesc& img, bool encode);
 // The color target at `address` for a level of `w` x `h`: the last written one of that size, else
 // the last written one.
@@ -2692,8 +2662,7 @@ void CommitDoneFn(void* p, const GnmCompletion& c) {
     GmNotify();
     std::lock_guard<std::mutex> lk(d->arena->free_mu);
     for (auto& b : d->chunks)
-        if (b.length == UploadArena::kChunk && d->arena->free_list.size() < 16) d->arena->free_list.push_back(b);
-        else if (d->arena->on_retired) d->arena->on_retired(b, d->seq); // its seq has completed
+        if (!d->arena->Recycle(b) && d->arena->on_retired) d->arena->on_retired(b, d->seq); // its seq has completed
 }
 
 // Batched compute commits (FlushCompute, docs/compute-batching.md). The CP ends every compute
@@ -2844,9 +2813,7 @@ void Commit() {
     done->cmd_index = S.cmd_index;
     // recycle upload chunks when the GPU is done with them
     done->arena = &S.arena;
-    done->chunks.reserve(S.arena.cur.size());
-    for (auto& c : S.arena.cur) done->chunks.push_back(c.buf);
-    S.arena.cur.clear();
+    S.arena.Take(&done->chunks);
     done->log = std::move(S.cmd_log);
     S.cmd_log.reset();
     uint64_t seq, gen;
@@ -2973,9 +2940,7 @@ void CommitAsync() {
     done->cmd_index = S.cmd_index;
     done->tgt = kTgtAsync;
     done->arena = &S.arena;
-    done->chunks.reserve(S.arena.cur.size());
-    for (auto& c : S.arena.cur) done->chunks.push_back(c.buf);
-    S.arena.cur.clear();
+    S.arena.Take(&done->chunks);
     done->log = std::move(S.cmd_log);
     S.cmd_log.reset();
     uint64_t seq, gen;
@@ -3211,6 +3176,7 @@ MTLCompileOptions* CompileOptions() {
     opt.fastMathEnabled = NO;
 #pragma clang diagnostic pop
     opt.preserveInvariance = YES;
+    if (@available(macOS 15.0, *)) opt.enableLogging = YES; // the loop budget's message
     return opt;
 }
 
@@ -3457,7 +3423,14 @@ std::string FinalMslStr(const char* raw_msl, bool invariant_pos) {
         for (size_t at = 0; (at = msl_str.find(pos, at)) != std::string::npos; at += 23)
             msl_str.replace(at, pos.size(), "[[position, invariant]]");
     }
-    return msl_str;
+    // a guest loop that never ends would hang the GPU (ps4_gnm_loop_budget.h)
+    static const uint32_t budget = [] {
+        const char* e = getenv("PS4_GNM_LOOP_BUDGET");
+        return e ? (uint32_t)strtoul(e, nullptr, 0) : ps4gnm::kShaderLoopBudget;
+    }();
+    bool log = false;
+    if (@available(macOS 15.0, *)) log = true;
+    return ps4gnm::AddLoopBudget(msl_str, budget, log, Fnv(msl_str.data(), msl_str.size()));
 }
 
 std::string FinalMsl(const gcn_shader* sh, uint32_t hw) {
@@ -3813,7 +3786,12 @@ Shader* GetShader(gcn_hw_stage hw, gcn_sw_stage sw, const gcn_runtime_info& rt, 
                 return gcn_shader_find_compatible(list, n, ud, &rt, read, S.ctx);
             });
         }
-        if (hit >= 0) return vec[order[hit]];
+        if (hit >= 0) {
+            Shader* found = vec[order[hit]];
+            // looked at first (and used as the base) by the next draw
+            if (!found->from_worker) std::swap(vec[0], vec[order[hit]]);
+            return found;
+        }
         static std::set<uint64_t>& explained = *new std::set<uint64_t>; // once per program and count
         if ((n == 8 || n == 16 || n == 32 || n == 47) && explained.insert(key * 64 + n).second) {
             // Many permutations of one program: say why the first and the latest do not fit.
@@ -3956,6 +3934,9 @@ Shader* GetShader(gcn_hw_stage hw, gcn_sw_stage sw, const gcn_runtime_info& rt, 
     d.read_ctx = S.ctx;
     d.flags = emit_msl ? GCN_COMPILE_EMIT_MSL : 0;
     d.msl = &S.msl;
+    const gcn_shader* pool[48]; // the cap on permutations above
+    for (const Shader* p : vec) pool[d.pool_count++] = p->sh;
+    d.pool = sc::VerifyMode() ? nullptr : pool; // a fresh translation there has no pool
     char err[1024] = {0};
     gcn_shader* sh = nullptr;
     const double t0 = CFAbsoluteTimeGetCurrent();
@@ -3990,6 +3971,20 @@ static Shader* StartRectListShader(Shader::RectList* r, uint64_t code_addr, cons
         ps4gnm_rect::CompileLibrary(S.dev, msl, &s->fn, &s->pending, r, code_addr, expand);
     else
         ps4gnm_rect::CompileLibraryNow(S.dev, msl, &s->fn, &s->pending, r, code_addr, expand);
+    return s;
+}
+
+// GetShader for a draw. A draw without depth is mostly one the game makes once and keeps the result
+// of (a virtual texture page, an atlas tile, a lookup table), so it is never skipped: it waits for
+// its shaders here (and for its pipeline in GetGfxPipeline). Depth-tested draws repeat every frame.
+Shader* GetDrawShader(gcn_hw_stage hw, gcn_sw_stage sw, const gcn_runtime_info& rt, uint64_t addr, const uint32_t* ud,
+                      bool has_depth) {
+    Shader* s = GetShader(hw, sw, rt, addr, ud, has_depth);
+    while (!has_depth && s && !s->fn && ShaderCompiling(s)) { // compiling for an earlier draw
+        usleep(500);
+        DrainAsyncCompiles();
+        s = GetShader(hw, sw, rt, addr, ud, false);
+    }
     return s;
 }
 
@@ -4080,6 +4075,8 @@ struct EncoderState {
 };
 EncoderState g_rstate, g_cstate;
 
+constexpr uint32_t kMaxTextureSlots = 128;
+
 struct Binder {
     Stage stage;
     // a Metal 3 compute encoder of the guest memory re-run queue (queue2), which g_cstate does not
@@ -4116,8 +4113,8 @@ struct Binder {
         }
         S.be->BindBuffer(stage, slot, b, off);
     }
-    // Residency (+ hazard tracking on Metal 3) of a buffer reached through an argument buffer.
-    void Use(id<MTLBuffer> b, bool written) {
+    // Residency (+ hazard tracking on Metal 3) of a resource reached through an argument buffer.
+    void Use(id<MTLResource> b, bool written) {
         if (raw) { // queue2 encoders are compute encoders
             [raw useResource:b usage:written ? (MTLResourceUsageRead | MTLResourceUsageWrite) : MTLResourceUsageRead];
             return;
@@ -4146,8 +4143,16 @@ struct Binder {
         if (raw) [raw setBytes:p length:n atIndex:slot];
         else S.be->BindBytes(stage, slot, p, n);
     }
+    // A texture past Metal's slots: entry `index` of the stage's argument buffer. textures_out
+    // keeps it as slot kMaxTextureSlots + index.
+    void ArgTexture(id<MTLTexture> t, uint32_t index, std::vector<uint64_t>& argtab) {
+        if (index >= argtab.size()) return;
+        if (textures_out) textures_out->push_back({kMaxTextureSlots + index, t});
+        argtab[index] = t ? t.gpuResourceID._impl : 0;
+        if (t) Use(t, false);
+    }
     void Texture(id<MTLTexture> t, uint32_t slot) {
-        if (slot > 127) return;
+        if (slot >= kMaxTextureSlots) return;
         if (textures_out) textures_out->push_back({slot, t});
         if (raw) {
             [raw setTexture:t atIndex:slot];
@@ -4305,6 +4310,17 @@ struct BindCtx {
     const RegSnap* regs;
     uint32_t num_workgroups = 1; // compute: for the LDS-spill buffer
 };
+
+bool IsBufferFill(const Shader* s, const std::vector<uint32_t>& flat) {
+    return ps4gnm::IsBufferFill(s->bufs, !s->imgs.empty(), [](const auto& b) { return b.type == GCN_BUFFER_GUEST; },
+                                [&](uint32_t i) {
+                                    uint32_t v[4];
+                                    gcn_buffer_desc bd{};
+                                    if (gcn_shader_fetch_buffer_sharp(s->sh, i, flat.data(), s->code_addr, v))
+                                        gcn_decode_buffer(v, &bd);
+                                    return bd.size_bytes;
+                                });
+}
 
 // Returns false if the draw/dispatch must be skipped.
 // Flattened user data of a shader stage for the current draw/dispatch (user SGPRs plus the
@@ -5526,7 +5542,7 @@ void DecodeStageImages(const Shader* s, const std::vector<uint32_t>& flat, Stage
 // Entries of the tables of one binding of a stage, per table (bound / empty / rejected /
 // unmapped, with the first unmapped T# address).
 struct TableEntryCounts {
-    static constexpr uint32_t kMax = 8;
+    static constexpr uint32_t kMax = 128;
     uint32_t bound[kMax] = {}, empty[kMax] = {}, rejected[kMax] = {}, unmapped[kMax] = {};
     uint64_t first_unmapped[kMax] = {};
 };
@@ -5572,14 +5588,14 @@ void NoteTableEntry(const Shader* s, const std::vector<uint32_t>& flat, uint32_t
 // Once per shader, at its first binding: what its tables' entries held.
 void LogTableEntries(const Shader* s, const TableEntryCounts& c) {
     if (s->tables_logged.exchange(true, std::memory_order_relaxed)) return;
-    static const char* const kinds[] = {"none", "records", "indexed", "loop"};
+    static const char* const kinds[] = {"none", "records", "indexed", "loop", "bitscan", "scalar-index", "runs"};
     for (uint32_t t = 0; t < s->tables.size(); ++t) {
         const gcn_image_table& tb = s->tables[t];
         const uint32_t k = std::min(t, TableEntryCounts::kMax - 1);
         fprintf(stderr,
                 "[gnm-draw] shader 0x%llx (hw %u) T# table %u (%s, buffer %u dword %u + %u * index, %u site(s)): "
                 "%u entries bound for %u reached: %u texture(s), %u empty, %u rejected, %u unmapped (first 0x%llx)\n",
-                (unsigned long long)s->code_addr, s->hw, t, kinds[tb.kind < 4 ? tb.kind : 0], tb.table_buffer,
+                (unsigned long long)s->code_addr, s->hw, t, kinds[tb.kind < 7 ? tb.kind : 0], tb.table_buffer,
                 tb.first_dw, tb.stride_dw, tb.num_sites, tb.num_entries, tb.reached, c.bound[k], c.empty[k],
                 c.rejected[k], c.unmapped[k], (unsigned long long)c.first_unmapped[k]);
     }
@@ -5722,6 +5738,7 @@ id<MTLBuffer> GmDrawSlot() {
 }
 
 static bool IsMipChainType(uint32_t mtl_type);
+
 bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_t>& flat, Binder& b,
                const BindCtx& bc, const gcn_push_data& push, std::string* why) {
     (void)ud;
@@ -5832,9 +5849,9 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
             if (bb.is_written) {
                 NoteGpuWrite(base, bd.size_bytes);
                 if (!unbounded) NoteBufferStore(bd.base_address, bd.size_bytes);
-                // a store-only compute write of CMASK/HTILE is a fast clear; a read-modify-write is not
+                // a fill of CMASK/HTILE is a fast clear; a read-modify-write is not
                 auto mit = S.meta.find(base);
-                if (mit != S.meta.end() && b.stage == Stage::Compute && !bb.is_read)
+                if (mit != S.meta.end() && b.stage == Stage::Compute && !bb.is_read && IsBufferFill(s, flat))
                     ArmMetaClear(mit->second, bd.size_bytes, S.committed_seq + 1);
             }
             break;
@@ -5894,14 +5911,16 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
             if (mb != S.dummy) b.Use(mb, bb.is_written);
         }
     }
-    if (!argtab.empty()) b.Bytes(argtab.data(), argtab.size() * sizeof(uint64_t), (uint32_t)s->info.msl_argument_buffer);
 
     TableEntryCounts table_counts;
     // textures_in (the pass of every guest memory dispatch, which binds what its probe bound, and a
     // re-run): no image lookups; the table entries were counted where they were looked up (at the
     // probe, so a guest memory dispatch counts them once per probe)
     if (b.textures_in)
-        for (auto& [slot, t] : *b.textures_in) b.Texture(t, slot);
+        for (auto& [slot, t] : *b.textures_in) {
+            if (slot < kMaxTextureSlots) b.Texture(t, slot);
+            else b.ArgTexture(t, slot - kMaxTextureSlots, argtab);
+        }
     for (uint32_t i = 0; !b.textures_in && i < s->imgs.size(); ++i) {
         const gcn_image_binding& ib = s->imgs[i];
         const uint32_t nb = std::max(1u, ib.num_bindings);
@@ -5940,6 +5959,8 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
                 if (tex) {
                     // storage writes go to a GPU-owned texture
                     S.storage_bound.emplace_back(img.address, tex);
+                    if (LinearStore ls; b.stage == Stage::Compute && LinearStoreLayout(img, &ls))
+                        S.linear_stores.emplace_back(ls, tex);
                     if (cap::g_pass) cap::NoteStorage(tex);
                 } else {
                     RLog("storage-tex", "storage image unsupported (fmt %u/%u %ux%u type %u)",
@@ -5948,7 +5969,7 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
             } else if (id<MTLTexture> dt = StencilPlaneDepth(img)) {
                 // the stencil plane of a depth target, read as an 8-bit integer image
                 tex = [dt newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8];
-            } else if (id<MTLTexture> dt = DepthTargetFor(img.address, img)) {
+            } else if (id<MTLTexture> dt = DepthTargetAsColor(img)) {
                 tex = DepthCompanion(dt, false);
                 if (!tex) RLog("depth-as-color", "depth surface 0x%llx sampled as color: no companion",
                                (unsigned long long)img.address);
@@ -6001,9 +6022,11 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
                 }
                 v = AdaptTexture(tex, want, img, level, nlevels);
             }
-            b.Texture(v, ib.msl_texture + k);
+            if (ib.msl_arg_index != UINT32_MAX) b.ArgTexture(v, ib.msl_arg_index, argtab);
+            else b.Texture(v, ib.msl_texture + k);
         }
     }
+    if (!argtab.empty()) b.Bytes(argtab.data(), argtab.size() * sizeof(uint64_t), (uint32_t)s->info.msl_argument_buffer);
 
     if (!s->tables.empty() && !b.textures_in) LogTableEntries(s, table_counts);
     for (uint32_t i = 0; i < s->samps.size(); ++i) {
@@ -6253,6 +6276,34 @@ void SyncR32fToDepth(uint64_t addr, id<MTLTexture> src) {
     LogWork("storage -> depth copy");
 }
 
+// Copies what the dispatch stored to linear images into guest memory, where the hardware writes it
+// and the CPU reads it behind a fence.
+// shortcut: the whole image is copied (the CPU must not write other texels of it meanwhile), and
+// stores by draws are not copied.
+void WriteLinearStores() {
+    EndEncoders();
+    EnsureCmd();
+    for (auto& [ls, tex] : S.linear_stores) {
+        const uint64_t size = ls.slice_bytes * ls.slices;
+        id<MTLBuffer> db = nil;
+        uint64_t off = 0;
+        if (ls.width > tex.width || ls.height > tex.height || ls.slices > tex.arrayLength ||
+            !GuestBuffer(ls.address, size, GuestAccess::Write, &db, &off)) {
+            RLog("linear-store", "0x%llx (%ux%ux%u) not written to guest memory", (unsigned long long)ls.address,
+                 ls.width, ls.height, ls.slices);
+            continue;
+        }
+        S.be->BeginCopies();
+        for (uint32_t z = 0; z < ls.slices; ++z)
+            S.be->CopyTextureToBuffer(tex, MTLSizeMake(ls.width, ls.height, 1), db, ls.row_bytes, off + z * ls.slice_bytes, z);
+        S.be->EndEncoder();
+        S.pending = true;
+        NoteGpuWrite(ls.address, size);
+        LogWork("storage -> guest memory");
+    }
+    S.linear_stores.clear();
+}
+
 void SyncStorageToDepth() {
     for (auto& [addr, src] : S.storage_bound) {
         if (src.pixelFormat == MTLPixelFormatR8Uint && src.sampleCount == 1) {
@@ -6340,6 +6391,8 @@ static uint32_t TextureTotalSlices(id<MTLTexture> t) {
                : (uint32_t)t.arrayLength;
 }
 
+void ClearUndrawnDcc(const ImageDesc& img);
+
 uint64_t MipChainKey(const ImageDesc& img, uint32_t first_slice, uint32_t slices) {
     const uint64_t layout = ((uint64_t)img.pitch << 32) | ((uint64_t)img.bank_swizzle << 2) |
                             ((uint64_t)img.alt_tile_mode << 1) | img.pow2pad;
@@ -6353,6 +6406,11 @@ uint64_t MipChainKey(const ImageDesc& img, uint32_t first_slice, uint32_t slices
 id<MTLTexture> DepthTargetFor(uint64_t address, const ImageDesc& img) {
     id<MTLTexture> t = S.tex->FindDepthTarget(address, img.num_samples);
     return t ? t : S.tex->FindDepthTarget(address);
+}
+
+// The depth target a color image of `img` reads.
+id<MTLTexture> DepthTargetAsColor(const ImageDesc& img) {
+    return S.tex->DepthHoldsImage(img) ? DepthTargetFor(img.address, img) : nil;
 }
 
 id<MTLTexture> StencilPlaneDepth(const ImageDesc& img) {
@@ -6687,7 +6745,7 @@ void PrepareDepthCompanions(const Shader* s, const std::vector<uint32_t>& flat) 
             if (!S.tex->FindDepthTarget(img.address)) DepthFromMemory(img, true);
             continue;
         }
-        if (id<MTLTexture> dt = DepthTargetFor(img.address, img)) DepthCompanion(dt, true);
+        if (id<MTLTexture> dt = DepthTargetAsColor(img)) DepthCompanion(dt, true);
         else MipChainFor(img, true);
     }
 }
@@ -6994,11 +7052,18 @@ void ResolveTextureHazards(const Shader* s, const std::vector<uint32_t>& flat) {
     const bool check_guest_newer = S.tex->GuestNewerCount() || S.store_tickets;
     for (uint32_t i = 0; i < s->imgs.size(); ++i) {
         if (s->imgs[i].is_depth) continue;
-        if (!check_guest_newer && !s->imgs[i].is_storage) continue;
+        // a volume rendered into layers is copied into a 3D texture before it is sampled
+        const bool volume = !s->imgs[i].is_storage && s->imgs[i].view_type == (uint32_t)ps4gnm::ImageType::Color3D;
+        if (!check_guest_newer && !s->imgs[i].is_storage && !volume && S.dcc_fills.empty()) continue;
         ImageDesc img;
         if (!StageImage(s, flat, i, &img) || !img.valid) continue;
+        ClearUndrawnDcc(img);
         if (check_guest_newer) RefreshGuestNewer(img.address, nil, s->imgs[i].is_storage);
-        if (s->imgs[i].is_storage) S.tex->EnsureColorTargetUsage(img, true);
+        if (s->imgs[i].is_storage) {
+            if (img.mtl_texture_type == MTLTextureType3D) S.tex->PrepareVolumeStorage(img);
+            S.tex->EnsureColorTargetUsage(img, true);
+        }
+        if (volume) S.tex->PrepareVolume(img);
     }
     PruneCompletedWrites();
     if (S.pending_writes.Empty()) return;
@@ -7357,6 +7422,16 @@ bool BeginPass(const PassKey& key, const ClearReq& clr, id<MTLTexture> const* ho
             pd.clear_stencil = clr.stencil_value;
         }
     }
+    // A layered pass reaches the layers every attachment has beyond its first slice. A clear on load
+    // then covers all of them.
+    // shortcut: a CMASK clear of only some slices of the array would clear the others too
+    if (key.layered) {
+        NSUInteger layers = NSUIntegerMax;
+        for (int i = 0; i < 8; ++i)
+            if (key.color[i]) layers = std::min(layers, key.color[i].arrayLength - key.color_slice[i]);
+        if (key.depth) layers = std::min(layers, key.depth.arrayLength - key.depth_slice);
+        if (any && layers > 1) pd.array_length = (uint32_t)layers;
+    }
     if (!any) {
         pd.width = std::max(1u, key.width);
         pd.height = std::max(1u, key.height);
@@ -7449,6 +7524,12 @@ using ps4gnm_clear::ClearColorFor; // raw clear words -> MTLClearColor (ps4_gnm_
 
 void RegisterMeta(uint64_t addr) {
     if (addr) S.meta.emplace(addr, MetaState{});
+}
+
+// shortcut: a DCC memory later reused by another surface keeps naming this target until one with
+// DCC is drawn there
+void RegisterDcc(const ColorTarget& c) {
+    if (c.dcc && c.dcc_address) S.dcc[c.dcc_address] = c;
 }
 
 uint64_t CmaskSliceBytesOf(const ColorTarget& c) {
@@ -7673,7 +7754,7 @@ id<MTLRenderPipelineState> GetGfxPipeline(const Shader* vs, const Shader* ps, co
         d.vertexDescriptor = vd;
     }
     ps4gnm_pso_archive::Attach(d);
-    if (S.async_compile && !known) {
+    if (S.async_compile && !known && depth_fmt) { // without depth: GetDrawShader
         // Build a new pipeline in the background; the draw is skipped until it is ready.
         if (S.psos_pending.insert(key).second) {
             const std::string k = key;
@@ -8045,6 +8126,7 @@ struct GsShaderCacheEntry {
     uint32_t max_vertices = 0;
     uint32_t num_varyings = 0;
     uint32_t gs_local_size[3] = {64, 1, 1};
+    bool writes_layer = false;
     bool valid = false;
 };
 
@@ -8061,6 +8143,7 @@ struct GsPipelineState {
     uint32_t max_vertices = 0;
     uint32_t num_varyings = 0;
     uint32_t gs_local_size[3] = {64, 1, 1};
+    bool writes_layer = false;
 };
 
 static std::unordered_map<uint64_t, GsShaderCacheEntry>& s_gs_shaders =
@@ -8125,6 +8208,7 @@ const GsPipelineState* GetGsPipelines(Shader* es, Shader* gs, Shader* ps,
             entry.output_primitive = gset.output_primitive;
             entry.max_vertices = gset.max_vertices;
             entry.num_varyings = gset.num_varyings;
+            entry.writes_layer = gset.writes_layer;
             entry.gs_local_size[0] = std::max(1u, gset.gs_local_size[0]);
             entry.gs_local_size[1] = std::max(1u, gset.gs_local_size[1]);
             entry.gs_local_size[2] = std::max(1u, gset.gs_local_size[2]);
@@ -8194,6 +8278,11 @@ const GsPipelineState* GetGsPipelines(Shader* es, Shader* gs, Shader* ps,
         d.depthAttachmentPixelFormat = (MTLPixelFormat)depth_fmt;
         if (HasStencil((MTLPixelFormat)depth_fmt)) d.stencilAttachmentPixelFormat = (MTLPixelFormat)depth_fmt;
     }
+    // Metal wants the topology of a pipeline that picks the render target layer
+    if (gsh.writes_layer) {
+        d.inputPrimitiveTopology = gsh.output_primitive == GCN_GS_OUTPUT_LINE_STRIP ? MTLPrimitiveTopologyClassLine
+                                                                                    : MTLPrimitiveTopologyClassTriangle;
+    }
     d.rasterSampleCount = samples;
     d.alphaToCoverageEnabled = alpha_to_cov && !rs.raster.rasterizer_discard && ps != nullptr;
     d.rasterizationEnabled = !rs.raster.rasterizer_discard;
@@ -8224,6 +8313,7 @@ const GsPipelineState* GetGsPipelines(Shader* es, Shader* gs, Shader* ps,
     out.output_primitive = gsh.output_primitive;
     out.max_vertices = gsh.max_vertices;
     out.num_varyings = gsh.num_varyings;
+    out.writes_layer = gsh.writes_layer;
     out.gs_local_size[0] = gsh.gs_local_size[0];
     out.gs_local_size[1] = gsh.gs_local_size[1];
     out.gs_local_size[2] = gsh.gs_local_size[2];
@@ -8655,6 +8745,79 @@ void TakeQuadOverflows() {
     for (const uint32_t n = need[1]; taken != n; ++taken) NoteSkip(SkipReason::QuadIndices);
 }
 
+// The captured vertices of one RectList draw at most, direct or indirect.
+constexpr uint64_t kRectCaptureBytes = 64ull << 20;
+// Non-indexed indirect RectList draws go to the GPU path when its kernel exists. Any thread.
+bool RectIndirectAvailable() {
+    return S.rect_prep_pso && BackendHas(kGnmCapCompute) && !g_indirect_kernels_off.load(std::memory_order_relaxed);
+}
+
+// Indirect RectList draws whose captured vertices exceeded kRectCaptureBytes since the last call:
+// counted as skipped (they drew nothing), as the direct path skips them. Encoder thread.
+void TakeRectOverflows() {
+    if (!S.rect_overflow) return;
+    static uint32_t taken = 0; // encoder thread only
+    for (const uint32_t n = *(const volatile uint32_t*)S.rect_overflow.contents; taken != n; ++taken) {
+        RLog("rect-size", "indirect RectList skipped: its captured vertices exceed %llu MiB",
+             (unsigned long long)(kRectCaptureBytes >> 20));
+        NoteSkip(SkipReason::RectSize);
+    }
+}
+
+// Encodes the preparation of the non-indexed indirect RectList draw `a` (rect_list_prep, behind the
+// work that wrote its record) and fills *out. All these draws capture into one buffer as large as
+// the largest draw allowed, so no record can find it too small where the direct path would draw;
+// ps4gnm_rect::Encode orders them within a pass, hazard tracking (Metal 3) and the encoder barriers
+// (Metal 4) between passes. Ends the open render pass. False: nothing encoded. Encoder thread.
+bool EncodeRectListIndirect(const DrawArgs& a, const Shader::RectList& rect, uint32_t vertex_offset,
+                            uint32_t instance_offset, ps4gnm_rect::Buffers* out) {
+    id<MTLBuffer> rec = nil, abuf = nil;
+    uint64_t rec_off = 0;
+    size_t aoff = 0;
+    void* p;
+    if (!GuestBuffer(a.indirect_addr, 16, GuestAccess::Read, &rec, &rec_off) || (rec_off & 3)) return false;
+    if (!S.rect_capture) {
+        S.rect_capture = [S.dev newBufferWithLength:kRectCaptureBytes options:MTLResourceStorageModePrivate];
+        S.rect_overflow = [S.dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
+        if (!S.rect_capture || !S.rect_overflow) {
+            S.rect_capture = S.rect_overflow = nil;
+            return false;
+        }
+        memset(S.rect_overflow.contents, 0, 4);
+        S.be->MakeResident(S.rect_capture, GnmResidencyClass::Builtin); // kept for the process lifetime
+        S.be->MakeResident(S.rect_overflow, GnmResidencyClass::Builtin);
+    }
+    TakeRectOverflows();
+    if (!S.arena.Alloc(S.dev, sizeof(ps4gnm_rect::IndirectRecord), 16, &abuf, &aoff, &p)) return false;
+    const ps4gnm_rect::IndirectParams params = {
+        (a.base_vertex_ud >= 0 ? 1u : 0u) | (a.start_instance_ud >= 0 ? 2u : 0u), vertex_offset, instance_offset,
+        (uint32_t)(kRectCaptureBytes / rect.vertex_stride)};
+    ComputeEncoder();
+    S.be->Barrier(kGnmStageDispatch, kGnmStageDispatch, kGnmScopeBuffers); // after the dispatches that wrote the record
+    S.be->SetComputePipeline(S.rect_prep_pso);
+    S.be->BindBuffer(GnmStage::Compute, 0, rec, rec_off);
+    S.be->BindBuffer(GnmStage::Compute, 1, abuf, aoff);
+    S.be->BindBuffer(GnmStage::Compute, 2, S.rect_overflow, 0);
+    S.be->BindBytes(GnmStage::Compute, 3, &params, sizeof(params));
+    S.be->DispatchThreads(MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+    g_cstate.Reset(S.be->EncoderSerial()); // state set behind the dispatches' back
+    S.be->EndEncoder();
+    S.pass = PassKey{};
+    for (auto& t : S.pass_hold) t = nil;
+    out->vertices = S.rect_capture;
+    out->vertices_off = 0;
+    out->params = abuf;
+    out->params_off = aoff + offsetof(ps4gnm_rect::IndirectRecord, params);
+    out->slots = out->params; // not read (sequential), but the shader declares it
+    out->slots_off = out->params_off;
+    out->args = abuf;
+    out->args_off = aoff;
+    out->capture_slot = rect.capture_slot;
+    out->params_slot = rect.params_slot;
+    LogWork("rect-prep");
+    return true;
+}
+
 // The shared pattern covering at least `quads` quads (up to kQuadPatternMaxQuads). Encoder thread.
 bool QuadPattern(uint32_t quads) {
     quads = std::min(std::max(quads, kQuadPatternFirstQuads), kQuadPatternMaxQuads);
@@ -8992,18 +9155,11 @@ void NoteClearedColor(const ColorTarget& c, id<MTLTexture> t, uint64_t seq) {
     S.tex->NoteExactWrite(c.address, t, lo, lo + c.slice_bytes, seq);
 }
 
-void EliminateFastClear(const RenderState& rs) {
-    FlushPendingTess();
-    const ColorTarget& c = rs.color[0];
-    if (!c.bound || !c.fast_clear) return;
-    RegisterMeta(c.cmask_address);
-    uint64_t clear_seq = 0;
-    const uint32_t cmask_slice = std::min<uint32_t>(c.base_slice, 63);
-    const uint64_t cmask_sb = CmaskSliceBytesOf(c);
-    if (!TakeMetaCleared(c.cmask_address, &clear_seq, cmask_slice, cmask_sb)) return;
+// The texture of a color target that is about to be cleared outside a draw.
+id<MTLTexture> ColorTextureForClear(const ColorTarget& c) {
     id<MTLTexture> grown_from = nil;
     id<MTLTexture> t = S.tex->GetColorTarget(c, true, true, false, &grown_from);
-    if (!t) return;
+    if (!t) return nil;
     if (grown_from && BackendHas(kGnmCapCopies, "copy of a grown color array's slices")) {
         EndEncoders();
         EnsureCmd();
@@ -9014,6 +9170,78 @@ void EliminateFastClear(const RenderState& rs) {
         S.be->EndEncoder();
     }
     RefreshGuestNewer(c.address, t, true); // the clear of a slice keeps the rest
+    return t;
+}
+
+// A fill of a color target's DCC memory with a clear code is a fast clear of the target. The code
+// says the color, and such a target may be sampled without ever being drawn to again, so the clear
+// is encoded where the fill is. False: not such a fill.
+bool ClearByDccFill(uint64_t addr, uint64_t size, uint32_t code) {
+    auto it = S.dcc.find(addr);
+    if (it == S.dcc.end()) {
+        // The memory may be the DCC of a target not drawn to yet: its T# will tell (ClearUndrawnDcc)
+        MTLClearColor color;
+        if (!ps4gnm_clear::DccClearColorFor(MTLPixelFormatInvalid, code, 0, 0, &color)) S.dcc_fills.erase(addr);
+        else S.dcc_fills[addr] = {size, code};
+        return false;
+    }
+    if (!S.tex) return false;
+    const ColorTarget c = it->second;
+    const uint64_t dcc_slice = c.slice_bytes / 256; // one DCC byte per 256 bytes of color
+    if (!dcc_slice || size < dcc_slice) return false;
+    ClearReq clr;
+    if (!ps4gnm_clear::DccClearColorFor((MTLPixelFormat)c.mtl_format, code, c.clear_word0, c.clear_word1,
+                                        &clr.color_value[0]))
+        return false;
+    FlushPendingTess();
+    FlushDeferredHleCopies();
+    id<MTLTexture> t = ColorTextureForClear(c);
+    if (!t) return false;
+    clr.color[0] = true;
+    // the fill starts at the DCC base: it covers the array from its first slice
+    const uint32_t slices = t.textureType == MTLTextureType2DArray
+                                ? (uint32_t)std::min<uint64_t>(size / dcc_slice, t.arrayLength)
+                                : 1u;
+    for (uint32_t sl = 0; sl < slices; ++sl) {
+        PassKey k;
+        k.color[0] = t;
+        k.color_slice[0] = sl;
+        id<MTLTexture> hold[9] = {t};
+        if (!BeginPass(k, clr, hold, false)) return false;
+        EndEncoders();
+    }
+    if (c.base_slice < slices) NoteClearedColor(c, t, S.committed_seq + 1);
+    S.pending = true;
+    LogWork("dcc-fast-clear");
+    return true;
+}
+
+// A sampled image with DCC that was filled with a clear code before anything was drawn to the
+// surface: its memory holds no pixels, the GPU reads the clear color. The target is made and cleared
+// here; from then on its fills are seen as they come (ClearByDccFill).
+void ClearUndrawnDcc(const ImageDesc& img) {
+    if (S.dcc_fills.empty() || !(img.raw[6] >> 21 & 1)) return;
+    auto it = S.dcc_fills.find((uint64_t)img.raw[7] << 8);
+    ColorTarget c;
+    if (it == S.dcc_fills.end() || S.tex->OverlapsGpuTexture(img.address, 1) || !DccTargetOfImage(img, &c)) return;
+    const auto fill = it->second;
+    const uint64_t addr = it->first;
+    S.dcc_fills.erase(it);
+    RegisterDcc(c);
+    ClearByDccFill(addr, fill.size, fill.code);
+}
+
+void EliminateFastClear(const RenderState& rs) {
+    FlushPendingTess();
+    const ColorTarget& c = rs.color[0];
+    if (!c.bound || !c.fast_clear) return;
+    RegisterMeta(c.cmask_address);
+    uint64_t clear_seq = 0;
+    const uint32_t cmask_slice = std::min<uint32_t>(c.base_slice, 63);
+    const uint64_t cmask_sb = CmaskSliceBytesOf(c);
+    if (!TakeMetaCleared(c.cmask_address, &clear_seq, cmask_slice, cmask_sb)) return;
+    id<MTLTexture> t = ColorTextureForClear(c);
+    if (!t) return;
     ClearReq clr;
     if (!ClearColorFor(t.pixelFormat, c.clear_word0, c.clear_word1, &clr.color_value[0])) {
         RLog("clear-fmt", "fast clear: unsupported format %lu", (unsigned long)t.pixelFormat);
@@ -9389,6 +9617,33 @@ void AliasCopy(void*, id<MTLTexture> src, id<MTLTexture> dst, MTLSize size) {
     S.be->EndEncoder();
 }
 
+// A layered color target sampled as a volume (TextureCache::PrepareVolume): after the encoded writes
+// of its layers, like PreserveTexture.
+void LayersToVolume(void*, id<MTLTexture> src, id<MTLTexture> dst) {
+    RequireMainTarget("volume copy");
+    EndEncoders();
+    EnsureCmd();
+    S.be->BeginCopies();
+    for (uint32_t z = 0; z < dst.depth; ++z)
+        S.be->CopyTextureRegion(src, z, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(dst.width, dst.height, 1), dst, 0, 0,
+                                MTLOriginMake(0, 0, z));
+    S.be->EndEncoder();
+    S.pending = true;
+}
+
+// A volume drawn to layer by layer (TextureCache::VolumeToLayersLocked), after its encoded stores.
+void VolumeToLayers(void*, id<MTLTexture> src, id<MTLTexture> dst, uint32_t layers) {
+    RequireMainTarget("volume layer copy");
+    EndEncoders();
+    EnsureCmd();
+    S.be->BeginCopies();
+    for (uint32_t z = 0; z < layers; ++z)
+        S.be->CopyTextureRegion(src, 0, 0, MTLOriginMake(0, 0, z), MTLSizeMake(dst.width, dst.height, 1), dst, z, 0,
+                                MTLOriginMake(0, 0, 0));
+    S.be->EndEncoder();
+    S.pending = true;
+}
+
 // Lazy usage upgrades replace the producer's texture. Copy after its encoded writes on Main,
 // rather than on Upload (which executes before all of the open Main command buffer).
 // Called with the cache lock held, so this must not perform texture-cache lookups.
@@ -9523,7 +9778,7 @@ bool Init(GuestContext* ctx) {
                                                                                   QOS_CLASS_USER_INTERACTIVE, 0))];
         S.tex = new TextureCache(S.dev, S.be->SideQueue(), proc->mem_base, proc->mem_size);
         S.tex->SetHooks(TextureCache::TextureHooks{nullptr, ResidentTexture, ReleasedTexture});
-        S.tex->SetGpuCopyHook(TextureCache::GpuCopyHook{nullptr, AliasCopy, PreserveTexture});
+        S.tex->SetGpuCopyHook(TextureCache::GpuCopyHook{nullptr, AliasCopy, PreserveTexture, LayersToVolume, VolumeToLayers});
         if (ps4_metal_screen_get_device()) { // not under the replay: it never presents
             ps4_metal_screen_set_texture_hooks(ScreenTextureCreated, ScreenTextureReleased, nullptr);
             // the performance overlay names the backend
@@ -9596,6 +9851,7 @@ bool Init(GuestContext* ctx) {
             S.depth2color_pso = util.depth2color;
             S.detile_pso = util.detile;
             S.quad_prep_pso = util.quad_prep;
+            S.rect_prep_pso = util.rect_prep;
             S.quad_indices_pso = util.quad_indices;
             S.args_patch_pso = util.args_patch;
             S.mip_copy_pso = util.mip_copy;
@@ -9690,6 +9946,7 @@ bool GpuDmaImpl(bool src_gds, bool src_fill, uint64_t src, uint32_t fill_value, 
     } else if (!GuestBuffer(src, n, GuestAccess::Read, &sb, &soff)) {
         return false;
     }
+    if (src_fill && !dst_gds) ClearByDccFill(dst, n, fill_value);
     // a compute ring's DMA goes where its work goes (asynchronous compute)
     if (g_async_compute && queue == kQueueCompute) {
         const AsyncJoin why = S.async.compute_joined ? (AsyncJoin)S.async.joined_reason
@@ -10505,8 +10762,8 @@ void NotifyGuestWriteImpl(uint64_t addr, uint64_t size, bool is_fill, uint32_t f
     }
     // a CP DMA done on the CPU is GPU work writing exactly these bytes, as on the GPU path (GpuDmaImpl)
     if (cp_dma && S.tex) S.tex->NoteBufferWrite(addr, size, ++S.write_epoch);
-    (void)fill_value;
     if (is_fill) {
+        ClearByDccFill(addr, size, fill_value);
         auto it = S.meta.find(addr);
         if (it != S.meta.end()) {
             FlushPendingTess();
@@ -10968,7 +11225,7 @@ bool Draw(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
         gcn_stage_from_regs(regs, 0x10000, GCN_HW_VS, &vs_addr, vs_ud);
         gcn_stage_from_regs(regs, 0x10000, GCN_HW_PS, &ps_addr, ps_ud);
         DrainAsyncCompiles();
-        Shader* vs = GetShader(GCN_HW_VS, GCN_SW_VERTEX, vs_rt, vs_addr, vs_ud, true);
+        Shader* vs = GetDrawShader(GCN_HW_VS, GCN_SW_VERTEX, vs_rt, vs_addr, vs_ud, rs.depth.bound);
         if (vs && !vs->fn && ShaderCompiling(vs)) { // still compiling in the background
             NoteDrawPendingCompile();
             g_hitch.pending_draws++;
@@ -10999,8 +11256,9 @@ bool Draw(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
                 return false;
             }
         }
-        if (rs.raster.prim == PrimitiveType::RectList && !indirect) {
+        if (rs.raster.prim == PrimitiveType::RectList && (!indirect || (!args.indexed && RectIndirectAvailable()))) {
             bool pending = false;
+            while (!RectListShaders(vs, &pending) && pending && !rs.depth.bound) usleep(500); // GetDrawShader
             if (!RectListShaders(vs, &pending)) {
                 if (pending) {
                     NoteDrawPendingCompile();
@@ -11024,7 +11282,7 @@ bool Draw(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
                 for (int k = 0; k < 4; ++k) ps_rt.fs.color_buffers[i].swizzle[k] = (uint8_t)ex[k];
             }
             DropUnboundZExport(ps_rt, rs);
-            ps = GetShader(GCN_HW_PS, GCN_SW_FRAGMENT, ps_rt, ps_addr, ps_ud, true);
+            ps = GetDrawShader(GCN_HW_PS, GCN_SW_FRAGMENT, ps_rt, ps_addr, ps_ud, rs.depth.bound);
             if (ps && !ps->fn && ShaderCompiling(ps)) { // still compiling in the background
                 NoteDrawPendingCompile();
                 g_hitch.pending_draws++;
@@ -11044,8 +11302,10 @@ bool Draw(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
             // need the CPU's conversion of a known count.
             const uint64_t isz = args.index_type == 1 ? 4 : 2;
             const bool quads = rs.raster.prim == PrimitiveType::QuadList;
+            // non-indexed RectLists too (EncodeRectListIndirect)
+            const bool rects = rs.raster.prim == PrimitiveType::RectList && !args.indexed;
             IndirectFallback why = IndirectFallback::Count;
-            if (rs.raster.needs_emulation && (!quads || !QuadIndirectAvailable()))
+            if (rs.raster.needs_emulation && !(quads && QuadIndirectAvailable()) && !(rects && RectIndirectAvailable()))
                 why = IndirectFallback::Emulation;
             else if (!GuestRangeOk(args.indirect_addr, args.indexed ? 20 : 16) || (args.indirect_addr & 3))
                 why = IndirectFallback::Range;
@@ -11485,6 +11745,7 @@ void EncodeTessDraw(DrawRec& r) {
         if (!c.enabled || !(mrt_mask & (1u << i))) continue;
         if (!c.mtl_format) continue;
         if (c.fast_clear || c.compression) RegisterMeta(c.cmask_address);
+        RegisterDcc(c);
         const bool pending_write = c.num_samples == 1 && S.detile_pso != nil &&
                                    BackendHas(kGnmCapCompute | kGnmCapCopies) &&
                                    OverlapsPendingWrite(c.address, std::max<uint64_t>(c.slice_bytes, 1));
@@ -12005,6 +12266,7 @@ void EncodeGsDraw(DrawRec& r) {
         if (!c.enabled || !(mrt_mask & (1u << i))) continue;
         if (!c.mtl_format) continue;
         if (c.fast_clear || c.compression) RegisterMeta(c.cmask_address);
+        RegisterDcc(c);
         const bool pending_write = c.num_samples == 1 && S.detile_pso != nil &&
                                    BackendHas(kGnmCapCompute | kGnmCapCopies) &&
                                    OverlapsPendingWrite(c.address, std::max<uint64_t>(c.slice_bytes, 1));
@@ -12473,6 +12735,12 @@ void EncodeGsDraw(DrawRec& r) {
     }
 
     // ---- Step 2: Render Pass (Pass-Through VS + PS)
+    key.layered = gpipe->writes_layer;
+    if (key.layered && key.color[0]) {
+        RLog("gs-layered", "layered draw into 0x%llx: %lux%lu, %lu layers",
+             (unsigned long long)key.color_addr[0], (unsigned long)key.color[0].width,
+             (unsigned long)key.color[0].height, (unsigned long)key.color[0].arrayLength);
+    }
     if (S.be->OpenEncoder() == GnmEncoder::Render) {
         key.has_hazard = HasPassAttachmentHazard(S.pass, es, r.ls_es_flat, ps, r.ps_flat);
     }
@@ -12598,7 +12866,8 @@ void ApplyPassLookahead(const DrawRec& cur, PassKey& key, __strong id<MTLTexture
         if (job.kind == encq::JobKind::PassTransparent) continue;
         const DrawRec* nx = job.draw;
         if (job.kind != encq::JobKind::Draw || !nx || nx->stage_mode != 0 ||
-            (nx->args.indirect_addr && nx->rs.raster.prim == PrimitiveType::QuadList)) {
+            (nx->args.indirect_addr && (nx->rs.raster.prim == PrimitiveType::QuadList ||
+                                        nx->rs.raster.prim == PrimitiveType::RectList))) {
             g_pass_splits.la_stop_nondraw++;
             break;
         }
@@ -12836,6 +13105,7 @@ void DrawEncode(DrawRec& r) {
                 continue;
             }
             if (c.fast_clear || c.compression) RegisterMeta(c.cmask_address);
+            RegisterDcc(c);
             const bool pending_write = c.num_samples == 1 && S.detile_pso != nil &&
                                        BackendHas(kGnmCapCompute | kGnmCapCopies) &&
                                        OverlapsPendingWrite(c.address, std::max<uint64_t>(c.slice_bytes, 1));
@@ -13125,7 +13395,7 @@ void DrawEncode(DrawRec& r) {
         // RectList (ps4_gnm_rectlist.h): the VS's capture variant with the draw's vertex inputs
         // and no rasterization, then the expansion VS with the PS and the draw's state.
         const Shader::RectList* rect =
-            rs.raster.prim == PrimitiveType::RectList && !indirect ? vs->rect : nullptr;
+            rs.raster.prim == PrimitiveType::RectList && !(indirect && args.indexed) ? vs->rect : nullptr;
         id<MTLRenderPipelineState> rect_capture = nil;
         if (rect) {
             RenderState crs = rs;
@@ -13167,6 +13437,31 @@ void DrawEncode(DrawRec& r) {
                 instance_offset = vs_ud[vs->info.instance_offset_sgpr];
         }
 
+        // ---- hazards
+        // Before anything of the draw takes arena memory: what may commit here (a drain, a capture)
+        // gives that memory to the committed command buffer, and it is recycled under the draw. An
+        // indirect draw would then run with arbitrary counts and hang the GPU.
+        std::vector<uint32_t>& vs_flat = r.vs_flat;
+        std::vector<uint32_t>& ps_flat = r.ps_flat;
+        for (int i = 0; i < 8; ++i)
+            if (key.color[i]) {
+                const bool written_by_r =
+                    rs.color[i].enabled && (mrt_mask & (1u << i)) && rs.color[i].mtl_format &&
+                    key.color_addr[i] == rs.color[i].address;
+                RefreshGuestNewer(key.color_addr[i], key.color[i], written_by_r);
+            }
+        if (cap::g_pass) cap::NoteTargets(key, rs, clr.depth, clr.stencil);
+        // the textures the draw samples. PS4_GNM_MTL4_ONLY_CLEARS skips them: the draw is skipped, and
+        // the depth companions are renderer textures the Metal 4 backend does not keep resident yet.
+        // Their shared bookkeeping (GmApplyInvalidations, RefreshGuestNewer of sampled surfaces) is
+        // not lost: the next site that calls it does it (e.g. the render-target refresh above).
+        if (!g_only_clears) {
+            ResolveTextureHazards(vs, vs_flat);
+            if (ps) ResolveTextureHazards(ps, ps_flat);
+            PrepareDepthCompanions(vs, vs_flat);
+            if (ps) PrepareDepthCompanions(ps, ps_flat);
+        }
+        const uint64_t arena_taken = S.arena.taken; // of the argument, index and capture memory below
         // ---- index data / primitive emulation
         MTLPrimitiveType prim = (MTLPrimitiveType)rs.raster.mtl_primitive;
         id<MTLBuffer> ib = nil;
@@ -13177,7 +13472,13 @@ void DrawEncode(DrawRec& r) {
         bool indexed = args.indexed;
         id<MTLBuffer> arg_buf = nil;
         uint64_t arg_off = 0;
-        if (indirect && rs.raster.prim == PrimitiveType::QuadList) {
+        ps4gnm_rect::Buffers rect_bufs{};
+        if (indirect && rect) {
+            if (!EncodeRectListIndirect(args, *rect, vertex_offset, instance_offset, &rect_bufs)) {
+                NoteSkip(SkipReason::IndirectArgs);
+                return;
+            }
+        } else if (indirect && rs.raster.prim == PrimitiveType::QuadList) {
             if (!EncodeQuadListIndirect(args, vertex_offset, instance_offset, &ib, &ib_off, &ib_len, &arg_buf, &arg_off)) {
                 NoteSkip(SkipReason::IndirectArgs);
                 return;
@@ -13248,9 +13549,8 @@ void DrawEncode(DrawRec& r) {
             ib_len = bytes;
         }
         const uint32_t inst = std::max(1u, args.num_instances);
-        ps4gnm_rect::Buffers rect_bufs{};
         uint32_t rect_vertices = 0; // the vertices of the complete rectangles
-        if (rect) {
+        if (rect && !indirect) {
             // capture index of every vertex, and room for every captured vertex
             // The VGT assembles a rectangle from every 3 vertices and drops an incomplete last one
             // (Driveclub draws its fullscreen rectangle with 4).
@@ -13272,14 +13572,15 @@ void DrawEncode(DrawRec& r) {
             void* vp_;
             size_t soff, poff, voff;
             if (!S.arena.Alloc(S.dev, (size_t)n * 4, 16, &rect_bufs.slots, &soff, &sp) ||
-                !S.arena.Alloc(S.dev, 4, 16, &rect_bufs.params, &poff, &pp)) {
+                !S.arena.Alloc(S.dev, 8, 16, &rect_bufs.params, &poff, &pp)) {
                 NoteSkip(SkipReason::Arena);
                 return;
             }
             const uint32_t per_instance = ps4gnm_rect::BuildSlots(src, args.index_type == 1, n, (uint32_t*)sp);
-            *(uint32_t*)pp = per_instance;
+            ((uint32_t*)pp)[0] = per_instance;
+            ((uint32_t*)pp)[1] = 0; // the expansion reads the slots
             const uint64_t bytes = (uint64_t)per_instance * inst * rect->vertex_stride;
-            if (bytes > (64u << 20)) {
+            if (bytes > kRectCaptureBytes) {
                 RLog("rect-size", "%s: RectList of %u vertices x %u instances needs %llu bytes; skipped", args.name, n,
                      inst, (unsigned long long)bytes);
                 NoteSkip(SkipReason::RectSize);
@@ -13298,27 +13599,6 @@ void DrawEncode(DrawRec& r) {
             rect_bufs.params_slot = rect->params_slot;
         }
 
-        // ---- encode
-        std::vector<uint32_t>& vs_flat = r.vs_flat;
-        std::vector<uint32_t>& ps_flat = r.ps_flat;
-        for (int i = 0; i < 8; ++i)
-            if (key.color[i]) {
-                const bool written_by_r =
-                    rs.color[i].enabled && (mrt_mask & (1u << i)) && rs.color[i].mtl_format &&
-                    key.color_addr[i] == rs.color[i].address;
-                RefreshGuestNewer(key.color_addr[i], key.color[i], written_by_r);
-            }
-        if (cap::g_pass) cap::NoteTargets(key, rs, clr.depth, clr.stencil);
-        // the textures the draw samples. PS4_GNM_MTL4_ONLY_CLEARS skips them: the draw is skipped, and
-        // the depth companions are renderer textures the Metal 4 backend does not keep resident yet.
-        // Their shared bookkeeping (GmApplyInvalidations, RefreshGuestNewer of sampled surfaces) is
-        // not lost: the next site that calls it does it (e.g. the render-target refresh above).
-        if (!g_only_clears) {
-            ResolveTextureHazards(vs, vs_flat);
-            if (ps) ResolveTextureHazards(ps, ps_flat);
-            PrepareDepthCompanions(vs, vs_flat);
-            if (ps) PrepareDepthCompanions(ps, ps_flat);
-        }
         if (S.be->OpenEncoder() == GnmEncoder::Render) {
             key.has_hazard = HasPassAttachmentHazard(S.pass, vs, vs_flat, ps, ps_flat);
         }
@@ -13458,6 +13738,12 @@ void DrawEncode(DrawRec& r) {
             NoteSkip(SkipReason::Reencode);
             return;
         }
+        // With recycled argument memory an indirect draw would run with arbitrary counts (a GPU hang).
+        if (S.arena.taken != arena_taken) {
+            RLog("arena-taken", "%s: a commit took the draw's upload memory; skipped this draw", args.name);
+            NoteSkip(SkipReason::Reencode);
+            return;
+        }
         for (size_t i = 0; i < vbufs.size(); ++i) vb.Buffer(vbufs[i].first, vbufs[i].second, vattrs[i].buffer);
 
         OcclBeforeDraw(regs[0xA001]); // the draw's visibility mode (an open occlusion query counts it)
@@ -13467,7 +13753,7 @@ void DrawEncode(DrawRec& r) {
         d.index_buffer = ib;
         d.index_offset = ib_off;
         d.index_length = ib_len;
-        if (indirect) {
+        if (indirect && !rect) {
             d.kind = indexed ? GnmDrawKind::IndexedIndirect : GnmDrawKind::Indirect;
             d.indirect_buffer = arg_buf;
             d.indirect_offset = arg_off;
@@ -13696,7 +13982,7 @@ bool EncodeCs(DispatchRec& r, id<MTLComputePipelineState> pso, MTLSize tg, id<MT
     BindCtx bc{&regs, r.indirect_addr ? 1024u : r.dim_x * r.dim_y * r.dim_z};
     Binder b{.stage = Stage::Compute, .raw = forced, .serial = serial, .textures_out = tex_out, .textures_in = tex_in};
     std::string why;
-    if (!forced) S.storage_bound.clear();
+    if (!forced) S.storage_bound.clear(), S.linear_stores.clear();
     S.buffer_stores.clear();
     if (cap::g_pass) cap::ForgetBindings(Stage::Compute);
     if (!BindStage(r.cs, r.ud, r.flat, b, bc, push, &why)) {
@@ -14692,21 +14978,32 @@ void DispatchEncode(DispatchRec*& rp) {
                 }
             }
         }
-        {
-            bool reads_meta = false;
-            uint64_t meta_written = 0, meta_bytes = 0;
+        // A compute fill of DCC memory: one written buffer there and one constant buffer with the value.
+        if (!indirect_addr) {
+            int n_guest = 0;
+            gcn_buffer_desc value{}, fill{};
             for (uint32_t i = 0; i < cs->bufs.size(); ++i) {
                 if (cs->bufs[i].type != GCN_BUFFER_GUEST) continue;
                 uint32_t v[4];
                 gcn_buffer_desc bd{};
+                n_guest++;
                 if (!gcn_shader_fetch_buffer_sharp(cs->sh, i, flat.data(), cs->code_addr, v)) continue;
                 gcn_decode_buffer(v, &bd);
-                if (!S.meta.count(bd.base_address)) continue;
-                if (cs->bufs[i].is_written) meta_written = bd.base_address, meta_bytes = bd.size_bytes;
-                // A read-modify-write of the metadata (e.g. marking HTILE tiles expanded before the
-                // depth is sampled) is not a fast clear.
-                if (!cs->bufs[i].is_written || cs->bufs[i].is_read) reads_meta = true;
+                if (cs->bufs[i].is_written && !cs->bufs[i].is_read) fill = bd;
+                else if (!cs->bufs[i].is_written) value = bd;
             }
+            if (n_guest == 2 && fill.base_address && cs->imgs.empty() && value.base_address && value.size_bytes >= 4 &&
+                value.size_bytes <= 16 && GuestRangeOk(value.base_address, 4)) {
+                uint32_t code;
+                memcpy(&code, S.ctx->mem_base + value.base_address, 4);
+                if (async_route && S.dcc.count(fill.base_address)) ComputeOnMain(AsyncJoin::Preparation); // the clear is Main's
+                // The fill itself runs too: the target may be gone and its DCC memory reused for a buffer.
+                if (ClearByDccFill(fill.base_address, fill.size_bytes, code) && ShouldTrace())
+                    fprintf(stderr, "[gnm-trace] %s CS 0x%llx: DCC clear 0x%llx code 0x%08x\n", queue,
+                            (unsigned long long)addr, (unsigned long long)fill.base_address, code);
+            }
+        }
+        {
             // Surface copies through buffers (shadPS4 Rasterizer::IsComputeImageCopy): one read and
             // one written buffer of the same size, the source being a GPU-owned surface.
             {
@@ -14750,12 +15047,12 @@ void DispatchEncode(DispatchRec*& rp) {
                         // remember the stencil plane of the copied depth so its copy is skipped too
                         return;
                     }
-                    if (S.stencil_to_z.count(rd.base_address) || S.meta.count(rd.base_address)) {
-                        // stencil plane (copied with its depth texture) or HTILE/CMASK metadata
-                        if (S.meta.count(rd.base_address)) S.meta.emplace(wr.base_address, MetaState{});
-                        cap::SetSkipped("stencil / metadata copy (skipped by the renderer)");
+                    // a copy of HTILE/CMASK metadata, or of what reuses its memory: it runs
+                    if (S.meta.count(rd.base_address)) S.meta.emplace(wr.base_address, MetaState{});
+                    if (S.stencil_to_z.count(rd.base_address)) { // copied with its depth texture
+                        cap::SetSkipped("stencil copy (skipped by the renderer)");
                         if (ShouldTrace())
-                            fprintf(stderr, "[gnm-trace] %s CS 0x%llx: stencil/meta copy 0x%llx -> 0x%llx skipped\n",
+                            fprintf(stderr, "[gnm-trace] %s CS 0x%llx: stencil copy 0x%llx -> 0x%llx skipped\n",
                                     queue, (unsigned long long)addr, (unsigned long long)rd.base_address,
                                     (unsigned long long)wr.base_address);
                         return;
@@ -14798,13 +15095,6 @@ void DispatchEncode(DispatchRec*& rp) {
                         }
                     }
                 }
-            }
-            if (meta_written && !reads_meta) {
-                cap::SetSkipped("CMASK/HTILE clear by a compute shader (tracked, not run)");
-                ArmMetaClear(S.meta[meta_written], meta_bytes, S.committed_seq + 1);
-                if (ShouldTrace()) fprintf(stderr, "[gnm-trace] %s CS 0x%llx: meta clear of 0x%llx\n", queue,
-                                           (unsigned long long)addr, (unsigned long long)meta_written);
-                return;
             }
         }
 
@@ -14867,6 +15157,7 @@ void DispatchEncode(DispatchRec*& rp) {
         wr.gm = cs->info.uses_guest_memory ? (ticket ? 2 : 1) : 0;
         wr.ticket = ticket;
         LogWork(wr);
+        if (!S.linear_stores.empty()) WriteLinearStores();
         if (!S.storage_bound.empty()) SyncStorageToDepth();
         if (ShouldTrace()) {
             fprintf(stderr, "[gnm-trace] %s dispatch CS=0x%llx groups=%ux%ux%u wg=%ux%ux%u%s\n", queue,
@@ -15021,6 +15312,7 @@ template <class Describe> void PresentStats(Describe&& describe) {
         const double now = CFAbsoluteTimeGetCurrent();
         static uint64_t fw_s0, fw_t0, fw_w0, skip0, pend0;
         TakeQuadOverflows(); // the pattern overflows of completed command buffers, in this window's skips
+        TakeRectOverflows();
         const uint64_t skip_now = S.n_skipped.load(std::memory_order_relaxed);
         const uint64_t pend_now = SkippedFor(SkipReason::PendingCompile);
         const uint64_t fw_s = FlipWaits().suspends.load(std::memory_order_relaxed);

@@ -164,4 +164,18 @@ inline bool ClearColorFor(MTLPixelFormat f, uint32_t w0, uint32_t w1, MTLClearCo
     return true;
 }
 
+// What a fill of a color target's DCC memory with `code` clears the target to (Mesa si_pipe.h
+// GFX8_DCC_CLEAR_*); false: not a clear code (e.g. 0xFFFFFFFF, uncompressed).
+// shortcut: "1" is 1.0, an integer target's DCC clear code to (0,0,0,1) would need the integer 1
+inline bool DccClearColorFor(MTLPixelFormat f, uint32_t code, uint32_t w0, uint32_t w1, MTLClearColor* out) {
+    switch (code) {
+    case 0x00000000u: *out = MTLClearColorMake(0, 0, 0, 0); return true;
+    case 0x40404040u: *out = MTLClearColorMake(0, 0, 0, 1); return true;
+    case 0x80808080u: *out = MTLClearColorMake(1, 1, 1, 0); return true;
+    case 0xC0C0C0C0u: *out = MTLClearColorMake(1, 1, 1, 1); return true;
+    case 0x20202020u: return ClearColorFor(f, w0, w1, out); // the CB clear color registers
+    }
+    return false;
+}
+
 } // namespace ps4gnm_clear

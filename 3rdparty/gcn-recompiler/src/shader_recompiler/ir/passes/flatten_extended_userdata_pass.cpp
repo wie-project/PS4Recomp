@@ -12,6 +12,7 @@
 // stores the pointer they read through, and they become reads of a guest buffer whose V# has
 // that pointer as its base.
 
+#include <cstring>
 #include <unordered_map>
 #include <boost/container/flat_map.hpp>
 #include <queue>
@@ -629,9 +630,10 @@ void ForEachSrtTableRead(std::span<const u32> program, const u32* flat,
             }
             break;
         }
-        case SrtOp::CollectIndices: {
+        case SrtOp::CollectIndices:
+        case SrtOp::CollectBoundedIndices: {
             const u32* a = &program[pc];
-            pc += 6;
+            pc += op == SrtOp::CollectIndices ? 6 : 12;
             const u32 ivs = a[0], ibyte = a[2], istride = a[3], dst = a[5];
             const u64 ibase = base_of(ivs), isize = SrtBufferBytes(&flat[ivs], a[1]);
             if (ibase != 0 && flat[dst] != ~0u && u64(ibyte) + 4 <= isize && istride) {
@@ -640,9 +642,21 @@ void ForEachSrtTableRead(std::span<const u32> program, const u32* flat,
             }
             break;
         }
-        case SrtOp::CopyIndexedDwords: {
+        case SrtOp::CollectBoundedFloatIndices: {
             const u32* a = &program[pc];
-            pc += 8;
+            pc += 12;
+            const u32 ivs = a[0], ibyte = a[2], istride = a[3], dst = a[5];
+            const u64 ibase = base_of(ivs), isize = SrtBufferBytes(&flat[ivs], a[1]);
+            if (ibase != 0 && flat[dst] != ~0u && istride && u64(ibyte) + 4 <= isize) {
+                const u64 records = (isize - ibyte - 4) / istride + 1;
+                fn(ibase + ibyte, (records - 1) * istride + 4);
+            }
+            break;
+        }
+        case SrtOp::CopyIndexedDwords:
+        case SrtOp::CopyIndexedDwordsMasked: {
+            const u32* a = &program[pc];
+            pc += op == SrtOp::CopyIndexedDwords ? 8 : 9;
             const u32 tvs = a[0], count = a[5], cmp = a[7];
             const u64 tbase = base_of(tvs), tsize = SrtBufferBytes(&flat[tvs], a[1]);
             const u64 off = u64(flat[cmp]) * 4;
@@ -651,10 +665,57 @@ void ForEachSrtTableRead(std::span<const u32> program, const u32* flat,
             }
             break;
         }
+        case SrtOp::CollectTableRuns: {
+            const u32* a = &program[pc];
+            pc += 7;
+            const u32 tvs = a[0], rem_dw = a[2], stride_dw = a[3], nd = a[4], dst = a[6];
+            const u64 tbase = base_of(tvs), tsize = SrtBufferBytes(&flat[tvs], a[1]);
+            const u64 byte0 = u64(rem_dw) * 4;
+            if (tbase != 0 && flat[dst] != ~0u && stride_dw && byte0 + 4 <= tsize) {
+                const u64 num_slots = (tsize - byte0 - 4) / (u64(stride_dw) * 4) + 1;
+                const u64 span = ((num_slots - 1) * u64(stride_dw) + nd) * 4;
+                fn(tbase + byte0, std::min<u64>(tsize - byte0, span));
+            }
+            break;
+        }
+        case SrtOp::CopyRunDwords: {
+            const u32* a = &program[pc];
+            pc += 5;
+            const u32 tvs = a[0], run_info_dw = a[2], count = a[3];
+            if (flat[run_info_dw] <= flat[run_info_dw + 1]) {
+                const u64 tbase = base_of(tvs), tsize = SrtBufferBytes(&flat[tvs], a[1]);
+                const u64 off = u64(flat[run_info_dw]) * 4;
+                if (tbase != 0 && off < tsize) {
+                    fn(tbase + off, std::min<u64>(u64(count) * 4, tsize - off));
+                }
+            }
+            break;
+        }
+        case SrtOp::F32ToU32:
+            pc += 2;
+            break;
+        case SrtOp::MergeIndices:
+            pc += 3;
+            break;
         default: // value ops without operands
             break;
         }
     }
+}
+
+static u32 ConvertF32BitsToU32(u32 bits) {
+    const u32 exponent = bits & 0x7F800000u;
+    const u32 fraction = bits & 0x007FFFFFu;
+    if (exponent == 0x7F800000u && fraction != 0) {
+        return 0;
+    }
+    if (bits & 0x80000000u) {
+        return 0;
+    }
+    if (bits >= 0x4F800000u) {
+        return ~0u;
+    }
+    return static_cast<u32>(std::bit_cast<float>(bits));
 }
 
 bool RunSrtProgram(std::span<const u32> program, const u32* user_data, u32* flat_dst,
@@ -769,13 +830,33 @@ bool RunSrtProgram(std::span<const u32> program, const u32* user_data, u32* flat
             }
             break;
         }
-        case SrtOp::CollectIndices: {
+        case SrtOp::F32ToU32: {
+            const u32 src = program[pc++];
+            const u32 dst = program[pc++];
+            flat_dst[dst] = ConvertF32BitsToU32(flat_dst[src]);
+            break;
+        }
+        case SrtOp::CollectIndices:
+        case SrtOp::CollectBoundedIndices:
+        case SrtOp::CollectBoundedFloatIndices: {
             const u32 ivs = program[pc++];
             const u32 isize_imm = program[pc++];
             const u32 ibyte = program[pc++];
             const u32 istride = program[pc++];
             const u32 max_records = program[pc++];
             const u32 dst = program[pc++];
+            u64 table_size = 0;
+            u32 table_first = 0, table_stride = 0, table_count = 0, offset_mask = ~0u;
+            if (op != SrtOp::CollectIndices) {
+                const u32 tvs = program[pc++], tsize = program[pc++];
+                table_first = program[pc++];
+                table_stride = program[pc++];
+                table_count = program[pc++];
+                offset_mask = program[pc++];
+                const u32* tv = &flat_dst[tvs];
+                const u64 tbase = u64(tv[0]) | (u64(tv[1] & 0xFFFu) << 32);
+                table_size = tbase ? SrtBufferBytes(tv, tsize) : 0;
+            }
             const u32* iv = &flat_dst[ivs];
             const u64 ibase = u64(iv[0]) | (u64(iv[1] & 0xFFFu) << 32);
             const u64 isize = ibase != 0 ? SrtBufferBytes(iv, isize_imm) : 0;
@@ -787,7 +868,18 @@ bool RunSrtProgram(std::span<const u32> program, const u32* user_data, u32* flat
                 n = ~0u;
             } else {
                 for (u64 k = 0; k < records && n <= SrtMaxTableIndices; ++k) {
-                    const u32 t = read32(ibase + ibyte + istride * k);
+                    const u32 value = read32(ibase + ibyte + istride * k);
+                    const u32 t = op == SrtOp::CollectBoundedFloatIndices
+                                      ? ConvertF32BitsToU32(value)
+                                      : value;
+                    if (op != SrtOp::CollectIndices) {
+                        const u32 first = (table_first + table_stride * t) & offset_mask;
+                        bool any_in_bounds = false;
+                        for (u32 i = 0; i < table_count; ++i) {
+                            any_in_bounds |= u64(first + i) * 4 + 4 <= table_size;
+                        }
+                        if (!any_in_bounds) continue;
+                    }
                     bool seen = false;
                     for (u32 i = 0; i < std::min(n, SrtMaxTableIndices); ++i) {
                         seen |= found[i] == t;
@@ -806,7 +898,36 @@ bool RunSrtProgram(std::span<const u32> program, const u32* user_data, u32* flat
             }
             break;
         }
-        case SrtOp::CopyIndexedDwords: {
+        case SrtOp::MergeIndices: {
+            const u32* a = &flat_dst[program[pc++]];
+            const u32* b = &flat_dst[program[pc++]];
+            u32* dst = &flat_dst[program[pc++]];
+            u32 n = std::min(a[0], SrtMaxTableIndices);
+            std::copy_n(a + 1, n, dst + 1);
+            const bool overflow = a[0] > SrtMaxTableIndices || b[0] > SrtMaxTableIndices;
+            for (u32 i = 0; !overflow && i < b[0]; ++i) {
+                if (std::find(dst + 1, dst + 1 + std::min(n, SrtMaxTableIndices), b[1 + i]) !=
+                    dst + 1 + std::min(n, SrtMaxTableIndices)) {
+                    continue;
+                }
+                if (n < SrtMaxTableIndices) {
+                    dst[1 + n] = b[1 + i];
+                }
+                ++n;
+            }
+            if (overflow) {
+                n = a[0] == ~0u || b[0] == ~0u ? ~0u : SrtMaxTableIndices + 1;
+            } else {
+                n = std::min(n, SrtMaxTableIndices + 1);
+            }
+            dst[0] = n;
+            for (u32 i = n == ~0u ? 0 : std::min(n, SrtMaxTableIndices); i < SrtMaxTableIndices; ++i) {
+                dst[1 + i] = 0;
+            }
+            break;
+        }
+        case SrtOp::CopyIndexedDwords:
+        case SrtOp::CopyIndexedDwordsMasked: {
             const u32 tvs = program[pc++];
             const u32 tsize_imm = program[pc++];
             const u32 tfirst = program[pc++];
@@ -815,7 +936,14 @@ bool RunSrtProgram(std::span<const u32> program, const u32* user_data, u32* flat
             const u32 count = program[pc++];
             const u32 dst = program[pc++];
             const u32 cmp = program[pc++];
-            const u32 first_dw = tfirst + tstride * flat_dst[idx];
+            const u32 mask = op == SrtOp::CopyIndexedDwordsMasked ? program[pc++] : ~0u;
+            const u32 index = flat_dst[idx & ~SrtIndexedUnusedIfZero];
+            if ((idx & SrtIndexedUnusedIfZero) && index == 0) {
+                flat_dst[cmp] = ~0u;
+                std::fill_n(&flat_dst[dst], count, 0u);
+                break;
+            }
+            const u32 first_dw = (tfirst + tstride * index) & mask;
             flat_dst[cmp] = first_dw;
             const u32* tv = &flat_dst[tvs];
             const u64 tbase = u64(tv[0]) | (u64(tv[1] & 0xFFFu) << 32);
@@ -824,6 +952,116 @@ bool RunSrtProgram(std::span<const u32> program, const u32* user_data, u32* flat
                 // a dword index, as the shader's ReadConstBuffer reads it
                 const u64 off = u64(first_dw + i) * 4;
                 flat_dst[dst + i] = (tbase != 0 && off + 4 <= tsize) ? read32(tbase + off) : 0u;
+            }
+            break;
+        }
+        case SrtOp::CollectTableRuns: {
+            const u32 tvs = program[pc++];
+            const u32 tsize_imm = program[pc++];
+            const u32 rem_dw = program[pc++];
+            const u32 stride_dw = program[pc++];
+            const u32 nd = program[pc++];
+            const u32 max_slots = program[pc++];
+            const u32 dst = program[pc++];
+            const u32* tv = &flat_dst[tvs];
+            const u64 tbase = u64(tv[0]) | (u64(tv[1] & 0xFFFu) << 32);
+            const u64 tsize = tbase != 0 ? SrtBufferBytes(tv, tsize_imm) : 0;
+            const u64 byte0 = u64(rem_dw) * 4;
+            const u64 num_slots =
+                (tsize >= byte0 + 4 && stride_dw) ? (tsize - byte0 - 4) / (u64(stride_dw) * 4) + 1 : 0;
+            u32 run_start[SrtMaxTableIndices]{};
+            u32 run_end[SrtMaxTableIndices]{};
+            u32 prev_dw[8]{};
+            bool in_run = false;
+            u32 n = 0;
+            if (nd == 0 || nd > 8 || num_slots > max_slots) {
+                n = ~0u;
+            } else {
+                auto record_slot = [&](u64 slot_idx, const u32 cur_dw[8], bool all_zero) {
+                    if (all_zero) {
+                        in_run = false;
+                        return;
+                    }
+                    const u32 slot_dw = rem_dw + static_cast<u32>(slot_idx) * stride_dw;
+                    if (in_run && std::memcmp(cur_dw, prev_dw, nd * sizeof(u32)) == 0) {
+                        run_end[n - 1] = slot_dw;
+                    } else {
+                        in_run = true;
+                        std::memcpy(prev_dw, cur_dw, nd * sizeof(u32));
+                        if (n < SrtMaxTableIndices) {
+                            run_start[n] = slot_dw;
+                            run_end[n] = slot_dw;
+                        }
+                        ++n;
+                    }
+                };
+                u32 chunk[64 * 8]{};
+                for (u64 k = 0; k < num_slots && n <= SrtMaxTableIndices;) {
+                    if (stride_dw == nd) {
+                        const u64 batch = std::min<u64>(64, num_slots - k);
+                        const u64 chunk_off = byte0 + k * u64(stride_dw) * 4;
+                        const u64 chunk_bytes = std::min<u64>(tsize - chunk_off, batch * u64(nd) * 4);
+                        if (chunk_bytes >= 4 && (chunk_bytes & 3) == 0) {
+                            if (observe) observe(observe_ctx, tbase + chunk_off, chunk_bytes);
+                            if (SrtRead(read, read_ctx, tbase + chunk_off, chunk, chunk_bytes)) {
+                                for (u64 b = 0; b < batch && n <= SrtMaxTableIndices; ++b, ++k) {
+                                    u32 cur_dw[8]{};
+                                    bool all_zero = true;
+                                    for (u32 i = 0; i < nd; ++i) {
+                                        const u64 dw_idx = b * nd + i;
+                                        cur_dw[i] = (dw_idx * 4 + 4 <= chunk_bytes) ? chunk[dw_idx] : 0u;
+                                        all_zero &= (cur_dw[i] == 0u);
+                                    }
+                                    record_slot(k, cur_dw, all_zero);
+                                }
+                                continue;
+                            }
+                            ok = false;
+                        }
+                    }
+                    u32 cur_dw[8]{};
+                    bool all_zero = true;
+                    for (u32 i = 0; i < nd; ++i) {
+                        const u64 off = byte0 + (k * u64(stride_dw) + i) * 4;
+                        cur_dw[i] = (off + 4 <= tsize) ? read32(tbase + off) : 0u;
+                        all_zero &= (cur_dw[i] == 0u);
+                    }
+                    record_slot(k, cur_dw, all_zero);
+                    ++k;
+                }
+            }
+            flat_dst[dst] = n;
+            for (u32 i = 0; i < SrtMaxTableIndices; ++i) {
+                if (n != ~0u && n <= SrtMaxTableIndices && i < n) {
+                    flat_dst[dst + 1 + 2 * i] = run_start[i];
+                    flat_dst[dst + 1 + 2 * i + 1] = run_end[i];
+                } else {
+                    flat_dst[dst + 1 + 2 * i] = 1u;
+                    flat_dst[dst + 1 + 2 * i + 1] = 0u;
+                }
+            }
+            break;
+        }
+        case SrtOp::CopyRunDwords: {
+            const u32 tvs = program[pc++];
+            const u32 tsize_imm = program[pc++];
+            const u32 run_info_dw = program[pc++];
+            const u32 count = program[pc++];
+            const u32 dst = program[pc++];
+            const u32 start_dw = flat_dst[run_info_dw];
+            const u32 end_dw = flat_dst[run_info_dw + 1];
+            if (start_dw <= end_dw) {
+                const u32* tv = &flat_dst[tvs];
+                const u64 tbase = u64(tv[0]) | (u64(tv[1] & 0xFFFu) << 32);
+                const u64 tsize = SrtBufferBytes(tv, tsize_imm);
+                for (u32 i = 0; i < count; ++i) {
+                    const u64 off = u64(start_dw + i) * 4;
+                    flat_dst[dst + i] = (tbase != 0 && off + 4 <= tsize) ? read32(tbase + off) : 0u;
+                }
+            } else {
+                for (u32 i = 0; i < count; ++i) {
+                    flat_dst[dst + i] = 0u;
+                }
             }
             break;
         }

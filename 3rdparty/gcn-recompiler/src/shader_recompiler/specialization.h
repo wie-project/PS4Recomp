@@ -90,7 +90,8 @@ struct SamplerSpecialization {
  * after the first compilation of a module.
  */
 struct StageSpecialization {
-    static constexpr size_t MaxStageResources = 128;
+    static constexpr size_t MaxStageResources =
+        ((NUM_BUFFERS + NUM_IMAGES + 63) / 64) * 64;
 
     const Info* info{};
     RuntimeInfo runtime_info{};
@@ -222,8 +223,8 @@ struct StageSpecialization {
         return info != nullptr;
     }
 
-    bool operator==(const StageSpecialization& other) const {
-        if (!Valid()) {
+    bool Compare(const StageSpecialization& other, bool allow_table_capacity) const {
+        if (!Valid() || !other.Valid()) {
             return false;
         }
 
@@ -247,8 +248,25 @@ struct StageSpecialization {
             return false;
         }
 
-        if (image_tables != other.image_tables) {
-            return false;
+        if (!allow_table_capacity) {
+            if (image_tables != other.image_tables) return false;
+        } else {
+            if (info->image_tables.size() != other.info->image_tables.size() ||
+                image_tables.size() != other.image_tables.size()) return false;
+            size_t bound = 0;
+            for (const auto& table : info->image_tables) {
+                if (table.kind == ImageTableKind::None) {
+                    // An unsupported table must be retranslated when any of its bounds changes.
+                    for (u32 i = 0; i < table.num_bounds; ++i, ++bound) {
+                        if (image_tables[bound] != other.image_tables[bound]) return false;
+                    }
+                } else {
+                    if (table.num_bounds != 1 ||
+                        table.bounds[0].Entries(other.info->flattened_ud_buf.data()) > table.num_entries)
+                        return false;
+                    ++bound;
+                }
+            }
         }
 
         // For VS which only generates geometry and doesn't have any inputs, its start
@@ -281,6 +299,15 @@ struct StageSpecialization {
             }
         }
         return true;
+    }
+
+    bool operator==(const StageSpecialization& other) const { return Compare(other, false); }
+
+    // A larger lowered table may serve a draw with fewer entries. Resource and sampler
+    // specializations are still compared for every slot; this deliberately rejects uncertain
+    // cases rather than assuming that padded descriptors have compatible types.
+    bool IsCompatibleWithCapacity(const StageSpecialization& other) const {
+        return Compare(other, true);
     }
 
     void Serialize(Serialization::Archive& ar) const;

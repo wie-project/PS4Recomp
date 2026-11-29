@@ -2073,6 +2073,7 @@ void DecodeColorTarget(const uint32_t* regs, uint32_t index, ColorTarget* c) {
     c->address = ((uint64_t)base << 8) | (c->linear_general ? (Bits(view, 0, 11) & 0xff) : 0);
     c->cmask_address = (uint64_t)c->regs[reg::CB_COLOR_CMASK] << 8;
     c->fmask_address = (uint64_t)c->regs[reg::CB_COLOR_FMASK] << 8;
+    c->dcc_address = (uint64_t)regs[b + reg::CB_COLOR_DCC_BASE] << 8; // past the 13 raw words
     c->clear_word0 = c->regs[reg::CB_COLOR_CLEAR_WORD0];
     c->clear_word1 = c->regs[reg::CB_COLOR_CLEAR_WORD1];
     c->bpp = NumBitsPerBlock((DataFormat)c->raw_format);
@@ -2103,6 +2104,34 @@ void DecodeColorTarget(const uint32_t* regs, uint32_t index, ColorTarget* c) {
     const PixelFormatInfo pf = GetPixelFormat(c->dfmt, c->nfmt);
     if (bgra || pf.swap_rb) vk_mask = SwapMaskRB(vk_mask);
     c->mtl_write_mask = ToMTLWriteMask(vk_mask);
+}
+
+bool DccTargetOfImage(const ImageDesc& img, ColorTarget* out) {
+    if (!(img.raw[6] >> 21 & 1) || !img.raw[7] || !img.valid || img.num_levels != 1 || img.num_samples != 1 ||
+        (img.type != ImageType::Color2D && img.type != ImageType::Color2DArray) || !img.pitch || img.pitch % 8)
+        return false;
+    SurfaceLayout layout;
+    ComputeSurfaceLayout(img.ToSurfaceDesc(), &layout);
+    const uint32_t bpe = NumBitsPerBlock((DataFormat)img.raw_dfmt) / 8;
+    if (!bpe || !layout.total_size || !img.layout_layers) return false;
+    const uint64_t texels = layout.total_size / img.layout_layers / bpe;
+    if (texels % img.pitch || texels % 64) return false;
+    uint32_t regs[reg::CB_COLOR0_BASE + reg::CB_COLOR_STRIDE] = {};
+    uint32_t* cb = regs + reg::CB_COLOR0_BASE;
+    cb[0] = (uint32_t)(img.address >> 8);
+    cb[reg::CB_COLOR_PITCH] = img.pitch / 8 - 1;
+    cb[reg::CB_COLOR_SLICE] = (uint32_t)(texels / 64 - 1);
+    cb[reg::CB_COLOR_VIEW] = (img.num_layers - 1) << 13;
+    const uint32_t number = img.raw_nfmt == (uint32_t)NumberFormat::Srgb ? 6u : img.raw_nfmt;
+    const uint32_t swap = (uint32_t)img.dst_sel_raw[0] == 6 ? 1u : 0u; // the memory's blue first
+    cb[reg::CB_COLOR_INFO] = (img.raw_dfmt << 2) | (number << 8) | (swap << 11) | (1u << 28) |
+                             ((img.alt_tile_mode ? 1u : 0u) << 31);
+    cb[reg::CB_COLOR_ATTRIB] = (uint32_t)img.tile_mode;
+    cb[reg::CB_COLOR_DCC_BASE] = img.raw[7];
+    DecodeColorTarget(regs, 0, out);
+    out->extent_width = img.width;
+    out->extent_height = img.height;
+    return out->bound && out->mtl_format != 0 && out->address == img.address;
 }
 
 SurfaceDesc ColorTarget::ToSurfaceDesc() const {
@@ -3004,9 +3033,15 @@ struct TextureCache::Entry {
     uint64_t cpu_digest = 0;       // sampled: digest of guest bytes at last CPU/GPU-refresh upload
     uint64_t cpu_check_epoch = 0;  // sampled: last cpu_submit_epoch_ verified against cpu_digest
     uint64_t readable_bytes = 0;   // sampled: contiguous VM_PROT_READ bytes from address
-    uint32_t cpu_unchanged_streak = 0;
     bool cpu_digest_valid = false;
+    // The digest samples a large surface. These hash every page of it as uploaded; one page is
+    // compared every kPageCheckEpochs submissions (PageUnchangedLocked), so that a CPU write the
+    // samples miss is found after at most pages * kPageCheckEpochs submissions.
+    std::vector<uint64_t> page_hashes;
+    size_t page_next = 0;
+    uint64_t page_epoch = 0;
     bool readable_known = false;
+    bool atomic = false; // tex was made with ShaderAtomic, which MTLTexture.usage does not report
     uint64_t generation = 0;    // bumped each time a render target is (re)bound
     // alias copies for sampling a render target with different dims/format
     id<MTLTexture> alias = nil;
@@ -3015,6 +3050,11 @@ struct TextureCache::Entry {
     // the newer prefix surface merged into the alias copy (GetTextureImpl), and its generation
     const void* alias_prefix = nullptr;
     uint64_t alias_prefix_generation = ~0ull;
+    // a layered color target as a volume (PrepareVolume), its view as last sampled, and the
+    // target generation the volume holds
+    id<MTLTexture> volume = nil, volume_view = nil;
+    uint64_t volume_generation = ~0ull;
+    uint32_t volume_key = 0;
     uint64_t gpu_upload_epoch = 0; // sampled: contents copied on the GPU after writes < this epoch
     uint64_t alloc_bytes = 0;      // tex.allocatedSize, as counted in MemStats
     mutable uint64_t last_seq = 0, last_ns = 0; // last use (SetUse values at the last lookup)
@@ -3258,6 +3298,8 @@ id<MTLTexture> TextureCache::AliasCopy(const Entry* e) {
 }
 
 void TextureCache::DropEntryLocked(Entry* e) {
+    RetireLocked(e->volume_view);
+    ReleaseTextureLocked(e->volume);
     RetireLocked(e->color_twin);
     ReleaseTextureLocked(e->tex);
     ReleaseTextureLocked(AliasCopy(e));
@@ -3401,6 +3443,41 @@ static uint64_t ReadablePrefixBytes(const uint8_t* p, uint64_t max_len) {
 #endif
 }
 
+constexpr uint64_t kDigestPage = 4096;
+constexpr uint64_t kPageCheckEpochs = 32;
+
+static uint64_t HashGuestPage(const uint8_t* p, uint64_t n) {
+    uint64_t h = n ^ 0x517cc1b727220a95ULL;
+    for (uint64_t i = 0; i < n; i += 8) {
+        uint64_t w = 0;
+        memcpy(&w, p + i, (size_t)std::min<uint64_t>(8, n - i));
+        h = (h ^ w) * 0x9e3779b97f4a7c15ULL;
+        h ^= h >> 32;
+    }
+    return h;
+}
+
+void TextureCache::HashPagesLocked(Entry* e) {
+    const uint64_t n = e->cpu_digest_valid ? e->readable_bytes : 0;
+    e->page_hashes.resize(n > kDigestPage ? (size_t)((n + kDigestPage - 1) / kDigestPage) : 0); // else fully digested
+    for (size_t k = 0; k < e->page_hashes.size(); ++k)
+        e->page_hashes[k] = HashGuestPage(mem_base_ + e->address + k * kDigestPage,
+                                          std::min<uint64_t>(kDigestPage, n - k * kDigestPage));
+    e->page_next = 0;
+    e->page_epoch = cpu_submit_epoch_.load(std::memory_order_relaxed);
+}
+
+bool TextureCache::PageUnchangedLocked(Entry* e) {
+    const uint64_t epoch = cpu_submit_epoch_.load(std::memory_order_relaxed);
+    if (e->page_hashes.empty() || epoch - e->page_epoch < kPageCheckEpochs) return true;
+    e->page_epoch = epoch;
+    const size_t k = e->page_next++ % e->page_hashes.size();
+    const uint64_t off = k * kDigestPage;
+    return off < e->readable_bytes &&
+           HashGuestPage(mem_base_ + e->address + off, std::min<uint64_t>(kDigestPage, e->readable_bytes - off)) ==
+               e->page_hashes[k];
+}
+
 bool TextureCache::ComputeGuestDigestLocked(Entry* e, uint64_t* out) {
     if (!mem_base_ || e->address >= mem_size_ || !e->layout.total_size) return false;
     const uint64_t max_avail = std::min<uint64_t>(mem_size_ - e->address, e->layout.total_size);
@@ -3498,7 +3575,6 @@ bool TextureCache::UploadLockedImpl(Entry* e) {
         }
         if (all_zero) {
             e->dirty = false;
-            e->cpu_unchanged_streak = 0;
             e->cpu_digest_valid = false;
             return true;
         }
@@ -3619,9 +3695,9 @@ bool TextureCache::UploadLockedImpl(Entry* e) {
     stats.uploads++;
     stats.upload_bytes += e->layout.total_size;
     e->dirty = false;
-    e->cpu_unchanged_streak = 0;
     if (e->kind == Entry::Sampled && complete) {
         e->cpu_digest_valid = ComputeGuestDigestLocked(e, &e->cpu_digest);
+        HashPagesLocked(e);
         e->cpu_check_epoch = cpu_submit_epoch_.load(std::memory_order_relaxed);
     } else {
         e->cpu_digest_valid = false;
@@ -3659,7 +3735,6 @@ void TextureCache::MarkStale(uint64_t address, id<MTLTexture> tex) {
             it->second->dirty = true;
             it->second->gpu_upload_epoch = 0;
             it->second->cpu_digest_valid = false;
-            it->second->cpu_unchanged_streak = 0;
             return;
         }
 }
@@ -3709,8 +3784,18 @@ static bool ViewNeedsPixelFormatUsage(MTLPixelFormat base_fmt, MTLPixelFormat vi
     return view_fmt != SrgbTwinFormat(base_fmt);
 }
 
+// What a storage image texture needs beyond its writes: the shaders' atomics are Metal texture
+// atomics (GcnMsl::Convert), which work on 32-bit integer textures only.
+// shortcut: an atomic on an integer view of a target of another format has no such usage
+static MTLTextureUsage AtomicUsage(uint32_t base_format) {
+    const bool atomics = base_format == MTLPixelFormatR32Uint || base_format == MTLPixelFormatR32Sint;
+    return atomics ? MTLTextureUsageShaderAtomic : MTLTextureUsageUnknown;
+}
+
 bool TextureCache::UpgradeEntryUsageLocked(Entry* e, MTLTextureUsage needed) {
-    if (!e || !e->tex || (e->tex.usage & needed) == needed) return true;
+    if (!e || !e->tex) return true;
+    const MTLTextureUsage has = e->tex.usage | (e->atomic ? MTLTextureUsageShaderAtomic : MTLTextureUsageUnknown);
+    if ((has & needed) == needed) return true;
     MTLTextureDescriptor* td = [MTLTextureDescriptor new];
     td.textureType = e->tex.textureType;
     td.pixelFormat = e->tex.pixelFormat;
@@ -3721,7 +3806,7 @@ bool TextureCache::UpgradeEntryUsageLocked(Entry* e, MTLTextureUsage needed) {
     td.arrayLength = e->tex.arrayLength;
     td.sampleCount = e->tex.sampleCount;
     td.storageMode = e->tex.storageMode;
-    td.usage = e->tex.usage | MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView | needed;
+    td.usage = has | MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView | needed;
     id<MTLTexture> t = NewTextureLocked(td);
     if (!t) return false;
     const MTLSize sz = MTLSizeMake(e->tex.width, e->tex.height, e->tex.depth);
@@ -3743,6 +3828,7 @@ bool TextureCache::UpgradeEntryUsageLocked(Entry* e, MTLTextureUsage needed) {
     RetireLocked(e->tex);
     TrackLocked(e, -1);
     e->tex = t;
+    e->atomic = td.usage & MTLTextureUsageShaderAtomic;
     e->alloc_bytes = (uint64_t)t.allocatedSize;
     TrackLocked(e, +1);
     return true;
@@ -3771,7 +3857,7 @@ void TextureCache::EnsureColorTargetUsage(const ImageDesc& img, bool is_storage)
                    c->width >= width && c->height >= height && c->layers >= layers;
         };
         if (Entry* e = LastWrittenLocked(img.address, Entry::Color, holds)) {
-            MTLTextureUsage needed = MTLTextureUsageShaderWrite;
+            MTLTextureUsage needed = MTLTextureUsageShaderWrite | AtomicUsage(e->mtl_format);
             if (ViewNeedsPixelFormatUsage((MTLPixelFormat)e->mtl_format, (MTLPixelFormat)img.pixel.mtl_format))
                 needed |= MTLTextureUsagePixelFormatView;
             UpgradeEntryUsageLocked(e, needed);
@@ -3796,6 +3882,120 @@ void TextureCache::EnsureColorTargetUsage(const ImageDesc& img, bool is_storage)
         ViewNeedsPixelFormatUsage((MTLPixelFormat)rt->mtl_format, (MTLPixelFormat)img.pixel.mtl_format)) {
         UpgradeEntryUsageLocked(rt, MTLTextureUsagePixelFormatView);
     }
+}
+
+TextureCache::Entry* TextureCache::VolumeSourceLocked(const ImageDesc& img) const {
+    if (img.mtl_texture_type != MTLTextureType3D || img.pixel.compressed) return nullptr;
+    const auto holds = [&](const Entry* c) {
+        return c->samples == 1 && c->width == img.width && c->height == img.height &&
+               GetPixelFormat(c->dfmt, c->nfmt).bytes_per_block == img.pixel.bytes_per_block;
+    };
+    Entry* layered = LastWrittenLocked(img.address, Entry::Color, [&](const Entry* c) {
+        return c->tex_type == MTLTextureType2DArray && c->layers >= img.depth && holds(c);
+    });
+    if (!layered) return nullptr;
+    const Entry* volume = LastWrittenLocked(img.address, Entry::Color, [&](const Entry* c) {
+        return c->tex_type == MTLTextureType3D && c->depth == img.depth && holds(c);
+    });
+    return !volume || layered->write_order > volume->write_order ? layered : nullptr;
+}
+
+// A layered target about to be drawn to whose memory was written as a volume since: its layers get
+// the volume's slices (Hogwarts Legacy voxelizes the fog media with a dispatch and blends particles
+// over them slice by slice). Before the target's write order is stamped.
+void TextureCache::VolumeToLayersLocked(Entry* e) {
+    if (e->tex_type != MTLTextureType2DArray || e->samples != 1) return;
+    const Entry* v = LastWrittenLocked(e->address, Entry::Color, [&](const Entry* c) {
+        return c->tex_type == MTLTextureType3D && c->width == e->width && c->height == e->height &&
+               GetPixelFormat(c->dfmt, c->nfmt).bytes_per_block == GetPixelFormat(e->dfmt, e->nfmt).bytes_per_block;
+    });
+    if (!v || v->write_order <= e->write_order) return;
+    id<MTLTexture> src = v->tex;
+    if (src.pixelFormat != e->tex.pixelFormat) src = [src newTextureViewWithPixelFormat:e->tex.pixelFormat];
+    if (!src) return;
+    const uint32_t layers = (uint32_t)std::min<NSUInteger>(src.depth, e->tex.arrayLength);
+    if (copy_hook_.volume_to_layers) {
+        copy_hook_.volume_to_layers(copy_hook_.ctx, src, e->tex, layers);
+    } else {
+        id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+        for (uint32_t z = 0; z < layers; ++z)
+            [bl copyFromTexture:src
+                    sourceSlice:0
+                    sourceLevel:0
+                   sourceOrigin:MTLOriginMake(0, 0, z)
+                     sourceSize:MTLSizeMake(e->width, e->height, 1)
+                      toTexture:e->tex
+               destinationSlice:z
+               destinationLevel:0
+              destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [bl endEncoding];
+        [cb commit];
+    }
+}
+
+// A volume about to be stored to whose memory was drawn to layer by layer since: a dispatch that
+// stores only part of it keeps the rest, so it gets the layers first.
+void TextureCache::PrepareVolumeStorage(const ImageDesc& img) {
+    if (!img.valid || img.address == 0 || !device_) return;
+    id<MTLTexture> layers = nil;
+    {
+        TimedLock lk(mutex_);
+        if (Entry* e = VolumeSourceLocked(img)) layers = e->tex;
+    }
+    if (!layers) return;
+    id<MTLTexture> volume = GetStorageTexture(img);
+    if (!volume || volume.textureType != MTLTextureType3D) return;
+    TimedLock lk(mutex_);
+    if (volume.pixelFormat != layers.pixelFormat) layers = [layers newTextureViewWithPixelFormat:volume.pixelFormat];
+    if (layers) CopyLayersToVolumeLocked(layers, volume);
+}
+
+void TextureCache::CopyLayersToVolumeLocked(id<MTLTexture> layers, id<MTLTexture> volume) {
+    if (copy_hook_.layers_to_volume) {
+        copy_hook_.layers_to_volume(copy_hook_.ctx, layers, volume);
+        return;
+    }
+    id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+    for (uint32_t z = 0; z < volume.depth; ++z)
+        [bl copyFromTexture:layers
+                sourceSlice:z
+                sourceLevel:0
+               sourceOrigin:MTLOriginMake(0, 0, 0)
+                 sourceSize:MTLSizeMake(volume.width, volume.height, 1)
+                  toTexture:volume
+           destinationSlice:0
+           destinationLevel:0
+          destinationOrigin:MTLOriginMake(0, 0, z)];
+    [bl endEncoding];
+    [cb commit];
+}
+
+void TextureCache::PrepareVolume(const ImageDesc& img) {
+    if (!img.valid || img.address == 0 || !device_) return;
+    TimedLock lk(mutex_);
+    Entry* e = VolumeSourceLocked(img);
+    if (!e) return;
+    if (e->volume && e->volume.depth == img.depth && e->volume_generation == e->generation) return;
+    if (!e->volume || e->volume.depth != img.depth) {
+        MTLTextureDescriptor* td = [MTLTextureDescriptor new];
+        td.textureType = MTLTextureType3D;
+        td.pixelFormat = e->tex.pixelFormat;
+        td.width = img.width;
+        td.height = img.height;
+        td.depth = img.depth;
+        td.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+        td.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> t = NewTextureLocked(td);
+        if (!t) return;
+        RetireLocked(e->volume_view);
+        e->volume_view = nil;
+        ReleaseTextureLocked(e->volume);
+        e->volume = t;
+    }
+    CopyLayersToVolumeLocked(e->tex, e->volume);
+    e->volume_generation = e->generation;
 }
 
 // gpu_epochs: {write_epoch, upload_epoch} for GetTextureForGpuUpload / GetTextureForGpuRefresh,
@@ -3832,6 +4032,24 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
         layers = 1;
     }
 
+    // 0) a volume rendered layer by layer, as PrepareVolume copied it
+    if (Entry* e = VolumeSourceLocked(img); e && e->volume && e->volume.depth == img.depth) {
+        const uint32_t key = img.pixel.mtl_format ^ ((uint32_t)img.view_swizzle.r << 16) ^
+                             ((uint32_t)img.view_swizzle.g << 20) ^ ((uint32_t)img.view_swizzle.b << 24) ^
+                             ((uint32_t)img.view_swizzle.a << 28);
+        if (!e->volume_view || e->volume_key != key) {
+            RetireLocked(e->volume_view);
+            e->volume_view = [e->volume newTextureViewWithPixelFormat:(MTLPixelFormat)img.pixel.mtl_format
+                                                          textureType:MTLTextureType3D
+                                                               levels:NSMakeRange(0, 1)
+                                                               slices:NSMakeRange(0, 1)
+                                                              swizzle:ToMTLSwizzle(img.view_swizzle)];
+            e->volume_key = key;
+        }
+        stats.rt_aliased++;
+        return TouchLocked(e), e->volume_view;
+    }
+
     // 1) GPU-written render target at this address? Of several, the last written of those that
     // cover the image: its contents are what that memory holds (a half-size target written after a
     // full-size one at the same address is what a T# of the half size reads, not the full-size
@@ -3848,7 +4066,11 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
         if (is3d != (c->tex_type == MTLTextureType3D)) return false;
         if (is3d && (c->width != width || c->height != height || c->depth != depth || c->levels < levels)) return false;
         if (GetPixelFormat(c->dfmt, c->nfmt).bytes_per_block != img.pixel.bytes_per_block) return false;
-        return ensure_image_layout() && c->size >= image_layout.total_size;
+        if (!ensure_image_layout()) return false;
+        uint64_t bytes = image_layout.total_size;
+        // The slices POW2PAD adds hold no texels: a cube's 6 rendered faces are all of it.
+        if (levels == 1 && img.layout_layers > img.num_layers) bytes = bytes / img.layout_layers * img.num_layers;
+        return c->size >= bytes;
     };
     Entry* rt = nullptr;
     Entry* prefix = nullptr;
@@ -4020,43 +4242,34 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
         if (e->mtl_format == img.pixel.mtl_format && e->tex_type == img.mtl_texture_type &&
             e->width == width && e->height == height && e->depth == depth && e->levels == levels &&
             e->layers == layers && e->swizzle == img.view_swizzle && e->surf.pitch == sd.pitch &&
-            e->surf.tile_mode == sd.tile_mode && e->surf.is_pow2 == sd.is_pow2) {
+            e->surf.tile_mode == sd.tile_mode && e->surf.is_pow2 == sd.is_pow2 &&
+            e->surf.bpp == sd.bpp && e->surf.num_samples == sd.num_samples &&
+            e->surf.width == sd.width && e->surf.height == sd.height && e->surf.depth == sd.depth &&
+            e->surf.levels == sd.levels && e->surf.layers == sd.layers && e->surf.is_block == sd.is_block &&
+            e->surf.alt_tile == sd.alt_tile && e->surf.bank_swizzle == sd.bank_swizzle) {
             // CPU-written linear textures (e.g. Scaleform glyph cache) change dynamically without GPU barriers
             if (e->surf.tile_mode == TileMode::DisplayLinearAligned ||
                 e->surf.tile_mode == TileMode::DisplayLinearGeneral) {
                 e->dirty = true;
                 e->cpu_digest_valid = false;
             }
-            const bool is_block_or_mip = e->surf.is_block || e->levels > 1;
-            uint64_t poll_interval = 1;
-            if (is_block_or_mip) {
-                if (e->cpu_unchanged_streak >= 3) poll_interval = 1024;
-                else if (e->cpu_unchanged_streak == 2) poll_interval = 256;
-                else if (e->cpu_unchanged_streak == 1) poll_interval = 64;
-            } else {
-                if (e->cpu_unchanged_streak >= 7) poll_interval = 512;
-                else if (e->cpu_unchanged_streak == 6) poll_interval = 256;
-                else if (e->cpu_unchanged_streak == 5) poll_interval = 64;
-                else if (e->cpu_unchanged_streak == 4) poll_interval = 16;
-            }
-            const bool need_cpu_check = e->dirty || (sub_epoch - e->cpu_check_epoch) >= poll_interval;
+            const bool need_cpu_check = e->dirty || sub_epoch != e->cpu_check_epoch;
             if (refresh_min_bytes) {
                 // stale contents: big surfaces are copied on the GPU, small ones by the CPU
                 // (MSAA entries take the CPU path, which only clears their dirty flag)
                 if (need_cpu_check) {
                     uint64_t dig = 0;
                     const bool dig_ok = ComputeGuestDigestLocked(e, &dig);
-                    if (e->cpu_digest_valid && dig_ok && dig == e->cpu_digest) {
+                    if (e->cpu_digest_valid && dig_ok && dig == e->cpu_digest && PageUnchangedLocked(e)) {
                         e->dirty = false;
                         e->cpu_check_epoch = sub_epoch;
-                        if (e->cpu_unchanged_streak < UINT32_MAX) e->cpu_unchanged_streak++;
                         cpu_uploads_skipped_.fetch_add(1, std::memory_order_relaxed);
                     } else if (e->samples <= 1 && e->layout.total_size >= refresh_min_bytes) {
                         gpu_upload(e);
                         e->cpu_digest = dig;
                         e->cpu_digest_valid = dig_ok;
+                        HashPagesLocked(e);
                         e->cpu_check_epoch = sub_epoch;
-                        e->cpu_unchanged_streak = 0;
                     } else {
                         UploadLocked(e);
                     }
@@ -4066,14 +4279,13 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
                 if ((e->dirty || e->gpu_upload_epoch <= gpu_epochs[0]) && e->samples <= 1) {
                     gpu_upload(e);
                     e->cpu_digest_valid = false;
-                    e->cpu_unchanged_streak = 0;
                 }
             } else if (need_cpu_check) {
                 uint64_t dig = 0;
-                if (e->cpu_digest_valid && ComputeGuestDigestLocked(e, &dig) && dig == e->cpu_digest) {
+                if (e->cpu_digest_valid && ComputeGuestDigestLocked(e, &dig) && dig == e->cpu_digest &&
+                    PageUnchangedLocked(e)) {
                     e->dirty = false;
                     e->cpu_check_epoch = sub_epoch;
-                    if (e->cpu_unchanged_streak < UINT32_MAX) e->cpu_unchanged_streak++;
                     cpu_uploads_skipped_.fetch_add(1, std::memory_order_relaxed);
                 } else {
                     UploadLocked(e);
@@ -4130,6 +4342,7 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
             gpu_upload(e);
             if (refresh_min_bytes) {
                 e->cpu_digest_valid = ComputeGuestDigestLocked(e, &e->cpu_digest);
+                HashPagesLocked(e);
                 e->cpu_check_epoch = sub_epoch;
             } else {
                 e->cpu_digest_valid = false;
@@ -4211,7 +4424,10 @@ id<MTLTexture> TextureCache::GetColorTarget(const ColorTarget& cb, bool load_fro
             e->generation++;
             stats.hits++;
             GpuWroteLocked(e); // drawn into: earlier buffer writes no longer describe it
-            if (written) StampWriteLocked(e);
+            if (written) {
+                VolumeToLayersLocked(e);
+                StampWriteLocked(e);
+            }
             return TouchLocked(e), attachment;
         }
     }
@@ -4267,7 +4483,10 @@ id<MTLTexture> TextureCache::GetColorTarget(const ColorTarget& cb, bool load_fro
     }
     e->dirty = false;
     e->generation = 1;
-    if (written) StampWriteLocked(e); // bound to be written (a read-only bind leaves it oldest)
+    if (written) { // bound to be written (a read-only bind leaves it oldest)
+        VolumeToLayersLocked(e);
+        StampWriteLocked(e);
+    }
     stats.rt_created++;
     e->alloc_bytes = (uint64_t)e->tex.allocatedSize;
     TrackLocked(e, +1);
@@ -4364,7 +4583,6 @@ void TextureCache::InvalidateRange(uint64_t addr, uint64_t size, bool include_rt
         if (e->gpu_upload_epoch > write_epoch) return; // copied on the GPU after that write
         e->dirty = true;
         e->cpu_digest_valid = false;
-        e->cpu_unchanged_streak = 0;
         e->readable_known = false;
         stats.invalidations++;
     };
@@ -4439,7 +4657,6 @@ void TextureCache::InvalidateWrites(std::vector<WriteRange>& w) {
             if (r.addr + r.size > a && e->gpu_upload_epoch <= r.epoch) {
                 e->dirty = true;
                 e->cpu_digest_valid = false;
-                e->cpu_unchanged_streak = 0;
                 stats.invalidations++;
                 break;
             }
@@ -4533,6 +4750,21 @@ id<MTLTexture> TextureCache::FindDepthTarget(uint64_t address, uint32_t samples)
     const Entry* e = LastWrittenLocked(address, Entry::Depth,
                                        [&](const Entry* c) { return c->tex.sampleCount == std::max(1u, samples); });
     return e ? (TouchLocked(e), e->tex) : nil;
+}
+
+bool TextureCache::DepthHoldsImage(const ImageDesc& img) const {
+    if (img.pixel.compressed) return false;
+    TimedLock lk(mutex_);
+    const auto extent = [&](const Entry* c) { return c->width >= img.width && c->height >= img.height; };
+    const Entry* d = LastWrittenLocked(img.address, Entry::Depth, [&](const Entry* c) {
+        const uint32_t bytes = c->mtl_format == MTLPixelFormatDepth16Unorm ? 2 : 4;
+        return bytes == img.pixel.bytes_per_block && extent(c);
+    });
+    if (!d) return false;
+    const Entry* c = LastWrittenLocked(img.address, Entry::Color, [&](const Entry* e) {
+        return GetPixelFormat(e->dfmt, e->nfmt).bytes_per_block == img.pixel.bytes_per_block && extent(e);
+    });
+    return !c || c->write_order <= d->write_order;
 }
 
 bool TextureCache::CloneGpuTexture(uint64_t src_addr, uint64_t dst_addr, uint64_t written_bytes,
@@ -5023,6 +5255,27 @@ TextureCache::GuestNewerStats TextureCache::GetGuestNewerStats() const {
     return g;
 }
 
+// shortcut: only 2D images from their first level and slice; tiled storage images stay in their
+// GPU texture (retiling them on every dispatch would be a per-frame cost no title seen needs).
+bool LinearStoreLayout(const ImageDesc& img, LinearStore* out) {
+    if (!img.valid || !img.address || img.pixel.compressed || img.num_samples != 1 || img.num_levels != 1 ||
+        img.base_level || img.base_array ||
+        (img.tile_mode != TileMode::DisplayLinearAligned && img.tile_mode != TileMode::DisplayLinearGeneral) ||
+        (img.mtl_texture_type != MTLTextureType2D && img.mtl_texture_type != MTLTextureType2DArray))
+        return false;
+    const SurfaceDesc sd = img.ToSurfaceDesc();
+    SurfaceLayout layout;
+    if (sd.bpp != img.pixel.bytes_per_block * 8u || !ComputeSurfaceLayout(sd, &layout)) return false;
+    const MipLayout& m = layout.mips[0];
+    out->address = img.address;
+    out->row_bytes = (uint64_t)m.pitch * img.pixel.bytes_per_block;
+    out->slice_bytes = out->row_bytes * m.height;
+    out->width = img.width;
+    out->height = img.height;
+    out->slices = img.mtl_texture_type == MTLTextureType2DArray ? std::max(1u, img.num_layers) : 1u;
+    return true;
+}
+
 id<MTLTexture> TextureCache::GetStorageTexture(const ImageDesc& img, bool guest_write_pending) {
     if (!img.valid || img.address == 0 || img.pixel.mtl_format == 0 || img.pixel.compressed ||
         !device_)
@@ -5045,7 +5298,7 @@ id<MTLTexture> TextureCache::GetStorageTexture(const ImageDesc& img, bool guest_
                c->width == width && c->height == height && c->layers >= layers; // exact: another size is another surface
     };
     if (Entry* e = LastWrittenLocked(img.address, Entry::Color, holds)) {
-        MTLTextureUsage needed = MTLTextureUsageShaderWrite;
+        MTLTextureUsage needed = MTLTextureUsageShaderWrite | AtomicUsage(e->mtl_format);
         if (ViewNeedsPixelFormatUsage((MTLPixelFormat)e->mtl_format, (MTLPixelFormat)img.pixel.mtl_format))
             needed |= MTLTextureUsagePixelFormatView;
         UpgradeEntryUsageLocked(e, needed);
@@ -5101,7 +5354,8 @@ id<MTLTexture> TextureCache::GetStorageTexture(const ImageDesc& img, bool guest_
     td.depth = depth;
     td.arrayLength = layers;
     td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
-               MTLTextureUsagePixelFormatView;
+               MTLTextureUsagePixelFormatView | AtomicUsage(e->mtl_format);
+    e->atomic = AtomicUsage(e->mtl_format) != 0;
     td.storageMode = SharedOrManaged(device_);
     e->tex = NewTextureLocked(td);
     if (!e->tex) {

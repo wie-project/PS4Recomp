@@ -1574,6 +1574,12 @@ private:
                 continue;
             }
             if (IsLaneRead(op)) {
+                if (op == IR::Opcode::ReadLane && !inst->Arg(1).IsImmediate()) {
+                    // the lane operand is scalar state, which a lane that left the code above
+                    // no longer updates: take it from a lane that is still in it
+                    IR::IREmitter ir{*block, at};
+                    inst->SetArg(1, ir.ReadFirstLane(IR::U32{inst->Arg(1)}, Predicate(ir)));
+                }
                 // a lane outside EXEC keeps its register's old value: read the register, whose
                 // writes are masked
                 if (const auto vgpr = LaneSourceVgpr(*inst)) {

@@ -60,10 +60,42 @@ enum class SrtOp : u32 {
     // from, mod 2^32); flat[dst + i] = the dword at dword offset flat[cmp] + i of the table
     // buffer (V# flat[tvs..], size as in CopyBufferDwords: 0 past it), for i < count.
     CopyIndexedDwords,
+    // ivs, isize, ibyte, istride, max, dst, tvs, tsize, first, stride, count, mask:
+    // collect indices as above, omitting only entries whose every descriptor dword is out of
+    // bounds. The masked dword offset models a 32-bit byte offset shifted right by two.
+    CollectBoundedIndices,
+    // CopyIndexedDwords with a final operand masking the computed first dword offset.
+    CopyIndexedDwordsMasked,
+    // src, dst: flat[dst] = GCN V_CVT_U32_F32(flat[src]), round toward zero, saturating.
+    F32ToU32,
+    // ivs, isize, ibyte, istride, max, dst, tvs, tsize, first, stride, count, mask:
+    // collect the distinct GCN float-to-u32 conversions at each dword in the bounded source
+    // buffer's byte-offset sequence, keeping only indices whose T# entry overlaps the table
+    // buffer. Index 0 is always included for out-of-bounds scalar loads.
+    CollectBoundedFloatIndices,
+    // tvs, tsize, rem_dw, stride_dw, count_dw_per_entry, max_slots, dst:
+    // scan all in-bounds slots rem_dw + k * stride_dw of the table buffer, skipping all-zero
+    // descriptors and merging consecutive identical count_dw_per_entry-dword entries into
+    // contiguous [start_dw, end_dw] runs. flat[dst] = run count (~0u on slot overflow,
+    // SrtMaxTableIndices + 1 if more runs than SrtMaxTableIndices); flat[dst + 1 + 2*i .. +1]
+    // hold (start_dw, end_dw) or (1, 0) for unused slots.
+    CollectTableRuns,
+    // tvs, tsize, run_info_dw, count, dst:
+    // copy count dwords starting at dword flat[run_info_dw] when flat[run_info_dw] <=
+    // flat[run_info_dw + 1], else zero flat[dst .. dst + count - 1].
+    CopyRunDwords,
+    // a, b, dst: the union of two index scans (CollectIndices' layout at flat[a] and flat[b]): the
+    // indices of a, then those of b that a does not have. flat[dst] = ~0u if either scan is.
+    MergeIndices,
 };
 
+// CopyIndexedDwords[Masked] `idx` flag: an entry after the first. The index scans put index 0 first
+// and only there, so an index of 0 in such an entry is an unused one: flat[cmp] = ~0u, an offset no
+// table reaches, and a zero T#.
+constexpr u32 SrtIndexedUnusedIfZero = 0x80000000u;
+
 // Distinct indices CollectIndices keeps (the entries of a table bound at most).
-constexpr u32 SrtMaxTableIndices = 8;
+constexpr u32 SrtMaxTableIndices = 128;
 
 // How a loop compares its counter (k + 1) with its bound N to run again.
 enum class LoopCompare : u32 {

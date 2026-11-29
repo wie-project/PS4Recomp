@@ -8,12 +8,16 @@
 #include "shader_recompiler/ir/type.h"
 #include "video_core/amdgpu/resource.h"
 
+#include <boost/container/small_vector.hpp>
 #include <boost/container/static_vector.hpp>
 
 namespace Shader {
 
 static constexpr u32 NUM_USER_DATA_REGS = 16;
-static constexpr u32 NUM_IMAGES = 64;
+// PS4Recomp: images past Metal's 128 texture slots are reached through the argument buffer
+// (GcnMsl::Convert)
+static constexpr u32 NUM_IMAGES = 512;
+static constexpr u32 NUM_INLINE_IMAGES = 64; // Keep common shaders allocation-free.
 static constexpr u32 NUM_BUFFERS = 56;
 static constexpr u32 NUM_SAMPLERS = 16;
 static constexpr u32 NUM_FMASKS = 8;
@@ -270,7 +274,7 @@ struct ImageResource {
                    : 1;
     }
 };
-using ImageResourceList = boost::container::static_vector<ImageResource, NUM_IMAGES>;
+using ImageResourceList = boost::container::small_vector<ImageResource, NUM_INLINE_IMAGES>;
 
 struct SamplerResource {
     SharpFetch<AmdGpu::Sampler> sharp_fetch{};
