@@ -2785,6 +2785,9 @@ uint64_t g_works_at_commit = 0;
 // CommitAtJobStart commits the main command buffer once this much work is encoded since the last
 // commit. Measured on Driveclub: 100 was faster than one commit per frame; 50 was not measurably better.
 constexpr uint64_t kCommitWorks = 100;
+// The same while the GPU has nothing left to run: it waits for the encoder then. (Hogwarts Legacy
+// submits its most expensive passes only once the GPU finished the ones before them.)
+constexpr uint64_t kCommitWorksIdleGpu = 16;
 
 void Commit() {
     FlushPendingTess();
@@ -11392,7 +11395,7 @@ bool Draw(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
 }
 
 // At the start of a draw or dispatch job, before its preparation: once kCommitWorks draws and
-// dispatches are encoded since the last commit and no render pass is open (none is split), commit
+// dispatches (fewer while the GPU is idle) are encoded since the last commit and no render pass is open (none is split), commit
 // them, so the GPU starts on them while the encoder goes on with the frame (otherwise the GPU waits
 // for the frame's last commit). Never later in a job: what a job prepares before its commands (arena
 // memory, texture uses, guest windows) belongs to the command buffer being recorded, and a commit in
@@ -11403,8 +11406,13 @@ bool Draw(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
 void CommitAtJobStart() {
     static const bool each = getenv("PS4_GNM_COMMIT_EACH") != nullptr;
     if (!MainCmdOpen()) return;
+    const uint64_t works = S.n_draws + S.n_dispatches - g_works_at_commit;
+    const auto gpu_idle = [] {
+        std::lock_guard<std::mutex> lk(S.fence_mu);
+        return S.completed_seq >= S.committed_seq;
+    };
     if (each || (S.be->OpenEncoder() != GnmEncoder::Render &&
-                 S.n_draws + S.n_dispatches - g_works_at_commit >= kCommitWorks))
+                 (works >= kCommitWorks || (works >= kCommitWorksIdleGpu && gpu_idle()))))
         Commit();
 }
 
