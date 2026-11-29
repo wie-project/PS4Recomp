@@ -813,13 +813,13 @@ int sceKernelMemoryPoolExpand(GuestContext *ctx, off_t searchStart, off_t search
 }
 
 int sceKernelMemoryPoolCommit(GuestContext *ctx, void *addr, size_t len, int type, int prot, int flags) {
-    (void)ctx;
+    // the pool reservation is already backed read/write by the host mapping
     (void)type;
     (void)prot;
     (void)flags;
-    if (!addr) return -EINVAL;
+    if (!ctx || !addr) return -EINVAL;
     if (len == 0) return 0; // ORBIS_OK for zero-length commit
-    return 0; // ORBIS_OK
+    return recomp_vm_pool_set_committed(ctx, (uint64_t)addr, len, true) == 0 ? 0 : (int)0x8002000c; // ENOMEM
 }
 
 int sceKernelMemoryPoolDecommit(GuestContext *ctx, void *addr, size_t len, int flags) {
@@ -832,7 +832,7 @@ int sceKernelMemoryPoolDecommit(GuestContext *ctx, void *addr, size_t len, int f
         madvise(proc->mem_base + vaddr, len, MADV_DONTNEED);
 #endif
     }
-    return 0; // ORBIS_OK
+    return recomp_vm_pool_set_committed(ctx, vaddr, len, false) == 0 ? 0 : (int)0x8002000c; // ENOMEM
 }
 
 // Shims for guest execution

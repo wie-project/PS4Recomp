@@ -134,7 +134,7 @@ static int write_file(const char *path, const void *data, size_t size) {
     return fclose(f) == 0 && n == size ? 0 : -1;
 }
 
-// <dir>/sce_sys/param.sfo with string values; a NULL key ends the list.
+// <dir>/sce_sys/param.sfo with string values and an optional numeric APP_TYPE.
 static int write_sfo(const char *dir, const char *const *kv) {
     static uint8_t sfo[2048];
     memset(sfo, 0, sizeof(sfo));
@@ -151,14 +151,19 @@ static int write_sfo(const char *dir, const char *const *kv) {
     uint32_t key_off = 0, data_off = 0;
     for (uint32_t i = 0; i < n; i++) {
         uint8_t *e = sfo + 20 + i * 16;
-        const uint32_t len = (uint32_t)strlen(kv[2 * i + 1]) + 1;
+        const bool is_app_type = strcmp(kv[2 * i], "APP_TYPE") == 0;
+        const uint32_t len = is_app_type ? 4 : (uint32_t)strlen(kv[2 * i + 1]) + 1;
         put_le16(e, (uint16_t)key_off);
-        put_le16(e + 2, 0x0204);
+        put_le16(e + 2, is_app_type ? 0x0404 : 0x0204);
         put_le32(e + 4, len);
         put_le32(e + 8, 64);
         put_le32(e + 12, data_off);
         memcpy(sfo + key_table + key_off, kv[2 * i], strlen(kv[2 * i]) + 1);
-        memcpy(sfo + data_table + data_off, kv[2 * i + 1], len);
+        if (is_app_type) {
+            put_le32(sfo + data_table + data_off, (uint32_t)strtoul(kv[2 * i + 1], NULL, 10));
+        } else {
+            memcpy(sfo + data_table + data_off, kv[2 * i + 1], len);
+        }
         key_off += (uint32_t)strlen(kv[2 * i]) + 1;
         data_off += 64;
     }
@@ -218,7 +223,7 @@ static int setup_tree(void) {
     setenv("PS4RECOMP_DATA_DIR", g_root, 1);
     snprintf(g_app, sizeof(g_app), "%s/game", g_root);
     char d[1024];
-    const char *game[] = {"TITLE_ID", "CUSA01234", "CONTENT_ID", CID("GAMEDATA00000001"), "CATEGORY", "gd",
+    const char *game[] = {"TITLE_ID", "CUSA01234", "CONTENT_ID", CID("GAMEDATA00000001"), "CATEGORY", "gd", "APP_TYPE", "1",
                           "SERVICE_ID_ADDCONT_ADD_1", "UP0002-CUSA05678_00", "SERVICE_ID_ADDCONT_ADD_2", "",
                           NULL};
     if (write_sfo(g_app, game) != 0) return -1;
@@ -278,6 +283,8 @@ static int case_not_initialized(void) {
     OrbisAppContentMountPoint mp;
     uint32_t hits = 0;
     const int32_t E = ORBIS_APP_CONTENT_ERROR_NOT_INITIALIZED;
+    int32_t trials = -1;
+    CHECK(call(shim_sceAppContentGetGameTrialsFlag, A(&trials), 0, 0, 0) == E && trials == -1);
     CHECK(call(shim_sceAppContentGetAddcontInfo, 0, A(&l), A(&info), 0) == E);
     CHECK(call(shim_sceAppContentGetAddcontInfoList, 0, 0, 0, A(&hits)) == E);
     CHECK(call(shim_sceAppContentGetEntitlementKey, 0, A(&l), A(&key), 0) == E);
@@ -302,6 +309,9 @@ static int case_addcont(void) {
 
     CHECK(call(shim_sceAppContentInitialize, 0, 0, 0, 0) == 0);
     CHECK(strcmp(mounted("/download0"), "") != 0);
+    int32_t trials = -1;
+    CHECK(call(shim_sceAppContentGetGameTrialsFlag, A(&trials), 0, 0, 0) == 0 && trials == 0);
+    CHECK(call(shim_sceAppContentGetGameTrialsFlag, 0, 0, 0, 0) == ORBIS_APP_CONTENT_ERROR_PARAMETER);
     // One EntitlementUpdate event (user 0, service label 0).
     CHECK(sceSystemServiceGetStatus(&st) == 0 && st.event_num == 1);
     memset(&ev, 0xff, sizeof(ev));

@@ -29,6 +29,7 @@ typedef struct SysmoduleEntry {
 #define SYSMODULE_FLAG_NEO_MODE 0x400  // PS4 Pro in enhanced mode only
 #define SYSMODULE_FLAG_COMMON_EX 0x1000
 #define SYSMODULE_FLAG_PRIV_EX 0x2000
+#define SYSMODULE_FLAG_FIRMWARE_PRX 0x1000000 // no HLE provider, requires an AOT-linked SPRX
 
 // Module indices sceSysmodulePreloadModuleForLibkernel loads. The library has three versions
 // of this list; shadPS4 uses the third. The second also tells unloadModule which modules stay
@@ -579,7 +580,7 @@ static SysmoduleEntry g_modules_array[SYSMODULE_NUM_MODULES] = {
     {0x0, -1, 0, 0, NULL, NULL, 0},
     {0x0, -1, 0, 0, NULL, NULL, 0},
     {0xf5, -1, 0, 1, "libScePsmKitSystem", g_libScePsmKitSystem_modules, 1},
-    {0xf6, -1, 0, 1, "libSceTextToSpeech", g_libSceTextToSpeech_modules, 1},
+    {0xf6, -1, 0, SYSMODULE_FLAG_COMMON | SYSMODULE_FLAG_FIRMWARE_PRX, "libSceTextToSpeech", g_libSceTextToSpeech_modules, 1},
     {0xf7, -1, 0, 2052, "libSceNpToolkit", g_libSceNpToolkit_modules, 1},
     {0xf8, -1, 0, 1, "libSceCustomMusicService", g_libSceCustomMusicService_modules, 2},
     {0xf9, -1, 0, 1, "libSceClSysCallWrapper", g_libSceClSysCallWrapper_modules, 11},

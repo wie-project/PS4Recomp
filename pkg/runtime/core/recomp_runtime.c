@@ -943,6 +943,12 @@ void recomp_setup_entry_args(GuestContext *ctx, int argc, char **argv, uint64_t 
   // [rsp + 8] = argv[0]
   uint64_t sp = ctx->rsp;
   sp &= ~15ULL;
+  // Outermost frame record {saved RBP, return address} = {0, 0}: guest stack walkers follow the
+  // RBP chain until a return address of 0. With RBP = 0 they would read guest address 0.
+  sp -= 16;
+  MEM_U64(sp) = 0;
+  MEM_U64(sp + 8) = 0;
+  const uint64_t frame_end = sp;
   sp -= 8;
   sp -= 8;
   MEM_U64(sp) = p0_addr;
@@ -950,7 +956,7 @@ void recomp_setup_entry_args(GuestContext *ctx, int argc, char **argv, uint64_t 
   MEM_U64(sp) = (uint64_t)guest_argc;
 
   ctx->rsp = sp;
-  ctx->rbp = 0;
+  ctx->rbp = frame_end;
 }
 
 void shim_sceKernelGetProcParam(GuestContext *ctx) {
@@ -1582,6 +1588,52 @@ static void vm_coalesce_free(GuestContext *proc, uint64_t start, uint64_t end) {
       e = n;
     }
   }
+}
+
+static bool vm_pool_alike(const GuestVMExtent *a, const GuestVMExtent *b) {
+  return !a->is_free && !b->is_free && a->addr + a->size == b->addr && a->is_reserved == b->is_reserved &&
+         a->prot == b->prot && a->flags == b->flags && a->mtype == b->mtype && strcmp(a->name, b->name) == 0 &&
+         strncmp(a->name, "pool_", 5) == 0;
+}
+
+// sceKernelMemoryPoolCommit/Decommit: marks the pool memory in [addr, addr+size) committed or
+// reserved again, which is what VirtualQuery names and the renderer's mapped-address check read.
+// Titles commit in 64 KiB blocks, so extents that end up alike are merged again. A range outside
+// every extent is left alone. Returns 0, or -1 when memory for the bookkeeping is unavailable.
+int recomp_vm_pool_set_committed(GuestContext *ctx, uint64_t addr, size_t size, bool committed) {
+  if (!ctx || size == 0 || addr + size < addr)
+    return -1;
+  GuestContext *proc = ctx->process_ctx ? ctx->process_ctx : ctx;
+  const uint64_t start = addr & ~4095ULL;
+  const uint64_t end = (addr + size + 4095ULL) & ~4095ULL;
+
+  pthread_mutex_lock(&proc->vm_mutex);
+  if (!recomp_vm_split_extent_at(proc, start) || !recomp_vm_split_extent_at(proc, end)) {
+    pthread_mutex_unlock(&proc->vm_mutex);
+    return -1;
+  }
+  for (GuestVMExtent *e = proc->vm_extents; e; e = e->next) {
+    if (e->is_free || e->addr < start || e->addr + e->size > end ||
+        (!e->is_reserved && strncmp(e->name, "pool_", 5) != 0))
+      continue;
+    e->is_reserved = !committed;
+    snprintf(e->name, sizeof(e->name), "%s", committed ? "pool_committed" : "pool_reserved");
+  }
+  for (GuestVMExtent *e = proc->vm_extents; e && e->next && e->addr <= end;) {
+    GuestVMExtent *n = e->next;
+    if (e->addr + e->size >= start && vm_pool_alike(e, n)) {
+      e->size += n->size;
+      e->next = n->next;
+      if (n->next)
+        n->next->prev = e;
+      free(n);
+    } else {
+      e = n;
+    }
+  }
+  recomp_vm_note_change();
+  pthread_mutex_unlock(&proc->vm_mutex);
+  return 0;
 }
 
 // munmap over [addr, addr+size) (page-widened). Every mapped extent in the range is freed,

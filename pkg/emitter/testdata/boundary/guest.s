@@ -352,6 +352,10 @@ GUEST_FN _guest_thread_entry
     add  x19, x19, #1
     GUEST_RET
 
+GUEST_FN _guest_thread_exit
+    GUEST_CALL _stub_pthread_exit
+    brk  #0
+
 // ---- A guest thread busy in guest code, for the stall profiler: spins until the flag is set.
 .set SPIN_FLAG, D + 0x600
 

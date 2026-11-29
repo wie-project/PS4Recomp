@@ -115,9 +115,8 @@ static void try_collect_locked(RecompThread *t) {
     t->next = g_gc_list;
     g_gc_list = t;
   }
-  pthread_mutex_unlock(&g_threads_mutex);
-
   pthread_mutex_unlock(&t->lock);
+  pthread_mutex_unlock(&g_threads_mutex);
 }
 
 static void thread_init_locks(RecompThread *t) {
@@ -471,13 +470,15 @@ __attribute__((noreturn)) static void exit_thread(GuestContext *ctx, RecompThrea
   atomic_store_explicit(&t->state, PTHREAD_STATE_DEAD, memory_order_release);
   t->finished = true;
   atomic_fetch_sub_explicit(&t->refcount, 1, memory_order_acq_rel);
-  try_collect_locked(t); // unlocks t->lock
 
   // Wake up any joiner waiting on join_wait_cv
   pthread_mutex_lock(&t->join_wait_mutex);
   atomic_store_explicit(&t->tid, TID_TERMINATED, memory_order_release);
   pthread_cond_broadcast(&t->join_wait_cv);
   pthread_mutex_unlock(&t->join_wait_mutex);
+
+  // Publish a detached thread for collection after releasing the join mutex.
+  try_collect_locked(t); // unlocks t->lock
 
   pthread_exit(NULL);
 }

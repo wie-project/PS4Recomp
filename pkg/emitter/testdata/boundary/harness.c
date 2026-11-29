@@ -10,6 +10,7 @@
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <mach/mach_time.h>
+#include <unistd.h>
 
 // Guest data layout (guest.s has the same addresses).
 #define D 0x1000000ULL
@@ -109,8 +110,11 @@ void guest_rip(void);
 #define STUB_TEST_RIP 12
 void guest_thread_main(void);
 void guest_thread_entry(void);
+void guest_thread_exit(void);
 #define ADDR_THREAD_MAIN 0x400b00ULL
 #define ADDR_THREAD_ENTRY 0x400a00ULL
+#define ADDR_THREAD_EXIT 0x401500ULL
+#define THREAD_HANDLE (D + 0x400)
 #define THREAD_RET (D + 0x408)
 #define TLS_INDEX (D + 0x500)
 #define TLS_TEMPLATE 0x1004000ULL
@@ -465,8 +469,37 @@ static void check_lifted(const char *what, uint64_t res_addr, int written, const
   if (nzcv_want != ~0ULL) expect(what, ((const uint64_t *)&v[32])[1], nzcv_want);
 }
 
+static void test_pcmpstr(void) {
+  static const struct {
+    char first[16], second[16];
+    uint8_t control, index, flags;
+    int8_t first_len, second_len;
+    bool explicit_lengths;
+  } cases[] = {
+      {"/", "NumberElements/l", 0x00, 14, 0x81, 0, 0, false},
+      {"abc", "abc", 0x38, 3, 0xc1, 0, 0, false},
+      {"a", "bbb", 0x04, 16, 0xc0, 0, 0, false},
+      {"bc", "abc", 0x0c, 1, 0xc1, 0, 0, false},
+      {"=", "abc=xyz", 0x00, 3, 0xc1, -1, -7, true},
+  };
+  for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+    GuestContext ctx = {.rax = (uint32_t)cases[i].first_len,
+                        .rdx = (uint32_t)cases[i].second_len};
+    if (cases[i].explicit_lengths)
+      recomp_vpcmpe_stri_impl(&ctx, cases[i].second, cases[i].first, cases[i].control);
+    else
+      recomp_vpcmpistri_impl(&ctx, cases[i].second, cases[i].first, cases[i].control);
+    expect("packed string index", ctx.rcx, cases[i].index);
+    expect("packed string flags", ctx.cf | (ctx.zf << 6) | (ctx.sf << 7) |
+                                      (ctx.of << 11) | (ctx.pf << 2) | (ctx.af << 4),
+           cases[i].flags);
+  }
+}
+
 static void test_helpers(void) {
-  // vpcmpistri xmm2, xmm3, 0x38 (equal each, masked negative: the helper's vectorized path):
+  test_pcmpstr();
+
+  // vpcmpistri xmm2, xmm3, 0x38 (equal each, masked negative):
   // the strings differ in byte 0, so ECX = 0.
   recomp_call_guest(g_proc, ADDR_LIFTED_VPCMPISTRI);
   check_lifted("vpcmpistri", RES_LIFTED_VPCMPISTRI, -1, NULL, -1, -1, ~0ULL);
@@ -553,6 +586,15 @@ static void test_thread(void) {
   expect("creator FPCR after pthread_create + join", res_word(RES_THR_MAIN_FP, 0), FPCR_RM);
   expect("creator .tdata word", *gmem64(fs1 - 32), tdata0);
   expect("creator .tbss word (the new thread wrote its own)", *gmem64(fs1 - 16), 0);
+
+  // An explicit POSIX exit must wake the guest joiner and preserve the exit result.
+  expect("pthread_create for pthread_exit", call_shim(g_proc, shim_pthread_create,
+    THREAD_HANDLE, 0, ADDR_THREAD_EXIT, 0x5678, 0, 0, 0), 0);
+  alarm(5);
+  expect("pthread_join after pthread_exit", call_shim(g_proc, shim_pthread_join,
+    *gmem64(THREAD_HANDLE), THREAD_RET, 0, 0, 0, 0, 0), 0);
+  alarm(0);
+  expect("pthread_exit return value", *gmem64(THREAD_RET), 0x5678);
 }
 
 static uint64_t g_shim_rip;
@@ -785,6 +827,43 @@ static void test_module_info(void) {
          (uint64_t)(int64_t)(int32_t)0x80020003);
 }
 
+// The renderer takes a texture inside a reservation for unmapped; committed memory pool blocks
+// (sceKernelMemoryPoolCommit) must not be, and decommitted ones must be again.
+static bool unmapped_at(uint64_t addr) {
+  static uint64_t r[256][2];
+  uint64_t gen = 0;
+  const size_t n = recomp_vm_unmapped_ranges(g_proc, r, 256, &gen);
+  for (size_t i = 0; i < n && i < 256; i++)
+    if (addr >= r[i][0] && addr < r[i][1])
+      return true;
+  return false;
+}
+
+static size_t extents_in(uint64_t start, uint64_t end) {
+  size_t n = 0;
+  for (GuestVMExtent *e = g_proc->vm_extents; e; e = e->next)
+    n += e->addr < end && e->addr + e->size > start;
+  return n;
+}
+
+static void test_memory_pool(void) {
+  const uint64_t len = 1ULL << 20, block = 64 << 10;
+  const uint64_t pool = recomp_vm_alloc_named_aligned(g_proc, len, block, 3, 0, "pool_reserved");
+  const uint64_t gen = recomp_vm_generation();
+  expect("reserved block unmapped", unmapped_at(pool + block), 1);
+  expect("commit", recomp_vm_pool_set_committed(g_proc, pool + block, block, true), 0);
+  expect("commit neighbour", recomp_vm_pool_set_committed(g_proc, pool + 2 * block, block, true), 0);
+  expect("generation moved", recomp_vm_generation() != gen, 1);
+  expect("committed block mapped", unmapped_at(pool + block), 0);
+  expect("committed neighbour mapped", unmapped_at(pool + 2 * block), 0);
+  expect("block before still unmapped", unmapped_at(pool), 1);
+  expect("block after still unmapped", unmapped_at(pool + 3 * block), 1);
+  expect("neighbours merged", extents_in(pool, pool + len), 3);
+  expect("decommit", recomp_vm_pool_set_committed(g_proc, pool + block, 2 * block, false), 0);
+  expect("decommitted block unmapped", unmapped_at(pool + block), 1);
+  expect("reservation whole again", extents_in(pool, pool + len), 1);
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IONBF, 0);
   if (argc < 2) {
@@ -817,6 +896,7 @@ int main(int argc, char **argv) {
   recomp_register_fn(ADDR_LONGJMP, (recomp_fn_t)guest_longjmp);
   recomp_register_fn(ADDR_THREAD_MAIN, (recomp_fn_t)guest_thread_main);
   recomp_register_fn(ADDR_THREAD_ENTRY, (recomp_fn_t)guest_thread_entry);
+  recomp_register_fn(ADDR_THREAD_EXIT, (recomp_fn_t)guest_thread_exit);
   recomp_register_fn(ADDR_LIFTED_VPCMPISTRI, (recomp_fn_t)guest_lifted_vpcmpistri);
   recomp_register_fn(ADDR_LIFTED_VAESKEYGENASSIST, (recomp_fn_t)guest_lifted_vaeskeygenassist);
   recomp_register_fn(ADDR_LIFTED_FCOS, (recomp_fn_t)guest_lifted_fcos);
@@ -843,6 +923,8 @@ int main(int argc, char **argv) {
     test_thread();
   } else if (strcmp(c, "rip") == 0) {
     test_rip();
+  } else if (strcmp(c, "memory-pool") == 0) {
+    test_memory_pool();
   } else if (strcmp(c, "profile") == 0) {
     test_profile();
   } else if (strcmp(c, "bench-shim") == 0) {
@@ -881,6 +963,12 @@ int main(int argc, char **argv) {
                              : strcmp(c, "unresolved-got") == 0 ? 0x560000ULL
                                                                 : 0x540030ULL);
     fail("the unresolved import returned");
+  } else if (strcmp(c, "entry-frame") == 0) {
+    // A stack walker entered from the entry function must stop at the outermost frame record.
+    recomp_setup_entry_args(g_proc, 0, NULL, 0);
+    const uint64_t *frame = (const uint64_t *)(g_proc->mem_base + g_proc->rbp);
+    if (!g_proc->rbp || g_proc->rbp < g_proc->rsp || frame[0] || frame[1])
+      fail("no terminating frame record at the entry RBP");
   } else if (strcmp(c, "module-info") == 0) {
     test_module_info();
   } else if (strcmp(c, "crash") == 0) {

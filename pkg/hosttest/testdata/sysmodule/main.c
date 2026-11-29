@@ -35,6 +35,7 @@
 #define ID_JSON 0x80        // not loadable from SDK 3.00
 #define ID_FACE 0x38        // game module /app0/sce_module/libSceFace.prx
 #define ID_HAND 0x93        // game module the game does not ship
+#define ID_TTS 0xf6         // firmware module without HLE
 #define ID_NET 0x8000001cu  // preloaded
 #define ID_RTC 0x80000020u  // preloaded, kept by unload
 #define ID_DISCMAP 0xd7     // preloaded before SDK 2.00, never unloaded
@@ -73,6 +74,7 @@ static void face_init_a(GuestContext *ctx) { g_init_calls[0]++; guest_ret(ctx); 
 static void face_init_b(GuestContext *ctx) { g_init_calls[1]++; guest_ret(ctx); }
 
 static const RecompModuleExport k_exports[] = {{"faceSym", 0x7000}, {NULL, 0}};
+static const RecompModuleExport k_tts_exports[] = {{"sceTextToSpeechGetStatusImpl", 0x7100}, {NULL, 0}};
 static const uint64_t k_face_inits[] = {0x5000, 0x6000};
 
 static GuestContext *new_ctx(void) {
@@ -149,6 +151,13 @@ static int test_game(void) {
     // A game module the game does not ship fails with the loader's error and stays unloaded.
     CHECK(sceSysmoduleLoadModule(ctx, ID_HAND, SDK_450) < 0);
     CHECK(sceSysmoduleIsLoaded(ID_HAND) == NOT_LOADED);
+
+    CHECK(sceSysmoduleLoadModule(ctx, ID_TTS, SDK_450) == NOT_LOADED);
+    CHECK(sceSysmoduleIsLoaded(ID_TTS) == NOT_LOADED);
+    recomp_module_register("libSceTextToSpeech.sprx", k_tts_exports);
+    CHECK(sceSysmoduleLoadModule(ctx, ID_TTS, SDK_450) == OK);
+    CHECK(handle_of(ID_TTS) > 0 && handle_of(ID_TTS) < 100);
+    CHECK(sceKernelDlsym(handle_of(ID_TTS), "sceTextToSpeechGetStatusImpl", &addr) == 0 && (uintptr_t)addr == 0x7100);
     printf("PASS game\n");
     return 0;
 }
