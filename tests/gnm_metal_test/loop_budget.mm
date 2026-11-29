@@ -95,12 +95,17 @@ int main() {
         if (@available(macOS 15.0, *)) {
             id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
             assert(dev);
-            const std::string msl = ps4gnm::AddLoopBudget(kSource, 1000u, true, 0x1234u);
+            NSError* e = nil;
+            MTLLogStateDescriptor* ld = [MTLLogStateDescriptor new];
+            ld.bufferSize = 4096;
+            // a virtual GPU has no shader logs: the loops are cut off there all the same
+            id<MTLLogState> logs = [dev newLogStateWithDescriptor:ld error:&e];
+            if (!logs) printf("no shader log: %s\n", e.localizedDescription.UTF8String);
+            const std::string msl = ps4gnm::AddLoopBudget(kSource, 1000u, logs != nil, 0x1234u);
             assert(ps4gnm::AddLoopBudget(kSource, 0u, true, 0) == kSource);
 
             MTLCompileOptions* opt = [MTLCompileOptions new];
-            opt.enableLogging = YES;
-            NSError* e = nil;
+            opt.enableLogging = logs != nil;
             id<MTLLibrary> lib = [dev newLibraryWithSource:@(msl.c_str()) options:opt error:&e];
             if (!lib) fprintf(stderr, "%s\n%s\n", e.localizedDescription.UTF8String, msl.c_str());
             assert(lib);
@@ -108,16 +113,12 @@ int main() {
                 [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"main0"] error:&e];
             assert(pso);
 
-            MTLLogStateDescriptor* ld = [MTLLogStateDescriptor new];
-            ld.bufferSize = 4096;
-            id<MTLLogState> logs = [dev newLogStateWithDescriptor:ld error:&e];
-            assert(logs);
             __block int exhausted = 0;
             [logs addLogHandler:^(NSString*, NSString*, MTLLogLevel, NSString* message) {
                 if ([message containsString:@"shader loop budget exhausted (msl 0000000000001234 loop 2)"]) exhausted++;
             }];
             MTLCommandQueueDescriptor* qd = [MTLCommandQueueDescriptor new];
-            qd.logState = logs;
+            if (logs) qd.logState = logs;
             id<MTLCommandQueue> queue = [dev newCommandQueueWithDescriptor:qd];
 
             id<MTLBuffer> out = [dev newBufferWithLength:28 options:MTLResourceStorageModeShared];
@@ -140,7 +141,7 @@ int main() {
             assert(r[5] == 0);    // a loop with a switch is left at its head
             assert(r[6] == 1);    // nested loops too
             assert(r[3] == 1000);  // barrier loops have a budget of their own
-            assert(exhausted > 0);
+            assert(!logs || exhausted > 0);
             puts("[gnm-loop-budget-test] PASSED");
         } else {
             puts("[gnm-loop-budget-test] SKIPPED: needs macOS 15");
