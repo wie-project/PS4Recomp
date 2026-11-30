@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <mutex>
 #include <set>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
@@ -113,6 +114,23 @@ bool ReadAll(const std::string& path, std::vector<uint8_t>* out, size_t limit) {
     }
     close(fd);
     return got == out->size();
+}
+
+// The file's bytes, mapped; unmapped with the last reference. nullptr if it cannot be mapped, is
+// empty or larger than limit.
+dispatch_data_t MapFile(const std::string& path, size_t limit) {
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return nullptr;
+    struct stat st;
+    void* p = MAP_FAILED;
+    if (fstat(fd, &st) == 0 && st.st_size > 0 && (uint64_t)st.st_size <= limit)
+        p = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED) return nullptr;
+    const size_t n = (size_t)st.st_size;
+    return dispatch_data_create(p, n, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        munmap(p, n);
+    });
 }
 
 bool WriteAll(const std::string& path, const std::vector<uint8_t>& data) {
@@ -513,20 +531,26 @@ id<MTLFunction> Load(const Key& k, uint32_t stage, std::string* why) {
         }
     }
     const double t0 = CFAbsoluteTimeGetCurrent();
-    std::vector<uint8_t> data;
     const uint8_t* payload = nullptr;
     size_t payload_n = 0;
     std::string fail;
+    // The library keeps its bytes, so they are mapped from the file instead of read: macOS can
+    // drop the pages again. Entries are only ever replaced or unlinked, never rewritten in place.
+    dispatch_data_t dd = MapFile(PathOf(k), kMaxFileBytes);
+    const uint8_t* bytes = nullptr;
+    size_t bytes_n = 0;
+    dispatch_data_t whole = dd ? dispatch_data_create_map(dd, (const void**)&bytes, &bytes_n) : nullptr;
     id<MTLFunction> fn = nil;
-    if (!ReadAll(PathOf(k), &data, kMaxFileBytes)) {
+    if (!whole) {
         fail = "unreadable, empty or over the size limit";
-    } else if (Status s = Decode(data.data(), data.size(), k, stage, &payload, &payload_n); s != Status::kOk) {
+    } else if (Status s = Decode(bytes, bytes_n, k, stage, &payload, &payload_n); s != Status::kOk) {
         fail = StatusName(s);
     } else {
         @autoreleasepool {
-            dispatch_data_t dd = dispatch_data_create(payload, payload_n, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
             NSError* e = nil;
-            id<MTLLibrary> lib = [G.dev newLibraryWithData:dd error:&e];
+            id<MTLLibrary> lib =
+                [G.dev newLibraryWithData:dispatch_data_create_subrange(whole, (size_t)(payload - bytes), payload_n)
+                                    error:&e];
             if (!lib) {
                 fail = std::string("library: ") + (e ? e.localizedDescription.UTF8String : "unknown error");
             } else {

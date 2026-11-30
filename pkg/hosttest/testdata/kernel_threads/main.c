@@ -91,11 +91,7 @@ static uint64_t g_next_fn = 0x500000;
 static uint64_t guest_fn(recomp_fn_t fn) {
     const uint64_t addr = g_next_fn;
     g_next_fn += 0x10;
-    const uint64_t i1 = (addr >> DISPATCH_L1_SHIFT) & DISPATCH_LEVEL_MASK;
-    const uint64_t i2 = (addr >> DISPATCH_L2_SHIFT) & DISPATCH_LEVEL_MASK;
-    if (!g_dispatch_l1[i1]) g_dispatch_l1[i1] = (recomp_fn_t **)calloc(DISPATCH_LEVEL_SIZE, sizeof(recomp_fn_t *));
-    if (!g_dispatch_l1[i1][i2]) g_dispatch_l1[i1][i2] = (recomp_fn_t *)calloc(DISPATCH_LEVEL_SIZE, sizeof(recomp_fn_t));
-    g_dispatch_l1[i1][i2][addr & DISPATCH_LEVEL_MASK] = fn;
+    recomp_dispatch_set(addr, fn);
     return addr;
 }
 

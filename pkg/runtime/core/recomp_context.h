@@ -614,17 +614,64 @@ static inline void set_flags_dec_u8(GuestContext *ctx, uint8_t a, uint8_t res) {
 typedef void (*recomp_fn_t)(GuestContext *__restrict__ ctx);
 
 // Dispatch table: maps guest virtual address to compiled function pointer
-// Uses a 3-level page table covering the full 48-bit x86-64 user address space
-// (16 bits L1, 16 bits L2, 16 bits L3) with on-demand L2 and L3 allocation.
+// Uses a page table covering the full 48-bit x86-64 user address space: 16 bits L1, 16 bits L2,
+// 12 bits L3, with on-demand L2 and L3 allocation. An L3 entry stands for 16 guest bytes: it is
+// the function at the first of them (nearly every function is 16-byte aligned), or, when a
+// function starts at another one, a leaf of 16 functions tagged with DISPATCH_LEAF_TAG (functions
+// are 4-byte aligned). One entry per guest byte took 1.1 GB for a game with 140 MB of code.
+// The assembly lookup (DISPATCH_LOOKUP in the emitter's asm_trampoline.go) must match.
 #define DISPATCH_L1_SHIFT 32
 #define DISPATCH_L2_SHIFT 16
 #define DISPATCH_LEVEL_BITS 16
 #define DISPATCH_LEVEL_SIZE (65536) // 2^16 entries per level
 #define DISPATCH_LEVEL_MASK (0xFFFFULL)
+#define DISPATCH_L3_SHIFT 4
+#define DISPATCH_L3_SIZE (4096)
+#define DISPATCH_LEAF_SIZE (16)
+#define DISPATCH_LEAF_MASK (0xFULL)
+#define DISPATCH_LEAF_TAG (1ULL)
 
 extern recomp_fn_t **g_dispatch_l1[DISPATCH_LEVEL_SIZE];
 
 void recomp_register_fn(uint64_t guest_addr, recomp_fn_t fn);
+
+// The function registered at a guest address, NULL if there is none.
+static inline recomp_fn_t recomp_dispatch_find(uint64_t addr) {
+  if (addr >= (1ULL << 48)) return NULL;
+  recomp_fn_t **l2 = g_dispatch_l1[(addr >> DISPATCH_L1_SHIFT) & DISPATCH_LEVEL_MASK];
+  recomp_fn_t *l3 = l2 ? l2[(addr >> DISPATCH_L2_SHIFT) & DISPATCH_LEVEL_MASK] : NULL;
+  if (!l3) return NULL;
+  const uintptr_t e = (uintptr_t)l3[(addr & DISPATCH_LEVEL_MASK) >> DISPATCH_L3_SHIFT];
+  if (e & DISPATCH_LEAF_TAG)
+    return ((recomp_fn_t *)(e - DISPATCH_LEAF_TAG))[addr & DISPATCH_LEAF_MASK];
+  return (addr & DISPATCH_LEAF_MASK) ? NULL : (recomp_fn_t)e;
+}
+
+// Registers a function (recomp_register_fn); false without memory for the tables. Other threads
+// may look functions up meanwhile, but only one may register at a time.
+static inline bool recomp_dispatch_set(uint64_t addr, recomp_fn_t fn) {
+  recomp_fn_t ***l1 = &g_dispatch_l1[(addr >> DISPATCH_L1_SHIFT) & DISPATCH_LEVEL_MASK];
+  if (!*l1) *l1 = (recomp_fn_t **)calloc(DISPATCH_LEVEL_SIZE, sizeof(recomp_fn_t *));
+  if (!*l1) return false;
+  recomp_fn_t **l2 = &(*l1)[(addr >> DISPATCH_L2_SHIFT) & DISPATCH_LEVEL_MASK];
+  if (!*l2) *l2 = (recomp_fn_t *)calloc(DISPATCH_L3_SIZE, sizeof(recomp_fn_t));
+  if (!*l2) return false;
+  recomp_fn_t *l3 = &(*l2)[(addr & DISPATCH_LEVEL_MASK) >> DISPATCH_L3_SHIFT];
+  const uintptr_t e = (uintptr_t)*l3;
+  const uint64_t sub = addr & DISPATCH_LEAF_MASK;
+  if (e & DISPATCH_LEAF_TAG) {
+    ((recomp_fn_t *)(e - DISPATCH_LEAF_TAG))[sub] = fn;
+  } else if (sub == 0) {
+    *l3 = fn;
+  } else {
+    recomp_fn_t *leaf = (recomp_fn_t *)calloc(DISPATCH_LEAF_SIZE, sizeof(recomp_fn_t));
+    if (!leaf) return false;
+    leaf[0] = (recomp_fn_t)e;
+    leaf[sub] = fn;
+    __atomic_store_n((uintptr_t *)l3, (uintptr_t)leaf + DISPATCH_LEAF_TAG, __ATOMIC_RELEASE);
+  }
+  return true;
+}
 
 static inline void recomp_dump_guest_context(GuestContext *ctx) {
   if (!ctx) return;
@@ -658,25 +705,15 @@ static inline void recomp_dump_guest_context(GuestContext *ctx) {
 static inline void recomp_dispatch(GuestContext *ctx, uint64_t target) {
   uint64_t caller_rip = ctx->rip;
   ctx->rip = target;
-  if (__builtin_expect(target != 0 && target < (1ULL << 48), 1)) {
-    uint64_t l1_idx = (target >> DISPATCH_L1_SHIFT) & DISPATCH_LEVEL_MASK;
-    recomp_fn_t **l2 = g_dispatch_l1[l1_idx];
-    if (__builtin_expect(l2 != NULL, 1)) {
-      uint64_t l2_idx = (target >> DISPATCH_L2_SHIFT) & DISPATCH_LEVEL_MASK;
-      recomp_fn_t *l3 = l2[l2_idx];
-      if (__builtin_expect(l3 != NULL, 1)) {
-        recomp_fn_t fn = l3[target & DISPATCH_LEVEL_MASK];
-        if (__builtin_expect(fn != NULL, 1)) {
+  recomp_fn_t fn = target ? recomp_dispatch_find(target) : NULL;
+  if (__builtin_expect(fn != NULL, 1)) {
 #if defined(RECOMP_ARM64_ASM)
-          extern void recomp_enter_guest(GuestContext *ctx, uint64_t target_fn);
-          recomp_enter_guest(ctx, (uint64_t)fn);
+    extern void recomp_enter_guest(GuestContext *ctx, uint64_t target_fn);
+    recomp_enter_guest(ctx, (uint64_t)fn);
 #else
-          fn(ctx);
+    fn(ctx);
 #endif
-          return;
-        }
-      }
-    }
+    return;
   }
   uint64_t ret_addr = 0;
   if (ctx->mem_base && ctx->rsp < ctx->mem_size) {

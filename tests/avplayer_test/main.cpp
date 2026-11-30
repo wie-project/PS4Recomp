@@ -141,11 +141,7 @@ void FakeRead(GuestContext *ctx) {
 }
 
 void RegisterGuestFunction(uint64_t addr, recomp_fn_t fn) {
-    recomp_fn_t **&l2 = g_dispatch_l1[(addr >> DISPATCH_L1_SHIFT) & DISPATCH_LEVEL_MASK];
-    if (!l2) l2 = (recomp_fn_t **)calloc(DISPATCH_LEVEL_SIZE, sizeof(recomp_fn_t *));
-    recomp_fn_t *&l3 = l2[(addr >> DISPATCH_L2_SHIFT) & DISPATCH_LEVEL_MASK];
-    if (!l3) l3 = (recomp_fn_t *)calloc(DISPATCH_LEVEL_SIZE, sizeof(recomp_fn_t));
-    l3[addr & DISPATCH_LEVEL_MASK] = fn;
+    recomp_dispatch_set(addr, fn);
 }
 
 GuestContext MakeContext(uint64_t stack_top) {

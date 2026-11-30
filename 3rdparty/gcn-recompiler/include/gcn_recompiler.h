@@ -816,6 +816,10 @@ GCN_API gcn_status gcn_shader_deserialize(const void* data, size_t size, uint64_
 /* Independent copy of a shader for the same program loaded at guest address code_addr. */
 GCN_API gcn_shader* gcn_shader_clone(const gcn_shader* s, uint64_t code_addr);
 
+/* Frees the shader's SPIR-V and, with msl != 0, its MSL. Everything else (info, bindings, the
+ * specialization and the functions that compare it with a draw) stays usable. */
+GCN_API void gcn_shader_release_code(gcn_shader* s, int msl);
+
 /* ---- RectList ---------------------------------------------------------------------------- */
 
 /* A RectList draw (primitive type 17) gives 3 vertices per rectangle; the GPU makes the 4th.

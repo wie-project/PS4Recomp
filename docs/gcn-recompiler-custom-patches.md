@@ -397,3 +397,9 @@ Hogwarts Legacy binds 1x1 RGBA8 T#s to depth-compare instructions. No authoritat
   - Runtime side: `IsBufferFill` in `pkg/runtime/modules/libSceGnmDriver/ps4_gnm_buffer_fill.h`; test `tests/gnm_metal_test/volume_target.mm` (`go test ./pkg/runtime -run TestMetalRenderedVolume`)
 - **Rationale**: shadPS4 takes a compute shader that writes CMASK/HTILE without reading it for a metadata clear only when the shader has no XOR (`Rasterizer::IsComputeMetaClear`): tiled metadata addressing XORs, a clear does not. `Info::has_bitwise_xor` was collected (and kept in the shader cache) but not reported. Hollow Knight: Silksong clears CMASK with a shader that reads a 16-byte value and a 4-byte size; the renderer's fill test allowed one constant input only (it rejects Hogwarts Legacy's sort stages), so the clear was not taken and the menu stayed black.
 - **Implementation**: the API reports the flag; the runtime accepts more than one small constant input for a fill only from a shader without XOR. Nothing else in the translation changes.
+
+### 6.21 `gcn_shader_release_code`
+- **Files**: `include/gcn_recompiler.h`, `src/api/gcn_shader_cache.cpp`. Runtime side: `ps4_gnm_shader_cache.mm`, `FinishShader` in `ps4_gnm_draw.mm`.
+- **Rationale**: the renderer's translation cache kept every entry's SPIR-V and MSL in memory although its templates only serve the compatibility check (Hogwarts Legacy: about 290 MB together with the copies of the shaders in use). To bound that memory the cache was limited to 160 MB on disk, less than one area of the game needs, so every session evicted and translated shaders again.
+- **Implementation**: frees the SPIR-V and optionally the MSL of a shader; nothing else in it refers to them. Linking (tessellation, geometry, RectList) needs the SPIR-V and is not called for such shaders.
+- **Test**: `go test ./pkg/runtime -run TestMetalShaderStore`.

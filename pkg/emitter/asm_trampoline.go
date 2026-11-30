@@ -465,7 +465,7 @@ Lx87_fcos_host:
     ret
 .endm
 
-// Three-level dispatch table lookup of the guest RIP in x0; branches to the recompiled
+// Dispatch table lookup (recomp_context.h) of the guest RIP in x0; branches to the recompiled
 // function, or falls through to 99 when the target is unknown.
 .macro DISPATCH_LOOKUP
     adrp x16, _g_dispatch_l1@PAGE
@@ -478,7 +478,15 @@ Lx87_fcos_host:
     and  x17, x17, #0xffff
     ldr  x16, [x16, x17, lsl #3]
     cbz  x16, 99f
-    and  x17, x0, #0xffff
+    ubfx x17, x0, #4, #12
+    ldr  x16, [x16, x17, lsl #3] // function at the 16-byte block, or a tagged leaf
+    and  x17, x0, #0xf
+    tbnz x16, #0, 96f
+    cbnz x17, 99f
+    cbz  x16, 99f
+    br   x16
+96:
+    sub  x16, x16, #1
     ldr  x16, [x16, x17, lsl #3]
     cbz  x16, 99f
     br   x16

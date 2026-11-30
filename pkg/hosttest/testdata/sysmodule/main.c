@@ -45,11 +45,7 @@
 recomp_fn_t **g_dispatch_l1[DISPATCH_LEVEL_SIZE];
 
 void recomp_register_fn(uint64_t guest_addr, recomp_fn_t fn) {
-    uint64_t i1 = (guest_addr >> DISPATCH_L1_SHIFT) & DISPATCH_LEVEL_MASK;
-    uint64_t i2 = (guest_addr >> DISPATCH_L2_SHIFT) & DISPATCH_LEVEL_MASK;
-    if (!g_dispatch_l1[i1]) g_dispatch_l1[i1] = calloc(DISPATCH_LEVEL_SIZE, sizeof(recomp_fn_t *));
-    if (!g_dispatch_l1[i1][i2]) g_dispatch_l1[i1][i2] = calloc(DISPATCH_LEVEL_SIZE, sizeof(recomp_fn_t));
-    g_dispatch_l1[i1][i2][guest_addr & DISPATCH_LEVEL_MASK] = fn;
+    recomp_dispatch_set(guest_addr, fn);
 }
 
 int ps4_vfs_resolve(const char *guest_path, char *out, size_t out_size) {

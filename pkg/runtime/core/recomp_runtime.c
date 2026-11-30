@@ -334,25 +334,10 @@ void recomp_register_fn(uint64_t guest_addr, recomp_fn_t fn) {
   if (guest_addr >= (1ULL << 48)) {
     return;
   }
-  uint64_t l1_idx = (guest_addr >> DISPATCH_L1_SHIFT) & DISPATCH_LEVEL_MASK;
-  if (!g_dispatch_l1[l1_idx]) {
-    g_dispatch_l1[l1_idx] =
-        (recomp_fn_t **)calloc(DISPATCH_LEVEL_SIZE, sizeof(recomp_fn_t *));
-    if (!g_dispatch_l1[l1_idx]) {
-      perror("calloc dispatch L2 table");
-      abort();
-    }
+  if (!recomp_dispatch_set(guest_addr, fn)) {
+    perror("calloc dispatch table");
+    abort();
   }
-  uint64_t l2_idx = (guest_addr >> DISPATCH_L2_SHIFT) & DISPATCH_LEVEL_MASK;
-  if (!g_dispatch_l1[l1_idx][l2_idx]) {
-    g_dispatch_l1[l1_idx][l2_idx] =
-        (recomp_fn_t *)calloc(DISPATCH_LEVEL_SIZE, sizeof(recomp_fn_t));
-    if (!g_dispatch_l1[l1_idx][l2_idx]) {
-      perror("calloc dispatch L3 table");
-      abort();
-    }
-  }
-  g_dispatch_l1[l1_idx][l2_idx][guest_addr & DISPATCH_LEVEL_MASK] = fn;
 }
 
 static size_t parse_mem_size_str(const char *str) {
@@ -685,11 +670,13 @@ GuestContext *recomp_init_runtime_file(const char *image_filename,
          image_sz, (double)ctx->mem_size / (1024.0 * 1024.0));
 
   if (sz > 0) {
-    size_t nread = fread(ctx->mem_base, 1, sz, fp);
-    if (nread != (size_t)sz) {
-      fprintf(stderr,
-              "[ps4-recomp] Warning: only read %zu of %ld bytes from %s\n",
-              nread, sz, path);
+    // Mapped, not read: pages the game does not write stay backed by the file, so macOS can drop
+    // them under memory pressure instead of compressing or swapping them.
+    if (mmap(ctx->mem_base, image_sz, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE, fileno(fp), 0) ==
+        MAP_FAILED) {
+      fprintf(stderr, "[ps4-recomp] Failed to map %s: %s\n", path, strerror(errno));
+      fclose(fp);
+      return NULL;
     }
   }
   fclose(fp);
@@ -1013,9 +1000,13 @@ void recomp_free_runtime(GuestContext *ctx) {
   for (size_t i = 0; i < DISPATCH_LEVEL_SIZE; i++) {
     if (g_dispatch_l1[i]) {
       for (size_t j = 0; j < DISPATCH_LEVEL_SIZE; j++) {
-        if (g_dispatch_l1[i][j]) {
-          free(g_dispatch_l1[i][j]);
+        recomp_fn_t *l3 = g_dispatch_l1[i][j];
+        for (size_t k = 0; l3 && k < DISPATCH_L3_SIZE; k++) {
+          const uintptr_t e = (uintptr_t)l3[k];
+          if (e & DISPATCH_LEAF_TAG)
+            free((void *)(e - DISPATCH_LEAF_TAG));
         }
+        free(l3);
       }
       free(g_dispatch_l1[i]);
       g_dispatch_l1[i] = NULL;

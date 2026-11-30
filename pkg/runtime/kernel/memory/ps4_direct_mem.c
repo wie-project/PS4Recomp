@@ -527,6 +527,13 @@ static int dm_release(GuestContext *ctx, off_t physAddr, size_t length, bool che
     }
     for (DirectMemBlock *b = g_direct_blocks; b; b = b->next) {
         if (b->phys_offset >= start && b->phys_offset < end && !b->is_free) {
+            // Fresh pages give the memory back to the host (madvise(MADV_DONTNEED) does not on
+            // macOS). No guest range maps them any more.
+            if (g_phys_base && (uint64_t)b->phys_offset + b->size <= g_phys_size &&
+                mmap(g_phys_base + b->phys_offset, b->size, PROT_READ | PROT_WRITE,
+                     MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0) == MAP_FAILED)
+                fprintf(stderr, "[ps4-mem] ERROR: cannot release direct memory 0x%llx+0x%zx: %d\n",
+                        (unsigned long long)b->phys_offset, b->size, errno);
             b->is_free = 1;
             b->mapped_guest_vaddr = 0;
         }
