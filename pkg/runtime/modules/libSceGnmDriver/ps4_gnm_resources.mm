@@ -4834,6 +4834,20 @@ bool TextureCache::DepthHoldsImage(const ImageDesc& img) const {
     return !c || c->write_order <= d->write_order;
 }
 
+bool TextureCache::StencilHoldsImage(const ImageDesc& img, uint64_t z_address) const {
+    if (img.pixel.compressed || img.pixel.bytes_per_block != 1) return false;
+    TimedLock lk(mutex_);
+    const auto extent = [&](const Entry* c) { return c->width >= img.width && c->height >= img.height; };
+    const Entry* d = LastWrittenLocked(z_address, Entry::Depth, extent);
+    if (!d) return false;
+    const Entry* c = LastWrittenLocked(img.address, Entry::Color, [&](const Entry* e) {
+        // a storage image over the whole plane is copied into the stencil (SyncStorageToStencil)
+        if (e->mtl_format == MTLPixelFormatR8Uint && e->width == d->width && e->height == d->height) return false;
+        return GetPixelFormat(e->dfmt, e->nfmt).bytes_per_block == 1 && extent(e);
+    });
+    return !c || c->write_order <= d->write_order;
+}
+
 bool TextureCache::CloneGpuTexture(uint64_t src_addr, uint64_t dst_addr, uint64_t written_bytes,
                                    id<MTLTexture>* src_out, id<MTLTexture>* dst_out, int* kind_out) {
     if (!device_ || src_addr == dst_addr) return false;

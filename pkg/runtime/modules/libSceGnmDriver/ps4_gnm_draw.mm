@@ -6427,7 +6427,7 @@ id<MTLTexture> DepthTargetAsColor(const ImageDesc& img) {
 
 id<MTLTexture> StencilPlaneDepth(const ImageDesc& img) {
     auto sz = S.stencil_to_z.find(img.address);
-    if (sz == S.stencil_to_z.end()) return nil;
+    if (sz == S.stencil_to_z.end() || !S.tex->StencilHoldsImage(img, sz->second)) return nil;
     id<MTLTexture> dt = DepthTargetFor(sz->second, img);
     return dt && dt.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? dt : nil;
 }

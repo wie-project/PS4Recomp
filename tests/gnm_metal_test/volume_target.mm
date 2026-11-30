@@ -206,6 +206,35 @@ int main() {
         Check(!cache.DepthHoldsImage(read), "a color surface written later");
         Check(cache.GetDepthTarget(depth) != nil && cache.DepthHoldsImage(read), "the depth target written again");
 
+        // An image at the stencil address of that depth target: its stencil plane only as an 8-bit
+        // image that fits. Hogwarts Legacy reuses the memory for 34x34 blocks of virtual texture
+        // pages, which read (stencil, 0, 0, 1) (lilac floor).
+        ImageDesc plane = read;
+        plane.address = 327680;
+        plane.dfmt = DataFormat::Format8;
+        plane.nfmt = NumberFormat::Uint;
+        plane.pixel = GetPixelFormat(plane.dfmt, plane.nfmt);
+        Check(cache.StencilHoldsImage(plane, 262144), "an 8-bit read of the stencil plane");
+        Check(!cache.StencilHoldsImage(plane, 131072), "no depth target there");
+        other = plane;
+        other.width = 128;
+        Check(!cache.StencilHoldsImage(other, 262144), "an image larger than the stencil plane");
+        other = plane;
+        other.dfmt = DataFormat::Format32_32_32_32;
+        other.pixel = GetPixelFormat(other.dfmt, other.nfmt);
+        Check(!cache.StencilHoldsImage(other, 262144), "a 128-bit image is no stencil plane");
+        Check(cache.GetStorageTexture(other) != nil && cache.StencilHoldsImage(plane, 262144),
+              "a surface of another texel size leaves the plane");
+        Check(cache.GetStorageTexture(plane) != nil && cache.StencilHoldsImage(plane, 262144),
+              "a storage image over the whole plane is copied into the stencil");
+        other = plane;
+        other.width = other.height = other.pitch = 32;
+        Check(cache.StencilHoldsImage(other, 262144), "a smaller read of the plane");
+        Check(cache.GetStorageTexture(other) != nil && !cache.StencilHoldsImage(other, 262144),
+              "a smaller 8-bit surface written later");
+        Check(cache.GetDepthTarget(depth) != nil && cache.StencilHoldsImage(other, 262144),
+              "depth and stencil written again");
+
         // Which dispatches over former CMASK/HTILE memory may be its fast clear: a fill, and no shader
         // that computes something there.
         struct Buf {

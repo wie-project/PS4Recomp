@@ -935,6 +935,9 @@ public:
     // size and extent fit, and no color surface there that fits was written later. Otherwise the
     // memory was a depth surface once and holds something else now (a streamed texture).
     bool DepthHoldsImage(const ImageDesc& img) const;
+    // The same for an image at the stencil address of the depth target at z_address: an 8-bit image
+    // that fits it. The address alone says nothing: the game reuses that memory.
+    bool StencilHoldsImage(const ImageDesc& img, uint64_t z_address) const;
     // Another depth surface of the same memory, format and size but a different sample count
     // (PS4 Pro checkerboard rendering uses one buffer as 2x and as 1x depth); nil if none.
     id<MTLTexture> FindDepthSibling(const DepthTarget& db, id<MTLTexture> self) const;
