@@ -1005,6 +1005,7 @@ GCN_API void gcn_shader_get_info(const gcn_shader* s, gcn_shader_info* o) {
     o->instance_offset_sgpr = s->spec.fetch_shader_data.instance_offset_sgpr;
     o->mrt_mask = info.mrt_mask;
     o->has_discard = info.has_discard;
+    o->has_bitwise_xor = info.has_bitwise_xor;
     o->uses_dma = info.uses_dma;
     o->uses_guest_memory = info.uses_guest_memory;
     o->null_image_reads = info.null_image_reads;

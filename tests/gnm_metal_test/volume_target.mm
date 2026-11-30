@@ -212,14 +212,19 @@ int main() {
             bool is_written, guest;
             uint32_t bytes = 16;
         };
-        const auto is_fill = [](std::vector<Buf> b, bool images) {
-            return ps4gnm::IsBufferFill(b, images, [](const Buf& x) { return x.guest; },
+        const auto is_fill = [](std::vector<Buf> b, bool images, bool xor_ = true) {
+            return ps4gnm::IsBufferFill(b, images, xor_, [](const Buf& x) { return x.guest; },
                                         [&](uint32_t i) { return b[i].bytes; });
         };
         Check(is_fill({{true, true}, {false, true}}, false), "a fill with its value buffer");
         Check(is_fill({{true, true}, {false, false}, {true, false}}, false), "buffers of the recompiler do not count");
         Check(!is_fill({{true, true}, {true, true}, {false, true}}, false), "two outputs: skinning");
         Check(!is_fill({{true, true}, {false, true}, {false, true}}, false), "two inputs: a sort stage");
+        // Silksong's CMASK clear: a 16-byte value and a 4-byte size, no XOR (shadPS4 IsComputeMetaClear)
+        Check(is_fill({{false, true, 16}, {false, true, 4}, {true, true, 4096}}, false, false),
+              "two constant inputs without XOR: a clear");
+        Check(!is_fill({{false, true, 16}, {false, true, 32768}, {true, true, 4096}}, false, false),
+              "a large input without XOR: a copy");
         Check(!is_fill({{true, true}}, true), "an image input");
         Check(!is_fill({{false, true}}, false), "no output");
         Check(!is_fill({{true, true, 32768}, {false, true, 32768}}, false), "a copy of HTILE");

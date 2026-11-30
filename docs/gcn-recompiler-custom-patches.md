@@ -389,3 +389,11 @@ Hogwarts Legacy binds 1x1 RGBA8 T#s to depth-compare instructions. No authoritat
 - **Implementation**: `UniformReadFirstLanePass` runs on the unstructured SSA program. The phi of a loop header counts as uniform when the loop is natural, has one entry edge, is entered with a uniform value, and all back edges bring the same uniform value; a value computed from it counts only inside that loop, as lanes leave it in different iterations. A `v_readfirstlane` of such a value is replaced by the value. Only wave64 compute shaders that run as 32-wide subgroups are affected.
 - **Limits**: with EXEC empty at the read, GCN returns lane 0's register, which can be older; no active lane can use it. LDS reads stay divergent (`CS 0x200286a000`, `0x2000c71000`).
 - **Result** (Hogwarts Legacy, M4 Max, 1920x1080): 68 threadgroup barriers -> 0 in the translated `0x2002a2e800`.
+
+### 6.20 `has_bitwise_xor` in `gcn_shader_info`
+- **Files**:
+  - `3rdparty/gcn-recompiler/include/gcn_recompiler.h` (`gcn_shader_info::has_bitwise_xor`)
+  - `3rdparty/gcn-recompiler/src/api/gcn_recompiler.cpp` (filled from `Info::has_bitwise_xor`)
+  - Runtime side: `IsBufferFill` in `pkg/runtime/modules/libSceGnmDriver/ps4_gnm_buffer_fill.h`; test `tests/gnm_metal_test/volume_target.mm` (`go test ./pkg/runtime -run TestMetalRenderedVolume`)
+- **Rationale**: shadPS4 takes a compute shader that writes CMASK/HTILE without reading it for a metadata clear only when the shader has no XOR (`Rasterizer::IsComputeMetaClear`): tiled metadata addressing XORs, a clear does not. `Info::has_bitwise_xor` was collected (and kept in the shader cache) but not reported. Hollow Knight: Silksong clears CMASK with a shader that reads a 16-byte value and a 4-byte size; the renderer's fill test allowed one constant input only (it rejects Hogwarts Legacy's sort stages), so the clear was not taken and the menu stayed black.
+- **Implementation**: the API reports the flag; the runtime accepts more than one small constant input for a fill only from a shader without XOR. Nothing else in the translation changes.

@@ -359,6 +359,9 @@ typedef struct gcn_shader_info {
     int32_t instance_offset_sgpr;     /* ... to the instance index (-1) */
     uint32_t mrt_mask;                /* PS: render targets exported (bit n = MRTn => [[color(n)]]) */
     bool has_discard;
+    bool has_bitwise_xor;             /* the shader XORs (v_xor/s_xor): tiled metadata addressing or
+                                         a sort network, the shadPS4 heuristic for a compute write
+                                         of CMASK/HTILE that is not a clear */
     bool uses_dma;                    /* always false with the Metal profile */
     bool uses_guest_memory;           /* buffer accesses through V#s loaded at run time: see
                                          GCN_GUEST_* (bind the page table and fault buffer) */

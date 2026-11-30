@@ -4315,7 +4315,8 @@ struct BindCtx {
 };
 
 bool IsBufferFill(const Shader* s, const std::vector<uint32_t>& flat) {
-    return ps4gnm::IsBufferFill(s->bufs, !s->imgs.empty(), [](const auto& b) { return b.type == GCN_BUFFER_GUEST; },
+    return ps4gnm::IsBufferFill(s->bufs, !s->imgs.empty(), s->info.has_bitwise_xor,
+                                [](const auto& b) { return b.type == GCN_BUFFER_GUEST; },
                                 [&](uint32_t i) {
                                     uint32_t v[4];
                                     gcn_buffer_desc bd{};
