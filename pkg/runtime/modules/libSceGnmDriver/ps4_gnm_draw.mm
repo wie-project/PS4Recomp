@@ -3138,7 +3138,12 @@ bool StoreMslInDiskCache(uint64_t mh, const char* msl) {
     const uint64_t fs_t0 = ps4_hitch_now_ns();
     char path[1200];
     snprintf(path, sizeof(path), "%s/%016llx.metal", S.msl_cache_dir.c_str(), (unsigned long long)mh);
-    const bool is_new = S.msl_on_disk.insert(mh).second; // CP thread only, filled at startup
+    bool is_new; // the CP thread, and the encoder thread for the stages of GS and tessellated draws
+    {
+        static std::mutex& mu = *new std::mutex;
+        std::lock_guard<std::mutex> lk(mu);
+        is_new = S.msl_on_disk.insert(mh).second; // filled at startup
+    }
     if (!is_new) {
         ps4gnm_shader_cache::MarkUsed(path); // asynchronous
     } else {
@@ -7846,7 +7851,7 @@ void RefreshShaderBindings(Shader* s) {
 }
 
 id<MTLFunction> CompileStageFn(const char* raw_msl, bool invariant_pos, const char* entry_name,
-                               const char* tag, uint64_t code_addr, const char* fallback_entry = nullptr) {
+                               const char* tag, uint64_t code_addr) {
     if (!raw_msl || !raw_msl[0]) return nil;
     const std::string msl_str = FinalMslStr(raw_msl, invariant_pos);
     const uint64_t mh = Fnv(msl_str.data(), msl_str.size());
@@ -7870,8 +7875,6 @@ id<MTLFunction> CompileStageFn(const char* raw_msl, bool invariant_pos, const ch
         S.libs[mh] = lib;
     }
     id<MTLFunction> fn = NewSpecializedFunction(lib, [NSString stringWithUTF8String:entry_name]);
-    if (!fn && fallback_entry)
-        fn = NewSpecializedFunction(lib, [NSString stringWithUTF8String:fallback_entry]);
     return fn;
 }
 
@@ -8132,12 +8135,17 @@ const TessPipelineState* GetTessPipelines(Shader* ls, Shader* hs, Shader* vs, Sh
     return &ins.first->second;
 }
 
+// A stage of a geometry shader set, compiled once a draw needs it.
+struct GsStage {
+    std::string msl; // FinalMslStr
+    std::shared_ptr<ps4gnm_kernels::Job> job;
+    id<MTLFunction> fn = nil;
+    bool failed = false;
+};
+
 struct GsShaderCacheEntry {
-    id<MTLFunction> es_fn = nil;
-    id<MTLFunction> es_u16_fn = nil;
-    id<MTLFunction> es_u32_fn = nil;
-    id<MTLFunction> gs_fn = nil;
-    id<MTLFunction> vs_fn = nil;
+    GsStage es[3]; // by index mode: none, u16, u32
+    GsStage gs, vs;
     uint32_t es_stride = 0;
     uint32_t record_stride = 0;
     uint32_t index_slots = 0;
@@ -8172,11 +8180,45 @@ static std::unordered_map<uint64_t, GsShaderCacheEntry>& s_gs_shaders =
 static std::unordered_map<std::string, GsPipelineState>& s_gs_pipelines =
     *new std::unordered_map<std::string, GsPipelineState>;
 
+void StartGsStage(GsStage& g) {
+    if (g.fn || g.failed || g.job || g.msl.empty() || !S.kernels) return;
+    const uint64_t mh = Fnv(g.msl.data(), g.msl.size());
+    StoreMslInDiskCache(mh, g.msl.c_str());
+    g.job = S.kernels->Start(mh, g.msl, nullptr, ps4gnm_kernels::Compiler::kDraw);
+}
+
+// Waits for the stage's compile (compiles it here with PS4_GNM_SYNC_COMPILE / _KERNELS).
+bool FinishGsStage(GsStage& g, uint64_t gs_addr) {
+    if (g.fn || g.failed || g.msl.empty()) return g.fn != nil;
+    id<MTLLibrary> lib = nil;
+    NSError* e = nil;
+    const double t0 = CFAbsoluteTimeGetCurrent();
+    if (g.job) {
+        g.job->Wait();
+        lib = g.job->Library();
+    } else {
+        lib = [S.dev newLibraryWithSource:@(g.msl.c_str()) options:CompileOptions() error:&e];
+        g_compile.lib_sync.Add((CFAbsoluteTimeGetCurrent() - t0) * 1000.0);
+    }
+    g_hitch.mtl_ms += (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
+    if (lib) {
+        g.fn = NewSpecializedFunction(lib, @"main0");
+        if (!g.fn) g.fn = NewSpecializedFunction(lib, @"bb_gs_pass"); // the pass-through VS
+    }
+    if (!g.fn) {
+        g.failed = true;
+        RLog("msl-fail", "Metal rejected a stage of geometry shader 0x%llx: %s", (unsigned long long)gs_addr,
+             g.job ? g.job->Error().c_str() : e ? e.localizedDescription.UTF8String : "no main0");
+    }
+    return g.fn != nil;
+}
+
+// *compiling: nullptr was returned because the shaders are still compiling in the background.
 const GsPipelineState* GetGsPipelines(Shader* es, Shader* gs, Shader* ps,
                                       const RenderState& rs, const uint32_t color_fmt[8],
                                       const uint32_t write_mask[8], uint32_t depth_fmt,
                                       uint32_t samples, bool alpha_to_cov, uint32_t index_mode,
-                                      bool emulate_depth_neg_one_to_one) {
+                                      bool emulate_depth_neg_one_to_one, bool* compiling) {
     if (!es || !gs) return nullptr;
 
     std::string key;
@@ -8216,11 +8258,11 @@ const GsPipelineState* GetGsPipelines(Shader* es, Shader* gs, Shader* ps,
         if (gcn_compile_gs_shaders_msl(es->sh, gs->sh, emulate_depth_neg_one_to_one, &S.msl, &gset)) {
             RefreshShaderBindings(es);
             RefreshShaderBindings(gs);
-            entry.es_fn = CompileStageFn(gset.es_msl, false, "main0", "GS ES", es->code_addr);
-            entry.es_u16_fn = CompileStageFn(gset.es_u16_msl, false, "main0", "GS ES u16", es->code_addr);
-            entry.es_u32_fn = CompileStageFn(gset.es_u32_msl, false, "main0", "GS ES u32", es->code_addr);
-            entry.gs_fn = CompileStageFn(gset.gs_msl, false, "main0", "GS Kernel", gs->code_addr);
-            entry.vs_fn = CompileStageFn(gset.vs_msl, true, "main0", "GS PassThrough VS", gs->code_addr, "bb_gs_pass");
+            entry.es[0].msl = FinalMslStr(gset.es_msl, false);
+            entry.es[1].msl = FinalMslStr(gset.es_u16_msl, false);
+            entry.es[2].msl = FinalMslStr(gset.es_u32_msl, false);
+            entry.gs.msl = FinalMslStr(gset.gs_msl, false);
+            entry.vs.msl = FinalMslStr(gset.vs_msl, true);
             entry.es_stride = gset.es_stride;
             entry.record_stride = gset.record_stride;
             entry.index_slots = gset.index_slots;
@@ -8233,7 +8275,7 @@ const GsPipelineState* GetGsPipelines(Shader* es, Shader* gs, Shader* ps,
             entry.gs_local_size[0] = std::max(1u, gset.gs_local_size[0]);
             entry.gs_local_size[1] = std::max(1u, gset.gs_local_size[1]);
             entry.gs_local_size[2] = std::max(1u, gset.gs_local_size[2]);
-            entry.valid = entry.es_fn != nil && entry.gs_fn != nil && entry.vs_fn != nil;
+            entry.valid = true;
         } else {
             RLog("gs-fail", "gcn_compile_gs_shaders_msl failed (ES=0x%llx GS=0x%llx): %s",
                  (unsigned long long)es->code_addr, (unsigned long long)gs->code_addr,
@@ -8242,17 +8284,31 @@ const GsPipelineState* GetGsPipelines(Shader* es, Shader* gs, Shader* ps,
         gcn_free_gs_shaders_msl(&gset);
         sit = s_gs_shaders.emplace(sh_key, entry).first;
     }
-    const GsShaderCacheEntry& gsh = sit->second;
+    GsShaderCacheEntry& gsh = sit->second;
     if (!gsh.valid) {
         s_gs_pipelines.emplace(key, GsPipelineState{});
         return nullptr;
     }
 
-    id<MTLFunction> es_fn = index_mode == 1 ? gsh.es_u16_fn : index_mode == 2 ? gsh.es_u32_fn : gsh.es_fn;
-    if (!es_fn) {
+    // ES and GS start before either is waited for: they compile in parallel. As in GetGfxPipeline, a draw
+    // with depth is skipped meanwhile, one without waits.
+    GsStage* const stages[3] = {&gsh.es[index_mode == 1 ? 1 : index_mode == 2 ? 2 : 0], &gsh.gs, &gsh.vs};
+    StartGsStage(*stages[0]);
+    StartGsStage(*stages[1]);
+    // not queued: the pass-through VS is a few lines (about 4 ms), and its entry point is not main0
+    for (GsStage* g : stages) {
+        if (g->job && !g->job->Done() && depth_fmt) {
+            *compiling = true;
+            return nullptr;
+        }
+    }
+    bool compiled = true;
+    for (GsStage* g : stages) compiled &= FinishGsStage(*g, gs->code_addr);
+    if (!compiled) {
         s_gs_pipelines.emplace(key, GsPipelineState{});
         return nullptr;
     }
+    id<MTLFunction> es_fn = stages[0]->fn;
 
     NSError* err = nil;
     MTLComputePipelineDescriptor* es_desc = [[MTLComputePipelineDescriptor alloc] init];
@@ -8270,7 +8326,7 @@ const GsPipelineState* GetGsPipelines(Shader* es, Shader* gs, Shader* ps,
     }
 
     err = nil;
-    id<MTLComputePipelineState> gs_pso = [S.dev newComputePipelineStateWithFunction:gsh.gs_fn error:&err];
+    id<MTLComputePipelineState> gs_pso = [S.dev newComputePipelineStateWithFunction:gsh.gs.fn error:&err];
     if (!gs_pso) {
         RLog("pso-fail", "GS compute pipeline failed: %s",
              err ? err.localizedDescription.UTF8String : "unknown");
@@ -8279,7 +8335,7 @@ const GsPipelineState* GetGsPipelines(Shader* es, Shader* gs, Shader* ps,
     }
 
     MTLRenderPipelineDescriptor* d = [MTLRenderPipelineDescriptor new];
-    d.vertexFunction = gsh.vs_fn;
+    d.vertexFunction = gsh.vs.fn;
     d.fragmentFunction = (ps && !rs.raster.rasterizer_discard) ? PipelineFn(ps) : nil;
     for (int i = 0; i < 8; ++i) {
         if (!color_fmt[i]) continue;
@@ -10984,7 +11040,7 @@ bool PrepareTessDraw(const uint32_t* regs, const DrawArgs& args,
             for (int k = 0; k < 4; ++k) r.ps_rt.fs.color_buffers[i].swizzle[k] = (uint8_t)ex[k];
         }
         DropUnboundZExport(r.ps_rt, rs);
-        ps = GetShader(GCN_HW_PS, GCN_SW_FRAGMENT, r.ps_rt, r.ps_addr, r.ps_ud, false);
+        ps = GetDrawShader(GCN_HW_PS, GCN_SW_FRAGMENT, r.ps_rt, r.ps_addr, r.ps_ud, rs.depth.bound);
         if (ps && !ps->fn && ShaderCompiling(ps)) {
             NoteDrawPendingCompile();
             g_hitch.pending_draws++;
@@ -11096,7 +11152,7 @@ bool PrepareGsDraw(const uint32_t* regs, const DrawArgs& args,
             for (int k = 0; k < 4; ++k) r.ps_rt.fs.color_buffers[i].swizzle[k] = (uint8_t)ex[k];
         }
         DropUnboundZExport(r.ps_rt, rs);
-        ps = GetShader(GCN_HW_PS, GCN_SW_FRAGMENT, r.ps_rt, r.ps_addr, r.ps_ud, false);
+        ps = GetDrawShader(GCN_HW_PS, GCN_SW_FRAGMENT, r.ps_rt, r.ps_addr, r.ps_ud, rs.depth.bound);
         if (ps && !ps->fn && ShaderCompiling(ps)) {
             NoteDrawPendingCompile();
             g_hitch.pending_draws++;
@@ -12465,9 +12521,14 @@ void EncodeGsDraw(DrawRec& r) {
     const bool a2c = (regs[0xA2DC] & 1) != 0;
     const bool emulate_depth_neg_one_to_one =
         ((regs[0xA204] >> 19) & 1u) == 0 && !S.profile.supports_depth_clip_control;
+    bool gs_compiling = false;
     const GsPipelineState* gpipe =
         GetGsPipelines(es, gs, ps, rs, color_fmt, write_mask, depth_fmt, samples, a2c, index_mode,
-                       emulate_depth_neg_one_to_one);
+                       emulate_depth_neg_one_to_one, &gs_compiling);
+    if (!gpipe && gs_compiling) {
+        NoteDrawPendingCompile();
+        return;
+    }
     if (!gpipe) {
         NoteSkip(SkipReason::PipelineFailed);
         return;
