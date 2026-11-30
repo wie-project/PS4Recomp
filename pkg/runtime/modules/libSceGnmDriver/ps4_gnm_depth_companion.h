@@ -7,12 +7,22 @@
 
 namespace ps4gnm {
 
+// Whether a draw can change depth values: a write needs the depth test (Metal's depthWriteEnabled as
+// MakeDepthStencilDescriptor sets it). A stencil test or write does not change them.
+inline bool DepthValuesChange(bool depth_test, bool depth_write, bool cleared_on_load) {
+    return (depth_test && depth_write) || cleared_on_load;
+}
+
+inline bool CompanionCurrent(bool made, uint64_t version, uint64_t source_version) {
+    return made && version == source_version;
+}
+
 // A current companion is a separate allocation, not the guest depth surface it
 // represents. Texture views of that companion must still count as attachments.
 inline bool IndependentDepthCompanion(id<MTLTexture> companion, uint64_t version, uint64_t source_version,
                                       id<MTLTexture> depth,
                                       __unsafe_unretained id<MTLTexture> const (&color)[8]) {
-    if (!companion || version != source_version) return false;
+    if (!CompanionCurrent(companion != nil, version, source_version)) return false;
     while (companion.parentTexture) companion = companion.parentTexture;
     auto aliases = [&](id<MTLTexture> attachment) {
         if (!attachment) return false;

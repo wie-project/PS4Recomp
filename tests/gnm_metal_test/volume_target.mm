@@ -226,6 +226,19 @@ int main() {
         Check(!is_fill({{false, true, 32768}, {true, true, 32768}}, false), "a copy, source first");
         Check(is_fill({{true, true, 1179648}, {false, true, 256}}, false), "a large fill");
 
+        // The stencil plane of a 1920x1080 Z32F S8 target (1920x1088 padded): a byte per sample, not four.
+        DepthTarget ds;
+        ds.bpp = 32;
+        ds.slice_bytes = 1920 * 1088 * 4;
+        ds.num_slices = 2;
+        Check(ds.StencilBytes() == 0, "no stencil plane");
+        ds.stencil_read_address = 0x200000;
+        ds.stencil_format = StencilFormat::Stencil8;
+        Check(ds.StencilBytes() == 2 * 1920 * 1088, "the stencil plane's size");
+        ds.bpp = 16;
+        ds.slice_bytes = 1920 * 1088 * 2;
+        Check(ds.StencilBytes() == 2 * 1920 * 1088, "with 16-bit depth");
+
         // A storage image with atomics is made once: MTLTexture.usage does not report ShaderAtomic, and an
         // upgrade at every bind made a new texture per draw (and the draw was skipped).
         ImageDesc atomics{};

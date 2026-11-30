@@ -639,6 +639,11 @@ struct DepthTarget {
     bool StencilValid() const {
         return stencil_read_address != 0 && stencil_format != StencilFormat::Invalid;
     }
+    // Bytes of the stencil plane over the view's slices: the tiles of the depth plane (DB_DEPTH_SLICE
+    // holds for both) at 8 bits per sample.
+    uint64_t StencilBytes() const {
+        return StencilValid() && bpp >= 8 ? (uint64_t)slice_bytes / (bpp / 8) * num_slices : 0;
+    }
     SurfaceDesc ToSurfaceDesc() const;
     void GetLayout(SurfaceLayout* out) const;
 };

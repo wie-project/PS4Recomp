@@ -103,6 +103,14 @@ fragment float4 fs(V v [[stage_in]], constant float2& p [[buffer(0)]],
 }
 
 int main() {
+    // only a depth write or a clear outdates the copy; a stencil test or a write without the test does not
+    Check(ps4gnm::DepthValuesChange(true, true, false), "a depth write changes the values");
+    Check(ps4gnm::DepthValuesChange(false, false, true), "a clear changes the values");
+    Check(!ps4gnm::DepthValuesChange(true, false, false), "a depth test does not");
+    Check(!ps4gnm::DepthValuesChange(false, true, false), "a write without the test does not");
+    Check(ps4gnm::CompanionCurrent(true, 3, 3) && !ps4gnm::CompanionCurrent(true, 3, 4) &&
+              !ps4gnm::CompanionCurrent(false, 3, 3), "a copy is current at its version");
+
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) {
