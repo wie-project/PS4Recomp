@@ -761,6 +761,9 @@ static void *fake_main(void *arg) {
     for (;;) {
         const int fd = accept(s->listen_fd, NULL, NULL);
         if (fd < 0) return NULL;
+        // The client may hang up between the two sends of a reply.
+        const int nosigpipe = 1;
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, sizeof(nosigpipe));
         if (s->stopping) {
             close(fd);
             return NULL;
