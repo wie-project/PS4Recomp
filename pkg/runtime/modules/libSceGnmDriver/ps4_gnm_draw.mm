@@ -5740,8 +5740,6 @@ id<MTLBuffer> GmDrawSlot() {
     return slot.buf;
 }
 
-static bool IsMipChainType(uint32_t mtl_type);
-
 bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_t>& flat, Binder& b,
                const BindCtx& bc, const gcn_push_data& push, std::string* why) {
     (void)ud;
@@ -5942,22 +5940,7 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
                                (unsigned long long)img.address, img.raw_dfmt, img.raw_nfmt, img.width, img.height,
                                (uint32_t)img.tile_mode);
             } else if (ib.is_storage) {
-                // A store to mip level N of a mip chain (down-sampling compute passes): the renderer keeps
-                // every level as its own GPU texture at the level's address (MipChainSources reads them
-                // back), so bind that one. Binding the base surface would write level N over level 0.
-                if (img.base_level > 0 && img.num_levels > 1 && IsMipChainType(img.mtl_texture_type) &&
-                    !img.pixel.compressed) {
-                    SurfaceLayout layout;
-                    if (ComputeSurfaceLayout(img.ToSurfaceDesc(), &layout) && img.base_level < layout.num_mips) {
-                        img.address += layout.mips[img.base_level].offset;
-                        img.width = std::max(1u, img.width >> img.base_level);
-                        img.height = std::max(1u, img.height >> img.base_level);
-                        img.pitch = layout.mips[img.base_level].pitch;
-                        img.base_level = 0;
-                        img.last_level = 0;
-                        img.num_levels = 1;
-                    }
-                }
+                SelectMipLevel(&img); // MipChainSources reads the levels back
                 tex = S.tex->GetStorageTexture(img);
                 if (tex) {
                     // storage writes go to a GPU-owned texture
@@ -6402,7 +6385,7 @@ uint64_t MipChainKey(const ImageDesc& img, uint32_t first_slice, uint32_t slices
     uint64_t k[] = {img.address, ((uint64_t)img.width << 32) | img.height,
                     ((uint64_t)img.pixel.mtl_format << 32) | img.num_levels,
                     ((uint64_t)img.tile_mode << 32) | img.mtl_texture_type,
-                    img.num_layers, ((uint64_t)first_slice << 32) | slices, layout};
+                    ((uint64_t)img.depth << 32) | img.num_layers, ((uint64_t)first_slice << 32) | slices, layout};
     return Fnv(k, sizeof(k));
 }
 
@@ -6434,6 +6417,7 @@ id<MTLTexture> ColorTargetFor(uint64_t address, uint32_t w, uint32_t h) {
 uint32_t MipChainSources(const ImageDesc& img, id<MTLTexture> base, __strong id<MTLTexture> (&srcs)[kMaxMips],
                          uint64_t* addrs) {
     if (img.pixel.compressed) return S.tex->FindPackedMipTargets(img, srcs, addrs);
+    if (img.mtl_texture_type == MTLTextureType3D) return S.tex->FindVolumeMips(img, srcs, addrs);
     if (!IsMipChainType(img.mtl_texture_type) || img.num_levels < 2) return 0;
     const uint32_t want_slices = (img.mtl_texture_type == MTLTextureType2D) ? 1u : std::max(1u, img.num_layers);
     if (!base || base.sampleCount > 1 || base.width != img.width || base.height != img.height ||
@@ -6498,19 +6482,25 @@ bool FloatCopyExact(MTLPixelFormat f) {
     }
 }
 
-// A sampled 2D / array / cube texture with several mip levels whose base level is a GPU render
+// A sampled 2D / array / cube / 3D texture with several mip levels whose base level is a GPU render
 // target: the game rendered each level separately (bloom/downsample/IBL chains). Assemble a
 // mipmapped copy from the render targets found at the mip addresses (blits encoded into the
 // current command buffer).
 id<MTLTexture> MipChainFor(ImageDesc& img, bool encode) {
     const bool packed = img.pixel.compressed;
-    if (!IsMipChainType(img.mtl_texture_type) || (!packed && img.num_levels < 2)) return nil;
+    const bool volume = img.mtl_texture_type == MTLTextureType3D;
+    if ((!volume && !IsMipChainType(img.mtl_texture_type)) || (!packed && img.num_levels < 2)) return nil;
     if (packed && (img.mtl_texture_type != MTLTextureType2D || img.pixel.bytes_per_block != 16 ||
                    img.tile_mode != TileMode::Thin1DThin))
         return nil;
-    const uint32_t total_slices = (img.mtl_texture_type == MTLTextureType2D) ? 1u : std::max(1u, img.num_layers);
+    const uint32_t total_slices =
+        volume || img.mtl_texture_type == MTLTextureType2D ? 1u : std::max(1u, img.num_layers);
     id<MTLTexture> base = nil;
-    if (!packed) {
+    if (volume) {
+        id<MTLTexture> chain[kMaxMips];
+        if (!S.tex->FindVolumeMips(img, chain)) return nil;
+        base = chain[0];
+    } else if (!packed) {
         base = ColorTargetFor(img.address, img.width, img.height);
         if (!base || base.sampleCount > 1 || base.width != img.width || base.height != img.height ||
             TextureTotalSlices(base) < total_slices)
@@ -6564,6 +6554,7 @@ id<MTLTexture> MipChainFor(ImageDesc& img, bool encode) {
                               type != MTLTextureType3D && FloatCopyExact(fmt);
     const bool allocate = !mc.tex || mc.tex.mipmapLevelCount != levels || mc.tex.pixelFormat != fmt ||
                           mc.tex.textureType != type || TextureTotalSlices(mc.tex) != want_slices ||
+                          (volume && mc.tex.depth != img.depth) ||
                           (compute_copy && !(mc.tex.usage & MTLTextureUsageShaderWrite));
     std::array<std::pair<uint64_t, uint64_t>, kMaxMips> versions{};
     // Probe generation often updates one mip at a time. Refresh only the changed subresources.
@@ -6586,6 +6577,7 @@ id<MTLTexture> MipChainFor(ImageDesc& img, bool encode) {
         td.pixelFormat = fmt;
         td.width = img.width;
         td.height = img.height;
+        if (volume) td.depth = img.depth;
         td.mipmapLevelCount = levels;
         if (type == MTLTextureTypeCube) td.arrayLength = 1;
         else if (type == MTLTextureTypeCubeArray) td.arrayLength = want_slices / 6;
@@ -6665,6 +6657,11 @@ id<MTLTexture> MipChainFor(ImageDesc& img, bool encode) {
         const uint32_t available = TextureTotalSlices(src);
         if (available <= first_slice) continue;
         const uint32_t copy_slices = std::min(want_slices, available - first_slice);
+        if (volume) {
+            S.be->CopyTextureRegion(src, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(w, h, std::max(1u, img.depth >> m)),
+                                    mc.tex, 0, m, MTLOriginMake(0, 0, 0));
+            continue;
+        }
         if (copy_slices > 1 && src.width == w && src.height == h && src.textureType != MTLTextureType3D) {
             S.be->CopyTextureSlices(src, first_slice, mc.tex, m, copy_slices);
             continue;
@@ -7063,7 +7060,10 @@ void ResolveTextureHazards(const Shader* s, const std::vector<uint32_t>& flat) {
         ClearUndrawnDcc(img);
         if (check_guest_newer) RefreshGuestNewer(img.address, nil, s->imgs[i].is_storage);
         if (s->imgs[i].is_storage) {
-            if (img.mtl_texture_type == MTLTextureType3D) S.tex->PrepareVolumeStorage(img);
+            if (img.mtl_texture_type == MTLTextureType3D) {
+                SelectMipLevel(&img);
+                S.tex->PrepareVolumeStorage(img);
+            }
             S.tex->EnsureColorTargetUsage(img, true);
         }
         if (volume) S.tex->PrepareVolume(img);

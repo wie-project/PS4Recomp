@@ -262,6 +262,40 @@ int main() {
         memcpy(plain, dcc_sharp, sizeof(plain));
         plain[6] &= ~(1u << 21); // COMPRESSION_EN
         Check(DecodeImage(plain, 8, &dcc_image) && !DccTargetOfImage(dcc_image, &dcc_target), "a T# without DCC");
+        // A volume's mip chain stored level by level: Hogwarts Legacy's 32x32x32 cloud noise, one dispatch per
+        // level, sampled with all four. Every level is a texture of its own (level 1 is not the corner of level 0).
+        std::vector<uint8_t> noise_memory(4 << 20);
+        TextureCache noise(device, queue, noise_memory.data(), noise_memory.size());
+        const auto volume_sharp = [](uint32_t first, uint32_t last) {
+            const uint32_t sharp[8] = {0x10000 >> 8, 10u << 20, 31u | 31u << 14,
+                                       0xa2d00facu | first << 12 | last << 16, 31u | 31u << 13, 0, 0, 0};
+            ImageDesc d;
+            Check(DecodeImage(sharp, 8, &d) && d.valid && d.mtl_texture_type == MTLTextureType3D && d.width == 32 &&
+                      d.height == 32 && d.depth == 32 && d.pixel.mtl_format == MTLPixelFormatRGBA8Unorm,
+                  "the volume T# decodes");
+            return d;
+        };
+        const ImageDesc whole = volume_sharp(0, 3);
+        id<MTLTexture> levels[kMaxMips], found[kMaxMips];
+        for (uint32_t m = 0; m < 4; ++m) {
+            Check(noise.FindVolumeMips(whole, found) == 0, "an incomplete chain is not used");
+            ImageDesc d = volume_sharp(m, m);
+            SelectMipLevel(&d);
+            levels[m] = noise.GetStorageTexture(d);
+            Check(levels[m] && levels[m].width == 32 >> m && levels[m].height == 32 >> m && levels[m].depth == 32 >> m,
+                  "a level is stored to a texture of its size");
+            for (uint32_t k = 0; k < m; ++k) Check(levels[k] != levels[m], "and of its own");
+        }
+        uint64_t addrs[kMaxMips];
+        Check(noise.FindVolumeMips(whole, found, addrs) == 4, "the chain is found");
+        SurfaceLayout noise_layout;
+        Check(ComputeSurfaceLayout(whole.ToSurfaceDesc(), &noise_layout), "its layout");
+        for (uint32_t m = 0; m < 4; ++m)
+            Check(found[m] == levels[m] && addrs[m] == 0x10000 + noise_layout.mips[m].offset, "level by level");
+        // another surface over a level: the chain is gone
+        ImageDesc flat = atomics;
+        flat.address = addrs[1];
+        Check(noise.GetStorageTexture(flat) && noise.FindVolumeMips(whole, found) == 0, "a level written over");
         puts("rendered volume regression passed");
     }
     return 0;

@@ -1698,6 +1698,25 @@ uint64_t UncreatableImageCount() {
 }
 
 extern "C" int32_t sceKernelIsNeoMode(void);
+void SelectMipLevel(ImageDesc* img) {
+    const uint32_t level = img->base_level;
+    const bool volume = img->mtl_texture_type == MTLTextureType3D;
+    if (!level || img->num_levels < 2 || img->pixel.compressed ||
+        (!volume && img->mtl_texture_type != MTLTextureType2D && img->mtl_texture_type != MTLTextureType2DArray &&
+         img->mtl_texture_type != MTLTextureTypeCube && img->mtl_texture_type != MTLTextureTypeCubeArray))
+        return;
+    SurfaceLayout layout;
+    if (!ComputeSurfaceLayout(img->ToSurfaceDesc(), &layout) || level >= layout.num_mips) return;
+    img->address += layout.mips[level].offset;
+    img->width = std::max(1u, img->width >> level);
+    img->height = std::max(1u, img->height >> level);
+    if (volume) img->depth = std::max(1u, img->depth >> level);
+    img->pitch = layout.mips[level].pitch;
+    img->base_level = 0;
+    img->last_level = 0;
+    img->num_levels = 1;
+}
+
 SurfaceDesc ImageDesc::ToSurfaceDesc() const {
     return ToSurfaceDesc(sceKernelIsNeoMode() != 0);
 }
@@ -4679,6 +4698,30 @@ id<MTLTexture> TextureCache::FindColorTarget(uint64_t address, uint32_t width, u
     const Entry* e = LastWrittenLocked(address, Entry::Color,
                                        [&](const Entry* c) { return c->tex.width == width && c->tex.height == height; });
     return e ? (TouchLocked(e), e->tex) : nil;
+}
+
+uint32_t TextureCache::FindVolumeMips(const ImageDesc& img, __strong id<MTLTexture> (&srcs)[kMaxMips],
+                                      uint64_t* addrs) const {
+    if (img.mtl_texture_type != MTLTextureType3D || img.pixel.compressed || img.num_levels < 2 ||
+        !HintNear(img.address, 1))
+        return 0;
+    SurfaceLayout layout;
+    if (!ComputeSurfaceLayout(img.ToSurfaceDesc(), &layout)) return 0;
+    const uint32_t levels = std::min<uint32_t>(std::min<uint32_t>(img.num_levels, layout.num_mips), kMaxMips);
+    TimedLock lk(mutex_);
+    // shortcut: only a complete GPU chain, until GPU/guest composition is supported per mip.
+    for (uint32_t m = 0; m < levels; ++m) {
+        const uint64_t addr = img.address + layout.mips[m].offset;
+        const Entry* e = LastWrittenLocked(addr, Entry::Color, [](const Entry*) { return true; });
+        if (!e || !e->write_order || e->tex_type != MTLTextureType3D || e->width != std::max(1u, img.width >> m) ||
+            e->height != std::max(1u, img.height >> m) || e->depth != std::max(1u, img.depth >> m) ||
+            GetPixelFormat(e->dfmt, e->nfmt).bytes_per_block != img.pixel.bytes_per_block)
+            return 0;
+        TouchLocked(e);
+        srcs[m] = e->tex;
+        if (addrs) addrs[m] = addr;
+    }
+    return levels;
 }
 
 uint32_t TextureCache::FindPackedMipTargets(const ImageDesc& img, __strong id<MTLTexture> (&srcs)[kMaxMips],
