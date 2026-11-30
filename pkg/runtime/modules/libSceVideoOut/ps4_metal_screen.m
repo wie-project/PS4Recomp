@@ -1831,6 +1831,9 @@ static void metal_screen_pump_events_main(void) {
                 }
                 continue;
             } else if (event.type == NSEventTypeFlagsChanged) {
+                // Shift and Option are pad triggers and stick clicks (ps4_pad.m keyboard layout).
+                extern void ps4_pad_handle_flags(unsigned short keyCode, NSUInteger modifierFlags);
+                ps4_pad_handle_flags(event.keyCode, event.modifierFlags);
                 extern void ps4_keyboard_handle_flags(NSUInteger modifierFlags);
                 ps4_keyboard_handle_flags(event.modifierFlags);
             } else if (ps4_mouse_host_enabled()) {
@@ -1839,6 +1842,16 @@ static void metal_screen_pump_events_main(void) {
             [NSApp sendEvent:event];
         }
         [NSApp updateWindows];
+
+        // Keys released while another window or app has the focus never reach the game window,
+        // so the pad lets go of every key when the game window loses the focus.
+        static bool had_key_focus = false;
+        const bool key_focus = g_window && g_window.isKeyWindow;
+        if (had_key_focus && !key_focus) {
+            extern void ps4_pad_release_keys(void);
+            ps4_pad_release_keys();
+        }
+        had_key_focus = key_focus;
 
         // Failsafe: if window was closed or hidden and not minimized, exit cleanly
         if (g_inited && g_window && ![g_window isVisible] && ![g_window isMiniaturized]) {

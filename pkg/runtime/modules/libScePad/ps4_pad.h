@@ -145,6 +145,10 @@ int32_t sceKernelGetOpenPsId(void *psId);
 
 // Host input helper (called by window event pump)
 void ps4_pad_handle_key(unsigned short keyCode, int isDown);
+// A modifier key (Shift, Option) changed: keyCode is the key, modifierFlags the new NSEvent flags.
+void ps4_pad_handle_flags(unsigned short keyCode, uintptr_t modifierFlags);
+// Releases every held key, for when the game window loses the keyboard focus.
+void ps4_pad_release_keys(void);
 
 // Guest ABI shims
 void shim_scePadInit(GuestContext *ctx);

@@ -93,7 +93,7 @@ static void case_keyboard(void) {
           "left click: n=%u %u,%u id %u", d.fingers, d.touch[0].x, d.touch[0].y, d.touch[0].finger);
     d = read_touch(&t, none(), 20);
     CHECK(d.fingers == 0, "left click released");
-    // the right-half key (Backspace): a click with a finger on the right half
+    // the right-half key (Backtick): a click with a finger on the right half
     in = none();
     in.key_right = true;
     in.clicked = true;

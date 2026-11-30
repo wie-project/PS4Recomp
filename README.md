@@ -144,32 +144,28 @@ When playing without a physical controller, built-in keyboard emulation is activ
 
 ### Keyboard to DualShock 4 Mapping
 
-| PS4 Controller Input         | Primary Keyboard Key       | Alternative Key(s)         | Description                           |
-| ---------------------------- | -------------------------- | -------------------------- | ------------------------------------- |
-| **Left Stick / D-Pad Up**    | `W`                        | `Up Arrow`                 | Move forward / Menu Up                |
-| **Left Stick / D-Pad Down**  | `S`                        | `Down Arrow`               | Move backward / Menu Down             |
-| **Left Stick / D-Pad Left**  | `A`                        | `Left Arrow`               | Move left / Menu Left                 |
-| **Left Stick / D-Pad Right** | `D`                        | `Right Arrow`              | Move right / Menu Right               |
-| **Right Stick Up**           | `Numpad 8`                 | `Page Up` (`Fn+Up`)        | Camera pitch up                       |
-| **Right Stick Down**         | `Numpad 2`, `Numpad 5`     | `Page Down` (`Fn+Down`)    | Camera pitch down                     |
-| **Right Stick Left**         | `Numpad 4`                 | `Home` (`Fn+Left`)         | Camera yaw left                       |
-| **Right Stick Right**        | `Numpad 6`                 | `End` (`Fn+Right`)         | Camera yaw right                      |
-| **Cross (✕)**                | `Space`                    | `Return` (Enter), `K`, `Z` | Confirm / Select / Action             |
-| **Circle (◯)**               | `L`                        | `O`, `X`                   | Cancel / Back / Dodge / Dash          |
-| **Square (◻)**               | `J`                        | `U`, `C`                   | Attack / Use Item                     |
-| **Triangle (△)**             | `I`                        | `Y`, `V`                   | Heavy Attack / Switch Weapon          |
-| **L1**                       | `Q`                        | —                          | Left Bumper / Guard                   |
-| **R1**                       | `E`                        | —                          | Right Bumper / Light Attack           |
-| **L2**                       | `Left Shift`               | `1`                        | Left Trigger (Full pull)              |
-| **R2**                       | `Left Ctrl`, `Right Shift` | `2`, `3`                   | Right Trigger (Full pull)             |
-| **L3**                       | `F`                        | —                          | Left Stick Click / Sprint             |
-| **R3**                       | `G`                        | `B`                        | Right Stick Click / Target Lock       |
-| **Options / Start**          | `Escape`                   | `Tab`, `P`, `M`, `R`       | Pause Menu / In-game Options          |
-| **Touchpad Click (left)**    | `T`                        | `` ` `` (Backtick)         | Click with a finger on the left half  |
-| **Touchpad Click (right)**   | `Backspace` (`Delete`)     | —                          | Click with a finger on the right half |
-| **Motion: Tilt Sideways**    | `H`                        | —                          | Emulate rolling controller 90° right  |
-| **Motion: Shake Controller** | `N`                        | —                          | Emulate SixAxis shake (1g at 6 Hz)    |
-| **Quit Application**         | `Cmd + Q`                  | —                          | Cleanly terminate runtime             |
+The layout is made for a laptop keyboard: the left hand rests on `WASD`, the right hand on the arrow keys. Every input has exactly one key, and none needs `Fn`, a numeric keypad or a key combination. Controls on the left side of the pad sit under the left hand, controls on the right side under the right hand.
+
+| PS4 Controller Input       | Key                        | Where / Why                                             |
+| -------------------------- | -------------------------- | ------------------------------------------------------- |
+| **Left Stick**             | `W` `A` `S` `D`            | Movement                                                |
+| **Right Stick**            | `↑` `←` `↓` `→`            | Camera, right hand                                      |
+| **Cross (✕)**              | `Space`                    | Left thumb; jump / confirm                              |
+| **Square (◻)**             | `F`                        | Face buttons form a diamond like the pad's:             |
+| **Triangle (△)**           | `T`                        | `T` on top, `F` left, `G` right,                        |
+| **Circle (◯)**             | `G`                        | `Space` at the bottom                                   |
+| **L1** / **R1**            | `Q` / `E`                  | The keys left and right of `W`                          |
+| **L2** / **R2**            | `Left Shift` / `Right Shift` | The Shift key on the trigger's side (full pull)       |
+| **L3** / **R3**            | `Left Option` / `Right Option` | Thumbs, as on the pad                               |
+| **D-Pad ← ↑ ↓ →**          | `1` `2` `3` `4`            | Same order as a MacBook's arrow row                     |
+| **Options**                | `Escape`                   | Pause menu                                              |
+| **Touch Pad Click**        | `Tab`                      | Finger on the left half                                 |
+| **Touch Pad Click (right)**| `` ` `` (Backtick)         | Finger on the right half                                |
+| **Motion: Tilt Sideways**  | `H`                        | Hold the pad rolled 90° right                           |
+| **Motion: Shake**          | `N`                        | SixAxis shake (1g at 6 Hz) while held                   |
+| **Quit Application**       | `Cmd + Q`                  | Cleanly terminate runtime                               |
+
+Keys held when the game window loses the focus (for example on `Cmd + Tab`) are released. A connected controller and the keyboard work at the same time.
 
 ### Mouse, Microphone and Network
 

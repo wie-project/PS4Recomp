@@ -1,5 +1,6 @@
 #import <Cocoa/Cocoa.h>
 #import <GameController/GameController.h>
+#include <IOKit/hidsystem/IOLLEvent.h>
 #include <errno.h>
 #include <mach/mach_time.h>
 #include <math.h>
@@ -226,220 +227,148 @@ int32_t scePadClose(int32_t handle) {
   return -EINVAL;
 }
 
-static int g_key_up = 0;
-static int g_key_down = 0;
-static int g_key_left = 0;
-static int g_key_right = 0;
-static int g_key_rx_up = 0;
-static int g_key_rx_down = 0;
-static int g_key_rx_left = 0;
-static int g_key_rx_right = 0;
+// Keyboard to pad layout (README "Keyboard to DualShock 4 Mapping"), made for a laptop keyboard:
+// the left hand holds WASD and the buttons around it, the right hand holds the arrow keys (right
+// stick) and the keys next to them. No input needs Fn, the numeric keypad or a key combination,
+// and every input has exactly one key, so releasing a key never drops an input another key still
+// holds. Codes are macOS virtual key codes (HIToolbox kVK_*).
+typedef enum {
+  PAD_KEY_LS_UP, PAD_KEY_LS_DOWN, PAD_KEY_LS_LEFT, PAD_KEY_LS_RIGHT,
+  PAD_KEY_RS_UP, PAD_KEY_RS_DOWN, PAD_KEY_RS_LEFT, PAD_KEY_RS_RIGHT,
+  PAD_KEY_BUTTON,      // a digital button (L2/R2 also pull their analog trigger fully)
+  PAD_KEY_TOUCH_RIGHT, // touch pad click with a finger on the right half (ps4_pad_touch.h)
+  PAD_KEY_TILT,        // hold the pad sideways (rolled 90 degrees, right side up)
+  PAD_KEY_SHAKE,       // rattle the pad (1 g at 6 Hz, up and down) while held
+} PadKeyKind;
+
+typedef struct {
+  unsigned short code;
+  uint8_t kind; // PadKeyKind
+  uint32_t button;
+} PadKeyBinding;
+
+static const PadKeyBinding k_pad_keys[] = {
+    // Left stick: W A S D.
+    {13, PAD_KEY_LS_UP, 0},    // W
+    {1, PAD_KEY_LS_DOWN, 0},   // S
+    {0, PAD_KEY_LS_LEFT, 0},   // A
+    {2, PAD_KEY_LS_RIGHT, 0},  // D
+    // Right stick: arrow keys.
+    {126, PAD_KEY_RS_UP, 0},    // Up Arrow
+    {125, PAD_KEY_RS_DOWN, 0},  // Down Arrow
+    {123, PAD_KEY_RS_LEFT, 0},  // Left Arrow
+    {124, PAD_KEY_RS_RIGHT, 0}, // Right Arrow
+    // Face buttons: a diamond right of WASD shaped like the pad's, Space for Cross.
+    {49, PAD_KEY_BUTTON, ORBIS_PAD_BUTTON_CROSS},    // Space
+    {5, PAD_KEY_BUTTON, ORBIS_PAD_BUTTON_CIRCLE},    // G
+    {3, PAD_KEY_BUTTON, ORBIS_PAD_BUTTON_SQUARE},    // F
+    {17, PAD_KEY_BUTTON, ORBIS_PAD_BUTTON_TRIANGLE}, // T
+    // Shoulders: Q and E beside W; triggers: the Shift key on the same side.
+    {12, PAD_KEY_BUTTON, ORBIS_PAD_BUTTON_L1}, // Q
+    {14, PAD_KEY_BUTTON, ORBIS_PAD_BUTTON_R1}, // E
+    {56, PAD_KEY_BUTTON, ORBIS_PAD_BUTTON_L2}, // Left Shift
+    {60, PAD_KEY_BUTTON, ORBIS_PAD_BUTTON_R2}, // Right Shift
+    // Stick clicks: the Option key on the same side, pressed by the thumb as on the pad.
+    {58, PAD_KEY_BUTTON, ORBIS_PAD_BUTTON_L3}, // Left Option
+    {61, PAD_KEY_BUTTON, ORBIS_PAD_BUTTON_R3}, // Right Option
+    // D-pad: 1 2 3 4 in the order of a MacBook's arrow row (left, up, down, right).
+    {18, PAD_KEY_BUTTON, ORBIS_PAD_BUTTON_LEFT},  // 1
+    {19, PAD_KEY_BUTTON, ORBIS_PAD_BUTTON_UP},    // 2
+    {20, PAD_KEY_BUTTON, ORBIS_PAD_BUTTON_DOWN},  // 3
+    {21, PAD_KEY_BUTTON, ORBIS_PAD_BUTTON_RIGHT}, // 4
+    // Options and the touch pad click.
+    {53, PAD_KEY_BUTTON, ORBIS_PAD_BUTTON_OPTIONS},   // Escape
+    {48, PAD_KEY_BUTTON, ORBIS_PAD_BUTTON_TOUCH_PAD}, // Tab (finger on the left half)
+    {50, PAD_KEY_TOUCH_RIGHT, 0},                     // ` (finger on the right half)
+    // Motion.
+    {4, PAD_KEY_TILT, 0},   // H
+    {45, PAD_KEY_SHAKE, 0}, // N
+};
+
+static uint8_t g_key_held[PAD_KEY_RS_RIGHT + 1]; // stick direction keys held, by PadKeyKind
 static int g_key_sideways = 0;
 static int g_key_shake = 0;
 
-void ps4_pad_handle_key(unsigned short keyCode, int isDown) {
-  pthread_mutex_lock(&g_pad_mutex);
+// One stick axis from its two direction keys: both or neither held centers it.
+static uint8_t key_axis(uint8_t negative, uint8_t positive) {
+  if (negative == positive) return 128;
+  return negative ? 0 : 255;
+}
 
-  uint32_t btn = 0;
-  switch (keyCode) {
-  // --- Directional / Left Stick ---
-  case 126: // Up Arrow
-  case 13:  // W
-    g_key_up = isDown ? 1 : 0;
-    break;
-  case 125: // Down Arrow
-  case 1:   // S
-    g_key_down = isDown ? 1 : 0;
-    break;
-  case 123: // Left Arrow
-  case 0:   // A
-    g_key_left = isDown ? 1 : 0;
-    break;
-  case 124: // Right Arrow
-  case 2:   // D
-    g_key_right = isDown ? 1 : 0;
-    break;
+// Applies one key press or release; g_pad_mutex must be held.
+static void pad_key_apply(unsigned short keyCode, int isDown) {
+  const PadKeyBinding *b = NULL;
+  for (size_t i = 0; i < sizeof(k_pad_keys) / sizeof(k_pad_keys[0]); i++) {
+    if (k_pad_keys[i].code == keyCode) {
+      b = &k_pad_keys[i];
+      break;
+    }
+  }
+  if (!b) return;
+  isDown = isDown ? 1 : 0;
 
-  // --- Right Stick ---
-  case 91:  // Numpad 8
-  case 116: // Page Up
-    g_key_rx_up = isDown ? 1 : 0;
+  switch ((PadKeyKind)b->kind) {
+  case PAD_KEY_LS_UP: case PAD_KEY_LS_DOWN: case PAD_KEY_LS_LEFT: case PAD_KEY_LS_RIGHT:
+  case PAD_KEY_RS_UP: case PAD_KEY_RS_DOWN: case PAD_KEY_RS_LEFT: case PAD_KEY_RS_RIGHT:
+    g_key_held[b->kind] = (uint8_t)isDown;
+    g_key_lx = key_axis(g_key_held[PAD_KEY_LS_LEFT], g_key_held[PAD_KEY_LS_RIGHT]);
+    g_key_ly = key_axis(g_key_held[PAD_KEY_LS_UP], g_key_held[PAD_KEY_LS_DOWN]);
+    g_key_rx = key_axis(g_key_held[PAD_KEY_RS_LEFT], g_key_held[PAD_KEY_RS_RIGHT]);
+    g_key_ry = key_axis(g_key_held[PAD_KEY_RS_UP], g_key_held[PAD_KEY_RS_DOWN]);
     break;
-  case 84:  // Numpad 2
-  case 87:  // Numpad 5
-  case 121: // Page Down
-    g_key_rx_down = isDown ? 1 : 0;
+  case PAD_KEY_BUTTON:
+    if (isDown) g_key_buttons |= b->button;
+    else g_key_buttons &= ~b->button;
+    if (b->button == ORBIS_PAD_BUTTON_L2) g_key_l2 = isDown ? 255 : 0;
+    if (b->button == ORBIS_PAD_BUTTON_R2) g_key_r2 = isDown ? 255 : 0;
     break;
-  case 86:  // Numpad 4
-  case 115: // Home
-    g_key_rx_left = isDown ? 1 : 0;
+  case PAD_KEY_TOUCH_RIGHT:
+    g_key_touch_right = isDown;
+    if (isDown) g_key_buttons |= ORBIS_PAD_BUTTON_TOUCH_PAD;
+    else g_key_buttons &= ~ORBIS_PAD_BUTTON_TOUCH_PAD;
     break;
-  case 88:  // Numpad 6
-  case 119: // End
-    g_key_rx_right = isDown ? 1 : 0;
-    break;
-
-  // --- Face Buttons ---
-  // Cross (X) - Bottom: Space, Return, K, Z
-  case 49: // Space
-  case 36: // Return
-  case 40: // K
-  case 6:  // Z
-    btn = ORBIS_PAD_BUTTON_CROSS;
-    break;
-  // Circle (O) - Right: L, O, X
-  case 37: // L
-  case 31: // O
-  case 7:  // X
-    btn = ORBIS_PAD_BUTTON_CIRCLE;
-    break;
-  // Square (□) - Left: J, U, C
-  case 38: // J
-  case 32: // U
-  case 8:  // C
-    btn = ORBIS_PAD_BUTTON_SQUARE;
-    break;
-  // Triangle (△) - Top: I, Y, V
-  case 34: // I
-  case 16: // Y
-  case 9:  // V
-    btn = ORBIS_PAD_BUTTON_TRIANGLE;
-    break;
-
-  // --- Shoulder Buttons & Triggers ---
-  case 12: // Q
-    btn = ORBIS_PAD_BUTTON_L1;
-    break;
-  case 14: // E
-    btn = ORBIS_PAD_BUTTON_R1;
-    break;
-  case 18: // 1
-  case 56: // Left Shift
-    btn = ORBIS_PAD_BUTTON_L2;
-    g_key_l2 = isDown ? 255 : 0;
-    break;
-  case 20: // 3
-  case 19: // 2
-  case 59: // Left Control
-  case 60: // Right Shift
-    btn = ORBIS_PAD_BUTTON_R2;
-    g_key_r2 = isDown ? 255 : 0;
-    break;
-
-  // --- Stick Clicks ---
-  case 3:  // F
-    btn = ORBIS_PAD_BUTTON_L3;
-    break;
-  case 5:  // G
-  case 11: // B
-    btn = ORBIS_PAD_BUTTON_R3;
-    break;
-
-  // --- Menu / Options / Restart ---
-  case 15: // R (Restart in SDL2, Options)
-  case 48: // Tab
-  case 53: // Escape
-  case 35: // P (Pause)
-  case 46: // M (Menu)
-    btn = ORBIS_PAD_BUTTON_OPTIONS;
-    break;
-
-  // --- Motion: H holds the pad sideways (rolled 90 degrees, right side up) ---
-  case 4: // H
+  case PAD_KEY_TILT:
     if (isDown != g_key_sideways) {
-      g_key_sideways = isDown ? 1 : 0;
+      g_key_sideways = isDown;
       start_turn(pad_script_clock_us(), pose_from_angles(isDown ? 90 : 0, 0, 0), 300000);
     }
     break;
-
-  // --- Motion: N rattles the pad (1 g at 6 Hz, up and down) while held ---
-  case 45: // N
+  case PAD_KEY_SHAKE:
     if (isDown != g_key_shake) {
-      g_key_shake = isDown ? 1 : 0;
+      g_key_shake = isDown;
       const uint64_t now = pad_script_clock_us();
       if (isDown) start_shake(now, UINT64_MAX, 1.0, 6.0);
       else g_shake.end_us = now;
     }
     break;
+  }
+}
 
-  // --- Touchpad Click: T and ` on the left half, Backspace on the right half (ps4_pad_touch.h) ---
-  case 17: // T
-  case 50: // ` (Backtick)
-    btn = ORBIS_PAD_BUTTON_TOUCH_PAD;
-    break;
-  case 51: // Backspace (Delete)
-    btn = ORBIS_PAD_BUTTON_TOUCH_PAD;
-    g_key_touch_right = isDown ? 1 : 0;
-    break;
+void ps4_pad_handle_key(unsigned short keyCode, int isDown) {
+  pthread_mutex_lock(&g_pad_mutex);
+  pad_key_apply(keyCode, isDown);
+  pthread_mutex_unlock(&g_pad_mutex);
+}
 
-  default:
-    break;
+void ps4_pad_handle_flags(unsigned short keyCode, uintptr_t modifierFlags) {
+  // Shift and Option arrive as flag changes, not key presses: keyCode names the modifier key
+  // that changed, and its device-dependent flag (IOLLEvent.h) says whether that side is down.
+  uintptr_t mask;
+  switch (keyCode) {
+  case 56: mask = NX_DEVICELSHIFTKEYMASK; break; // Left Shift
+  case 60: mask = NX_DEVICERSHIFTKEYMASK; break; // Right Shift
+  case 58: mask = NX_DEVICELALTKEYMASK; break;   // Left Option
+  case 61: mask = NX_DEVICERALTKEYMASK; break;   // Right Option
+  default: return;
   }
+  ps4_pad_handle_key(keyCode, (modifierFlags & mask) != 0);
+}
 
-  // Update analog left stick axes based on directional keys
-  if (g_key_left && !g_key_right) {
-    g_key_lx = 0;
-  } else if (g_key_right && !g_key_left) {
-    g_key_lx = 255;
-  } else {
-    g_key_lx = 128;
+void ps4_pad_release_keys(void) {
+  pthread_mutex_lock(&g_pad_mutex);
+  for (size_t i = 0; i < sizeof(k_pad_keys) / sizeof(k_pad_keys[0]); i++) {
+    pad_key_apply(k_pad_keys[i].code, 0);
   }
-
-  if (g_key_up && !g_key_down) {
-    g_key_ly = 0;
-  } else if (g_key_down && !g_key_up) {
-    g_key_ly = 255;
-  } else {
-    g_key_ly = 128;
-  }
-
-  // Update analog right stick axes
-  if (g_key_rx_left && !g_key_rx_right) {
-    g_key_rx = 0;
-  } else if (g_key_rx_right && !g_key_rx_left) {
-    g_key_rx = 255;
-  } else {
-    g_key_rx = 128;
-  }
-
-  if (g_key_rx_up && !g_key_rx_down) {
-    g_key_ry = 0;
-  } else if (g_key_rx_down && !g_key_rx_up) {
-    g_key_ry = 255;
-  } else {
-    g_key_ry = 128;
-  }
-
-  // Update digital D-pad button states
-  if (g_key_up) {
-    g_key_buttons |= ORBIS_PAD_BUTTON_UP;
-  } else {
-    g_key_buttons &= ~ORBIS_PAD_BUTTON_UP;
-  }
-  if (g_key_down) {
-    g_key_buttons |= ORBIS_PAD_BUTTON_DOWN;
-  } else {
-    g_key_buttons &= ~ORBIS_PAD_BUTTON_DOWN;
-  }
-  if (g_key_left) {
-    g_key_buttons |= ORBIS_PAD_BUTTON_LEFT;
-  } else {
-    g_key_buttons &= ~ORBIS_PAD_BUTTON_LEFT;
-  }
-  if (g_key_right) {
-    g_key_buttons |= ORBIS_PAD_BUTTON_RIGHT;
-  } else {
-    g_key_buttons &= ~ORBIS_PAD_BUTTON_RIGHT;
-  }
-
-  if (btn != 0) {
-    if (isDown) {
-      g_key_buttons |= btn;
-    } else {
-      g_key_buttons &= ~btn;
-    }
-  }
-
   pthread_mutex_unlock(&g_pad_mutex);
 }
 
