@@ -603,7 +603,7 @@ void shim_sceNpWebApiGetErrorCode(GuestContext *ctx) {
 }
 
 //=============================================================================
-// Catherine / Offline NpMatching2, NpTus additions
+// Catherine / Offline NpMatching2 additions
 //=============================================================================
 
 void shim_sceNpMatching2RegisterLobbyMessageCallback(GuestContext *ctx) {
@@ -665,20 +665,6 @@ void shim_sceNpMatching2JoinRoomA(GuestContext *ctx) {
     ctx->rax = (uint64_t)(int64_t)(int32_t)ORBIS_NP_MATCHING2_ERROR_NOT_NP_SIGN_IN;
     SHIM_RETURN();
 }
-
-void shim_sceNpTusSetDataAAsync(GuestContext *ctx) {
-    (void)ctx->rdi;
-    ctx->rax = (uint64_t)(int64_t)(int32_t)ORBIS_NP_COMMUNITY_ERROR_NO_LOGIN;
-    SHIM_RETURN();
-}
-
-void shim_sceNpTusGetDataAAsync(GuestContext *ctx) {
-    (void)ctx->rdi;
-    ctx->rax = (uint64_t)(int64_t)(int32_t)ORBIS_NP_COMMUNITY_ERROR_NO_LOGIN;
-    SHIM_RETURN();
-}
-
-
 
 
 // Matching2 server requests the eboot imports beyond the ones above. Like the other room and

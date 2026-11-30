@@ -74,6 +74,7 @@ var auditedShadPS4Libraries = []string{
 	"np/np_profile_dialog",
 	"np/np_score",
 	"np/np_sns_facebook_dialog.cpp",
+	"np/np_tus",
 	"np/np_utility",
 	"np/np_web_api2",
 	"playgo",

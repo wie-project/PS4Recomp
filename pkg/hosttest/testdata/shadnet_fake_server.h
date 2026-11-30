@@ -2,10 +2,11 @@
 
 // A local server speaking shadPS4's shadNet wire protocol, for host tests of the NP libraries:
 // it answers the NP handler's ServerInfo probe and one login session (Login, GetToken,
-// GetServerFeatures, SetClientVersion), then LookupOnlineId, GetAuthorizationCode and score
-// requests, until the client hangs up. Its score service keeps one board entry: the logged-in
-// account's best score with its comment, game info and game data. Include it in one test program; it needs shadnet_codec.c and
-// shadnet_pb.c.
+// GetServerFeatures, SetClientVersion), then LookupOnlineId, GetAuthorizationCode, score, TUS and
+// TSS requests, until the client hangs up. Its score service keeps one board entry: the logged-in
+// account's best score with its comment, game info and game data. Its TUS service keeps variables
+// and data per owner and slot; its TSS storage is FAKE_TSS_STORAGE. Include it in one test
+// program; it needs shadnet_codec.c and shadnet_pb.c.
 
 #ifndef SHADNET_FAKE_SERVER_H
 #define SHADNET_FAKE_SERVER_H
@@ -19,6 +20,26 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+// TUS storage of one owner: an account id, or a virtual user (account 0).
+#define FAKE_TUS_OWNERS 4
+#define FAKE_TUS_SLOTS 8
+#define FAKE_TUS_NAME 20
+#define FAKE_TUS_DATE 777u          // the last-changed date of every TUS entry; TSS lastModified
+#define FAKE_TUS_FRIEND_TOTAL 3u    // the registered friends a friends query reports
+#define FAKE_TSS_STORAGE "TSS-STORAGE-0123456789"
+typedef struct {
+    bool used;
+    uint64_t account;
+    char vuser[FAKE_TUS_NAME];
+    bool var_set[FAKE_TUS_SLOTS];
+    int64_t var[FAKE_TUS_SLOTS];
+    bool data_set[FAKE_TUS_SLOTS];
+    uint8_t data[FAKE_TUS_SLOTS][32];
+    uint32_t data_len[FAKE_TUS_SLOTS];
+    uint8_t info[FAKE_TUS_SLOTS][16];
+    uint32_t info_len[FAKE_TUS_SLOTS];
+} FakeTusOwner;
+
 typedef struct FakeShadNet {
     int listen_fd;
     uint16_t port;
@@ -28,7 +49,7 @@ typedef struct FakeShadNet {
     // GetAuthorizationCode: replies with auth_code, or auth_error (an ErrorType) when set.
     const char *auth_code;
     uint8_t auth_error;
-    // While set, the server holds its next GetAuthorizationCode or score reply back.
+    // While set, the server holds its next GetAuthorizationCode, score or TUS reply back.
     volatile bool hold_replies;
     pthread_t thread;
     volatile bool stopping;
@@ -37,7 +58,7 @@ typedef struct FakeShadNet {
     char auth_client_id[160]; // of the last GetAuthorizationCode request
     char auth_scope[64];
     // Score service.
-    char score_comm_id[13]; // of the last score request
+    char score_comm_id[13]; // of the last score or TUS request
     bool has_score;
     int64_t best_score;
     int32_t score_pc_id;
@@ -46,6 +67,28 @@ typedef struct FakeShadNet {
     size_t score_info_len;
     uint8_t game_data[256];
     size_t game_data_len;
+    // TUS and TSS service, and what the last requests asked for.
+    FakeTusOwner tus[FAKE_TUS_OWNERS];
+    int tus_requests;
+    char tus_owner_np_id[FAKE_TUS_NAME];
+    char tus_vuser[FAKE_TUS_NAME];
+    int64_t tus_owner_account;
+    bool tus_author_check;
+    int64_t tus_author;
+    char tus_author_np_id[FAKE_TUS_NAME];
+    bool tus_date_check;
+    uint64_t tus_date;
+    int32_t tus_ope_type;
+    bool tus_has_compare;
+    int64_t tus_compare;
+    uint32_t tus_users;
+    bool tus_include_self;
+    uint32_t tus_max;
+    int32_t tus_sort;
+    uint32_t tus_start_offset;
+    int32_t tss_slot;
+    bool tss_has_offset;
+    uint64_t tss_offset;
     int sessions; // login sessions served
     int failures;
 } FakeShadNet;
@@ -76,7 +119,7 @@ static void fake_send(int fd, uint8_t type, uint16_t cmd, uint64_t id, const uin
 }
 
 static void fake_reply(int fd, uint16_t cmd, uint64_t id, uint8_t err, const ShadPbMessageDesc *desc, const void *msg) {
-    uint8_t buf[512];
+    uint8_t buf[2048];
     buf[0] = err;
     size_t len = 1;
     if (desc) {
@@ -285,6 +328,371 @@ static bool fake_score_request(FakeShadNet *s, int fd, uint16_t cmd, uint64_t id
     }
 }
 
+// TUS: the owner a request names (its virtual user, else its account id, else a registered online
+// id: the logged-in one or the one LookupOnlineId knows), created on first use; NULL for an unknown online id.
+static FakeTusOwner *fake_tus_owner(FakeShadNet *s, ShadPbBytes np_id, ShadPbBytes vuser, int64_t account) {
+    uint64_t acc = 0;
+    char vu[FAKE_TUS_NAME] = "";
+    if (vuser.len) {
+        snprintf(vu, sizeof(vu), "%.*s", (int)vuser.len, (const char *)vuser.data);
+    } else if (account) {
+        acc = (uint64_t)account;
+    } else if (s->lookup_npid && np_id.len == strlen(s->lookup_npid) &&
+               strncasecmp((const char *)np_id.data, s->lookup_npid, np_id.len) == 0) {
+        acc = s->lookup_account;
+    } else if (np_id.len && np_id.len == strlen(s->login_npid) &&
+               strncasecmp((const char *)np_id.data, s->login_npid, np_id.len) == 0) {
+        acc = s->account_id;
+    } else {
+        return NULL;
+    }
+    FakeTusOwner *free_slot = NULL;
+    for (int i = 0; i < FAKE_TUS_OWNERS; i++) {
+        FakeTusOwner *o = &s->tus[i];
+        if (o->used && o->account == acc && strcmp(o->vuser, vu) == 0) return o;
+        if (!o->used && !free_slot) free_slot = o;
+    }
+    if (free_slot) {
+        memset(free_slot, 0, sizeof(*free_slot));
+        free_slot->used = true;
+        free_slot->account = acc;
+        snprintf(free_slot->vuser, sizeof(free_slot->vuser), "%s", vu);
+    }
+    return free_slot;
+}
+
+// Records the owner fields of the last TUS request.
+static void fake_tus_note(FakeShadNet *s, ShadPbBytes np_id, ShadPbBytes vuser, int64_t account) {
+    snprintf(s->tus_owner_np_id, sizeof(s->tus_owner_np_id), "%.*s", (int)np_id.len, (const char *)np_id.data);
+    snprintf(s->tus_vuser, sizeof(s->tus_vuser), "%.*s", (int)vuser.len, (const char *)vuser.data);
+    s->tus_owner_account = account;
+}
+
+static void fake_tus_note_conditions(FakeShadNet *s, bool author_check, int64_t author, ShadPbBytes author_np_id,
+                                     bool date_check, uint64_t date) {
+    s->tus_author_check = author_check;
+    s->tus_author = author;
+    snprintf(s->tus_author_np_id, sizeof(s->tus_author_np_id), "%.*s", (int)author_np_id.len,
+             (const char *)author_np_id.data);
+    s->tus_date_check = date_check;
+    s->tus_date = date;
+}
+
+static const char *fake_tus_owner_npid(const FakeShadNet *s, const FakeTusOwner *o) {
+    if (o->vuser[0]) return "";
+    if (o->account == s->account_id) return s->login_npid;
+    return o->account == s->lookup_account && s->lookup_npid ? s->lookup_npid : "";
+}
+
+// Slot slot of owner o as a TusVariable whose previous value was old.
+static ShadPb_TusVariable fake_tus_var(const FakeShadNet *s, const FakeTusOwner *o, int32_t slot, int64_t old) {
+    ShadPb_TusVariable v = {.ownerNpId = shadpb_str(fake_tus_owner_npid(s, o)), .ownerAccountId = (int64_t)o->account,
+                            .oldVariable = old};
+    if (o->var_set[slot]) {
+        v.set = true;
+        v.variable = o->var[slot];
+        v.lastChangedDate = FAKE_TUS_DATE;
+        v.lastChangedAuthorNpId = shadpb_str(s->login_npid);
+        v.lastChangedAuthorAccountId = (int64_t)s->account_id;
+    }
+    return v;
+}
+
+static ShadPb_TusDataStatus fake_tus_status(const FakeShadNet *s, const FakeTusOwner *o, int32_t slot) {
+    ShadPb_TusDataStatus d = {.ownerNpId = shadpb_str(fake_tus_owner_npid(s, o)), .ownerAccountId = (int64_t)o->account};
+    if (o->data_set[slot]) {
+        d.set = true;
+        d.lastChangedDate = FAKE_TUS_DATE;
+        d.lastChangedAuthorNpId = shadpb_str(s->login_npid);
+        d.lastChangedAuthorAccountId = (int64_t)s->account_id;
+        d.dataSize = o->data_len[slot];
+        d.info = shadpb_bytes(o->info[slot], o->info_len[slot]);
+    }
+    return d;
+}
+
+static bool fake_tus_slots_ok(const int32_t *slots, uint32_t n) {
+    if (n > FAKE_TUS_SLOTS) return false;
+    for (uint32_t i = 0; i < n; i++) {
+        if (slots[i] < 0 || slots[i] >= FAKE_TUS_SLOTS) return false;
+    }
+    return true;
+}
+
+static bool fake_tus_cmp(int32_t ope, int64_t a, int64_t b) {
+    switch (ope) {
+    case 1: return a == b;
+    case 2: return a != b;
+    case 3: return a > b;
+    case 4: return a >= b;
+    case 5: return a < b;
+    default: return a <= b;
+    }
+}
+
+// TUS and TSS commands; false when the request is malformed.
+static bool fake_tus_request(FakeShadNet *s, int fd, uint16_t cmd, uint64_t id, const uint8_t *payload, size_t len,
+                             ShadPbArena *a) {
+    while (s->hold_replies) usleep(1000);
+    s->tus_requests++;
+    FakeTusOwner *o = NULL;
+    switch (cmd) {
+    case SHADNET_CMD_TUS_SET_MULTI_SLOT_VARIABLE: {
+        ShadPb_TusSetMultiSlotVariableRequest r;
+        if (!fake_score_decode(s, payload, len, &shadpb_TusSetMultiSlotVariableRequest_desc, &r, a, NULL, NULL) ||
+            !fake_tus_slots_ok(r.slotIds, r.slotIds_count) || r.values_count != r.slotIds_count) {
+            return false;
+        }
+        fake_tus_note(s, r.ownerNpId, r.virtualUser, r.ownerAccountId);
+        if (!(o = fake_tus_owner(s, r.ownerNpId, r.virtualUser, r.ownerAccountId))) break;
+        for (uint32_t i = 0; i < r.slotIds_count; i++) {
+            o->var_set[r.slotIds[i]] = true;
+            o->var[r.slotIds[i]] = r.values[i];
+        }
+        fake_reply(fd, cmd, id, 0, NULL, NULL);
+        return true;
+    }
+    case SHADNET_CMD_TUS_GET_MULTI_SLOT_VARIABLE: {
+        ShadPb_TusGetMultiSlotVariableRequest r;
+        if (!fake_score_decode(s, payload, len, &shadpb_TusGetMultiSlotVariableRequest_desc, &r, a, NULL, NULL) ||
+            !fake_tus_slots_ok(r.slotIds, r.slotIds_count)) {
+            return false;
+        }
+        fake_tus_note(s, r.ownerNpId, r.virtualUser, r.ownerAccountId);
+        if (!(o = fake_tus_owner(s, r.ownerNpId, r.virtualUser, r.ownerAccountId))) break;
+        ShadPb_TusVariable vars[FAKE_TUS_SLOTS];
+        for (uint32_t i = 0; i < r.slotIds_count; i++) vars[i] = fake_tus_var(s, o, r.slotIds[i], 0);
+        ShadPb_TusVariableResponse resp = {.variables = vars, .variables_count = r.slotIds_count};
+        fake_reply(fd, cmd, id, 0, &shadpb_TusVariableResponse_desc, &resp);
+        return true;
+    }
+    case SHADNET_CMD_TUS_ADD_AND_GET_VARIABLE:
+    case SHADNET_CMD_TUS_TRY_AND_SET_VARIABLE: {
+        ShadPbBytes np_id, vuser, author_np_id;
+        int64_t account, author;
+        int32_t slot;
+        bool author_check, date_check;
+        uint64_t date;
+        ShadPb_TusAddAndGetVariableRequest add;
+        ShadPb_TusTryAndSetVariableRequest try_set;
+        if (cmd == SHADNET_CMD_TUS_ADD_AND_GET_VARIABLE) {
+            if (!fake_score_decode(s, payload, len, &shadpb_TusAddAndGetVariableRequest_desc, &add, a, NULL, NULL)) {
+                return false;
+            }
+            np_id = add.ownerNpId, vuser = add.virtualUser, account = add.ownerAccountId, slot = add.slotId;
+            author_check = add.hasAuthorCheck, author = add.isLastChangedAuthor, author_np_id = add.isLastChangedAuthorNpId;
+            date_check = add.hasDateCheck, date = add.isLastChangedDate;
+        } else {
+            if (!fake_score_decode(s, payload, len, &shadpb_TusTryAndSetVariableRequest_desc, &try_set, a, NULL, NULL)) {
+                return false;
+            }
+            np_id = try_set.ownerNpId, vuser = try_set.virtualUser, account = try_set.ownerAccountId;
+            slot = try_set.slotId, author_check = try_set.hasAuthorCheck, author = try_set.isLastChangedAuthor;
+            author_np_id = try_set.isLastChangedAuthorNpId, date_check = try_set.hasDateCheck;
+            date = try_set.isLastChangedDate;
+            s->tus_ope_type = try_set.opeType;
+            s->tus_has_compare = try_set.hasCompare;
+            s->tus_compare = try_set.compareValue;
+        }
+        if (slot < 0 || slot >= FAKE_TUS_SLOTS) return false;
+        fake_tus_note(s, np_id, vuser, account);
+        fake_tus_note_conditions(s, author_check, author, author_np_id, date_check, date);
+        if (!(o = fake_tus_owner(s, np_id, vuser, account))) break;
+        if (date_check && date != FAKE_TUS_DATE) {
+            fake_reply(fd, cmd, id, SHADNET_ERR_COND_FAIL, NULL, NULL);
+            return true;
+        }
+        const int64_t old = o->var_set[slot] ? o->var[slot] : 0;
+        if (cmd == SHADNET_CMD_TUS_ADD_AND_GET_VARIABLE) {
+            o->var[slot] = old + add.inValue;
+            o->var_set[slot] = true;
+        } else if (fake_tus_cmp(try_set.opeType, old, try_set.compareValue)) {
+            o->var[slot] = try_set.value;
+            o->var_set[slot] = true;
+        }
+        ShadPb_TusVariable v = fake_tus_var(s, o, slot, old);
+        ShadPb_TusVariableResponse resp = {.variables = &v, .variables_count = 1};
+        fake_reply(fd, cmd, id, 0, &shadpb_TusVariableResponse_desc, &resp);
+        return true;
+    }
+    case SHADNET_CMD_TUS_DELETE_MULTI_SLOT_VARIABLE:
+    case SHADNET_CMD_TUS_DELETE_MULTI_SLOT_DATA: {
+        ShadPb_TusDeleteMultiSlotVariableRequest var;
+        ShadPb_TusDeleteMultiSlotDataRequest data;
+        const int32_t *slots;
+        uint32_t n;
+        if (cmd == SHADNET_CMD_TUS_DELETE_MULTI_SLOT_VARIABLE) {
+            if (!fake_score_decode(s, payload, len, &shadpb_TusDeleteMultiSlotVariableRequest_desc, &var, a, NULL, NULL)) {
+                return false;
+            }
+            fake_tus_note(s, var.ownerNpId, var.virtualUser, var.ownerAccountId);
+            o = fake_tus_owner(s, var.ownerNpId, var.virtualUser, var.ownerAccountId);
+            slots = var.slotIds, n = var.slotIds_count;
+        } else {
+            if (!fake_score_decode(s, payload, len, &shadpb_TusDeleteMultiSlotDataRequest_desc, &data, a, NULL, NULL)) {
+                return false;
+            }
+            fake_tus_note(s, data.ownerNpId, data.virtualUser, data.ownerAccountId);
+            o = fake_tus_owner(s, data.ownerNpId, data.virtualUser, data.ownerAccountId);
+            slots = data.slotIds, n = data.slotIds_count;
+        }
+        if (!fake_tus_slots_ok(slots, n)) return false;
+        if (!o) break;
+        for (uint32_t i = 0; i < n; i++) {
+            if (cmd == SHADNET_CMD_TUS_DELETE_MULTI_SLOT_VARIABLE) {
+                o->var_set[slots[i]] = false;
+            } else {
+                o->data_set[slots[i]] = false;
+            }
+        }
+        fake_reply(fd, cmd, id, 0, NULL, NULL);
+        return true;
+    }
+    case SHADNET_CMD_TUS_SET_DATA: {
+        ShadPb_TusSetDataRequest r;
+        if (!fake_score_decode(s, payload, len, &shadpb_TusSetDataRequest_desc, &r, a, NULL, NULL) || r.slotId < 0 ||
+            r.slotId >= FAKE_TUS_SLOTS || r.data.len > sizeof(o->data[0]) || r.info.len > sizeof(o->info[0])) {
+            return false;
+        }
+        fake_tus_note(s, r.ownerNpId, r.virtualUser, r.ownerAccountId);
+        fake_tus_note_conditions(s, r.hasAuthorCheck, r.isLastChangedAuthor, r.isLastChangedAuthorNpId, r.hasDateCheck,
+                                 r.isLastChangedDate);
+        if (!(o = fake_tus_owner(s, r.ownerNpId, r.virtualUser, r.ownerAccountId))) break;
+        o->data_set[r.slotId] = true;
+        memcpy(o->data[r.slotId], r.data.data, r.data.len);
+        o->data_len[r.slotId] = r.data.len;
+        memcpy(o->info[r.slotId], r.info.data, r.info.len);
+        o->info_len[r.slotId] = r.info.len;
+        fake_reply(fd, cmd, id, 0, NULL, NULL);
+        return true;
+    }
+    case SHADNET_CMD_TUS_GET_DATA: {
+        ShadPb_TusGetDataRequest r;
+        if (!fake_score_decode(s, payload, len, &shadpb_TusGetDataRequest_desc, &r, a, NULL, NULL) || r.slotId < 0 ||
+            r.slotId >= FAKE_TUS_SLOTS) {
+            return false;
+        }
+        fake_tus_note(s, r.ownerNpId, r.virtualUser, r.ownerAccountId);
+        if (!(o = fake_tus_owner(s, r.ownerNpId, r.virtualUser, r.ownerAccountId))) break;
+        ShadPb_TusDataStatus st = fake_tus_status(s, o, r.slotId);
+        ShadPb_TusGetDataResponse resp = {.status = &st};
+        if (o->data_set[r.slotId]) resp.data = shadpb_bytes(o->data[r.slotId], o->data_len[r.slotId]);
+        fake_reply(fd, cmd, id, 0, &shadpb_TusGetDataResponse_desc, &resp);
+        return true;
+    }
+    case SHADNET_CMD_TUS_GET_MULTI_SLOT_DATA_STATUS: {
+        ShadPb_TusGetMultiSlotDataStatusRequest r;
+        if (!fake_score_decode(s, payload, len, &shadpb_TusGetMultiSlotDataStatusRequest_desc, &r, a, NULL, NULL) ||
+            !fake_tus_slots_ok(r.slotIds, r.slotIds_count)) {
+            return false;
+        }
+        fake_tus_note(s, r.ownerNpId, r.virtualUser, r.ownerAccountId);
+        if (!(o = fake_tus_owner(s, r.ownerNpId, r.virtualUser, r.ownerAccountId))) break;
+        ShadPb_TusDataStatus sts[FAKE_TUS_SLOTS];
+        for (uint32_t i = 0; i < r.slotIds_count; i++) sts[i] = fake_tus_status(s, o, r.slotIds[i]);
+        ShadPb_TusDataStatusResponse resp = {.statuses = sts, .statuses_count = r.slotIds_count};
+        fake_reply(fd, cmd, id, 0, &shadpb_TusDataStatusResponse_desc, &resp);
+        return true;
+    }
+    case SHADNET_CMD_TUS_GET_MULTI_USER_VARIABLE:
+    case SHADNET_CMD_TUS_GET_MULTI_USER_DATA_STATUS: {
+        ShadPb_TusGetMultiUserVariableRequest var;
+        ShadPb_TusGetMultiUserDataStatusRequest data;
+        const ShadPbBytes *np_ids, *vusers;
+        const int64_t *accounts;
+        uint32_t n_np, n_vu, n_acc;
+        int32_t slot;
+        if (cmd == SHADNET_CMD_TUS_GET_MULTI_USER_VARIABLE) {
+            if (!fake_score_decode(s, payload, len, &shadpb_TusGetMultiUserVariableRequest_desc, &var, a, NULL, NULL)) {
+                return false;
+            }
+            np_ids = var.ownerNpIds, vusers = var.virtualUsers, accounts = var.ownerAccountIds, slot = var.slotId;
+            n_np = var.ownerNpIds_count, n_vu = var.virtualUsers_count, n_acc = var.ownerAccountIds_count;
+        } else {
+            if (!fake_score_decode(s, payload, len, &shadpb_TusGetMultiUserDataStatusRequest_desc, &data, a, NULL,
+                                   NULL)) {
+                return false;
+            }
+            np_ids = data.ownerNpIds, vusers = data.virtualUsers, accounts = data.ownerAccountIds, slot = data.slotId;
+            n_np = data.ownerNpIds_count, n_vu = data.virtualUsers_count, n_acc = data.ownerAccountIds_count;
+        }
+        const uint32_t n = n_np + n_vu + n_acc;
+        if (slot < 0 || slot >= FAKE_TUS_SLOTS || n > FAKE_TUS_OWNERS || (n_np && n_vu) || (n_np && n_acc) ||
+            (n_vu && n_acc)) {
+            return false;
+        }
+        s->tus_users = n;
+        ShadPb_TusVariable vars[FAKE_TUS_OWNERS];
+        ShadPb_TusDataStatus sts[FAKE_TUS_OWNERS];
+        for (uint32_t i = 0; i < n; i++) {
+            const ShadPbBytes none = {NULL, 0};
+            o = fake_tus_owner(s, n_np ? np_ids[i] : none, n_vu ? vusers[i] : none, n_acc ? accounts[i] : 0);
+            if (!o) break;
+            vars[i] = fake_tus_var(s, o, slot, 0);
+            sts[i] = fake_tus_status(s, o, slot);
+        }
+        if (!o && n) break;
+        if (cmd == SHADNET_CMD_TUS_GET_MULTI_USER_VARIABLE) {
+            ShadPb_TusVariableResponse resp = {.variables = vars, .variables_count = n};
+            fake_reply(fd, cmd, id, 0, &shadpb_TusVariableResponse_desc, &resp);
+        } else {
+            ShadPb_TusDataStatusResponse resp = {.statuses = sts, .statuses_count = n};
+            fake_reply(fd, cmd, id, 0, &shadpb_TusDataStatusResponse_desc, &resp);
+        }
+        return true;
+    }
+    case SHADNET_CMD_TUS_GET_FRIENDS_VARIABLE:
+    case SHADNET_CMD_TUS_GET_FRIENDS_DATA_STATUS: {
+        // The account has no friends with data: only its own entry, when includeSelf; the total
+        // reports FAKE_TUS_FRIEND_TOTAL registered friends.
+        ShadPb_TusGetFriendsVariableRequest r;
+        const ShadPbMessageDesc *desc = cmd == SHADNET_CMD_TUS_GET_FRIENDS_VARIABLE
+                                            ? &shadpb_TusGetFriendsVariableRequest_desc
+                                            : &shadpb_TusGetFriendsDataStatusRequest_desc;
+        if (!fake_score_decode(s, payload, len, desc, &r, a, NULL, NULL) || r.slotId < 0 || r.slotId >= FAKE_TUS_SLOTS) {
+            return false;
+        }
+        s->tus_include_self = r.includeSelf;
+        s->tus_max = r.max;
+        s->tus_sort = r.sortType;
+        s->tus_start_offset = r.startOffset;
+        const ShadPbBytes none = {NULL, 0};
+        o = fake_tus_owner(s, none, none, (int64_t)s->account_id);
+        const uint32_t n = r.includeSelf ? 1 : 0;
+        if (cmd == SHADNET_CMD_TUS_GET_FRIENDS_VARIABLE) {
+            ShadPb_TusVariable v = fake_tus_var(s, o, r.slotId, 0);
+            ShadPb_TusVariableResponse resp = {.variables = &v, .variables_count = n, .total = FAKE_TUS_FRIEND_TOTAL};
+            fake_reply(fd, cmd, id, 0, &shadpb_TusVariableResponse_desc, &resp);
+        } else {
+            ShadPb_TusDataStatus st = fake_tus_status(s, o, r.slotId);
+            ShadPb_TusDataStatusResponse resp = {.statuses = &st, .statuses_count = n, .total = FAKE_TUS_FRIEND_TOTAL};
+            fake_reply(fd, cmd, id, 0, &shadpb_TusDataStatusResponse_desc, &resp);
+        }
+        return true;
+    }
+    case SHADNET_CMD_TSS_GET_DATA: {
+        // The title's storage is FAKE_TSS_STORAGE; a request with an offset gets the rest of it
+        // (PARTIAL), one without all of it (OK).
+        ShadPb_TssGetDataRequest r;
+        if (!fake_score_decode(s, payload, len, &shadpb_TssGetDataRequest_desc, &r, a, NULL, NULL)) return false;
+        s->tss_slot = r.slotId;
+        s->tss_has_offset = r.hasOffset;
+        s->tss_offset = r.offset;
+        const size_t total = strlen(FAKE_TSS_STORAGE);
+        const size_t from = r.hasOffset && r.offset < total ? (size_t)r.offset : (r.hasOffset ? total : 0);
+        ShadPb_TssGetDataResponse resp = {.statusCodeType = r.hasOffset ? 1 : 0,
+                                          .lastModified = FAKE_TUS_DATE,
+                                          .contentLength = total,
+                                          .data = shadpb_bytes(&FAKE_TSS_STORAGE[from], total - from)};
+        fake_reply(fd, cmd, id, 0, &shadpb_TssGetDataResponse_desc, &resp);
+        return true;
+    }
+    default: return true; // not a TUS command
+    }
+    fake_reply(fd, cmd, id, SHADNET_ERR_NOT_FOUND, NULL, NULL); // an unknown owner
+    return true;
+}
+
 static void fake_session(FakeShadNet *s, int fd) {
     uint8_t payload[1024];
     size_t len;
@@ -340,6 +748,8 @@ static void fake_session(FakeShadNet *s, int fd) {
             }
         } else if (cmd >= SHADNET_CMD_GET_BOARD_INFOS && cmd <= SHADNET_CMD_GET_SCORE_GAME_DATA_BY_ACC_ID) {
             if (!fake_score_request(s, fd, cmd, id, payload, len, &arena)) s->failures++;
+        } else if (cmd >= SHADNET_CMD_TUS_SET_DATA && cmd <= SHADNET_CMD_TSS_GET_DATA) {
+            if (!fake_tus_request(s, fd, cmd, id, payload, len, &arena)) s->failures++;
         }
         // SetClientVersion and other requests get no reply.
     }

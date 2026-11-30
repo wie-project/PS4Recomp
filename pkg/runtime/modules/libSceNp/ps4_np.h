@@ -130,27 +130,8 @@ int32_t sceNpWebApiSendRequest(int64_t requestId, const void* pData, uint64_t da
 int32_t sceNpWebApiSendRequest2(int64_t requestId, const void* pData, uint64_t dataSize, void* pRespInfoOption);
 int32_t sceNpWebApiDeleteRequest(int64_t requestId);
 
-
-int32_t sceNpTusCreateNpTitleCtx(OrbisNpServiceLabel serviceLabel, OrbisNpId* npId);
-int32_t sceNpTusCreateNpTitleCtxA(OrbisNpServiceLabel serviceLabel, int32_t userId);
-int32_t sceNpTssCreateNpTitleCtxA(OrbisNpServiceLabel serviceLabel, int32_t userId);
-int32_t sceNpTusSetThreadParam(void *param);
-int32_t sceNpTusDeleteNpTitleCtx(int32_t ctxId);
-int32_t sceNpTusCreateRequest(int32_t libCtxId);
-int32_t sceNpTusDeleteRequest(int32_t requestId);
-int32_t sceNpTusPollAsync(int32_t reqId, int32_t* result);
-int32_t sceNpTusWaitAsync(int32_t reqId, int32_t* result);
-
-
 int32_t sceNpGameIntentInitialize(void);
 int32_t sceNpGameIntentTerminate(void);
-
-int32_t sceNpTssGetData(void *ctx, void *data);
-int32_t sceNpTssGetSmallStorage(int32_t reqId, void *data, uint64_t maxSize, uint64_t *contentLength, void *option);
-int32_t sceNpTusAddAndGetVariableVUserAsync(int32_t reqId, uint64_t targetVirtualUserId, int32_t slotId, int64_t inVariable, void *outVariable, void *option);
-int32_t sceNpTusGetMultiSlotVariableVUserAsync(int32_t reqId, uint64_t targetVirtualUserId, const int32_t *slotIdArray, uint32_t slotIdNum, void *outVariableArray, void *option);
-int32_t sceNpTssCreateNpTitleCtx(OrbisNpServiceLabel serviceLabel, OrbisNpId* npId);
-
 
 int32_t sceNpWebApiDeleteHandle(int32_t handle);
 
@@ -192,45 +173,9 @@ void shim_sceNpMatching2SignalingGetConnectionInfoA(GuestContext *ctx);
 void shim_sceNpMatching2AbortContextStart(GuestContext *ctx);
 void shim_sceNpMatching2RegisterRoomMessageCallback(GuestContext *ctx);
 
-void shim_sceNpTusCreateNpTitleCtx(GuestContext *ctx);
-void shim_sceNpTusCreateNpTitleCtxA(GuestContext *ctx);
-void shim_sceNpTssCreateNpTitleCtxA(GuestContext *ctx);
-void shim_sceNpTusSetThreadParam(GuestContext *ctx);
-void shim_sceNpTusDeleteNpTitleCtx(GuestContext *ctx);
-void shim_sceNpTusCreateRequest(GuestContext *ctx);
-void shim_sceNpTusDeleteRequest(GuestContext *ctx);
-void shim_sceNpTusPollAsync(GuestContext *ctx);
-void shim_sceNpTusWaitAsync(GuestContext *ctx);
-void shim_sceNpTusAbortRequest(GuestContext *ctx);
-void shim_sceNpTusSetMultiSlotVariableAsync(GuestContext *ctx);
-void shim_sceNpTusSetDataAsync(GuestContext *ctx);
-void shim_sceNpTusSetDataAAsync(GuestContext *ctx);
-void shim_sceNpTusAddAndGetVariableAsync(GuestContext *ctx);
-void shim_sceNpTusGetMultiSlotVariableAsync(GuestContext *ctx);
-void shim_sceNpTusGetDataAsync(GuestContext *ctx);
-void shim_sceNpTusGetData(GuestContext *ctx);
-void shim_sceNpTusGetDataVUser(GuestContext *ctx);
-void shim_sceNpTusSetData(GuestContext *ctx);
-void shim_sceNpTusSetDataVUser(GuestContext *ctx);
-void shim_sceNpTusGetMultiSlotVariable(GuestContext *ctx);
-void shim_sceNpTusGetMultiSlotVariableVUser(GuestContext *ctx);
-void shim_sceNpTusSetMultiSlotVariable(GuestContext *ctx);
-void shim_sceNpTusSetMultiSlotVariableVUser(GuestContext *ctx);
-void shim_sceNpTusDeleteMultiSlotData(GuestContext *ctx);
-void shim_sceNpTusDeleteMultiSlotDataVUser(GuestContext *ctx);
-void shim_sceNpTusAddAndGetVariable(GuestContext *ctx);
-void shim_sceNpTusAddAndGetVariableVUser(GuestContext *ctx);
-void shim_sceNpTusGetDataAAsync(GuestContext *ctx);
-
-
 void shim_sceNpGameIntentInitialize(GuestContext *ctx);
 void shim_sceNpGameIntentTerminate(GuestContext *ctx);
 
-void shim_sceNpTssGetData(GuestContext *ctx);
-void shim_sceNpTssGetSmallStorage(GuestContext *ctx);
-void shim_sceNpTusAddAndGetVariableVUserAsync(GuestContext *ctx);
-void shim_sceNpTusGetMultiSlotVariableVUserAsync(GuestContext *ctx);
-void shim_sceNpTssCreateNpTitleCtx(GuestContext *ctx);
 
 void shim_sceNpWebApiDeleteHandle(GuestContext *ctx);
 
