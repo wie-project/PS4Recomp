@@ -382,8 +382,8 @@ void Metal4Backend::OnFeedback(uint64_t gid, id<MTL4CommitFeedback> fb) {
 // deferred by QueueSignal for the committed targets follow the commit. final: the seq's last part,
 // numbered seq: q's timeline is signalled with it after the part, the parts, bytes chunks and
 // evictions waiting for the number get it, and its completion runs when every part's feedback
-// arrived. Encoders must have been ended by the caller (FATAL otherwise: ending one here would
-// leave the renderer's encoder state stale).
+// arrived. An open upload compute encoder is ended here; other encoders must have been ended by the
+// caller (FATAL otherwise: ending one here would leave the renderer's encoder state stale).
 void Metal4Backend::Submit(int q, bool final, uint64_t seq, bool with_main, GnmCompletionFn fn, void* ctx) {
     static const GnmCmdTarget kTargets[2][2] = {{GnmCmdTarget::Upload, GnmCmdTarget::Main},
                                                 {GnmCmdTarget::AsyncCompute, GnmCmdTarget::AsyncCompute}};
@@ -396,6 +396,12 @@ void Metal4Backend::Submit(int q, bool final, uint64_t seq, bool with_main, GnmC
         const GnmCmdTarget t = kTargets[q][i];
         TargetState& x = t_[(int)t];
         if (!x.cb || (t == GnmCmdTarget::Main && !with_main)) continue;
+        if (t == GnmCmdTarget::Upload && x.cenc) { // hoisted pre-passes share one (as Metal3Backend::CommitUpload)
+            const GnmCmdTarget prev = Target();
+            UseTarget(t);
+            EndEncoder();
+            UseTarget(prev);
+        }
         if (x.renc || x.cenc) {
             fprintf(stderr, "[gnm-draw] FATAL: Metal4Backend: a commit with an open encoder (%s target)\n",
                     t == GnmCmdTarget::Main ? "main" : t == GnmCmdTarget::Upload ? "upload" : "async compute");
