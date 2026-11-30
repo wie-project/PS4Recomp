@@ -3138,7 +3138,12 @@ bool StoreMslInDiskCache(uint64_t mh, const char* msl) {
     const uint64_t fs_t0 = ps4_hitch_now_ns();
     char path[1200];
     snprintf(path, sizeof(path), "%s/%016llx.metal", S.msl_cache_dir.c_str(), (unsigned long long)mh);
-    const bool is_new = S.msl_on_disk.insert(mh).second; // CP thread only, filled at startup
+    bool is_new; // the CP thread, and the encoder thread for the stages of GS and tessellated draws
+    {
+        static std::mutex& mu = *new std::mutex;
+        std::lock_guard<std::mutex> lk(mu);
+        is_new = S.msl_on_disk.insert(mh).second; // filled at startup
+    }
     if (!is_new) {
         ps4gnm_shader_cache::MarkUsed(path); // asynchronous
     } else {
@@ -7846,7 +7851,7 @@ void RefreshShaderBindings(Shader* s) {
 }
 
 id<MTLFunction> CompileStageFn(const char* raw_msl, bool invariant_pos, const char* entry_name,
-                               const char* tag, uint64_t code_addr, const char* fallback_entry = nullptr) {
+                               const char* tag, uint64_t code_addr) {
     if (!raw_msl || !raw_msl[0]) return nil;
     const std::string msl_str = FinalMslStr(raw_msl, invariant_pos);
     const uint64_t mh = Fnv(msl_str.data(), msl_str.size());
@@ -7870,8 +7875,6 @@ id<MTLFunction> CompileStageFn(const char* raw_msl, bool invariant_pos, const ch
         S.libs[mh] = lib;
     }
     id<MTLFunction> fn = NewSpecializedFunction(lib, [NSString stringWithUTF8String:entry_name]);
-    if (!fn && fallback_entry)
-        fn = NewSpecializedFunction(lib, [NSString stringWithUTF8String:fallback_entry]);
     return fn;
 }
 
@@ -8132,12 +8135,17 @@ const TessPipelineState* GetTessPipelines(Shader* ls, Shader* hs, Shader* vs, Sh
     return &ins.first->second;
 }
 
+// A stage of a geometry shader set, compiled once a draw needs it.
+struct GsStage {
+    std::string msl; // FinalMslStr
+    std::shared_ptr<ps4gnm_kernels::Job> job;
+    id<MTLFunction> fn = nil;
+    bool failed = false;
+};
+
 struct GsShaderCacheEntry {
-    id<MTLFunction> es_fn = nil;
-    id<MTLFunction> es_u16_fn = nil;
-    id<MTLFunction> es_u32_fn = nil;
-    id<MTLFunction> gs_fn = nil;
-    id<MTLFunction> vs_fn = nil;
+    GsStage es[3]; // by index mode: none, u16, u32
+    GsStage gs, vs;
     uint32_t es_stride = 0;
     uint32_t record_stride = 0;
     uint32_t index_slots = 0;
@@ -8172,11 +8180,45 @@ static std::unordered_map<uint64_t, GsShaderCacheEntry>& s_gs_shaders =
 static std::unordered_map<std::string, GsPipelineState>& s_gs_pipelines =
     *new std::unordered_map<std::string, GsPipelineState>;
 
+void StartGsStage(GsStage& g) {
+    if (g.fn || g.failed || g.job || g.msl.empty() || !S.kernels) return;
+    const uint64_t mh = Fnv(g.msl.data(), g.msl.size());
+    StoreMslInDiskCache(mh, g.msl.c_str());
+    g.job = S.kernels->Start(mh, g.msl, nullptr, ps4gnm_kernels::Compiler::kDraw);
+}
+
+// Waits for the stage's compile (compiles it here with PS4_GNM_SYNC_COMPILE / _KERNELS).
+bool FinishGsStage(GsStage& g, uint64_t gs_addr) {
+    if (g.fn || g.failed || g.msl.empty()) return g.fn != nil;
+    id<MTLLibrary> lib = nil;
+    NSError* e = nil;
+    const double t0 = CFAbsoluteTimeGetCurrent();
+    if (g.job) {
+        g.job->Wait();
+        lib = g.job->Library();
+    } else {
+        lib = [S.dev newLibraryWithSource:@(g.msl.c_str()) options:CompileOptions() error:&e];
+        g_compile.lib_sync.Add((CFAbsoluteTimeGetCurrent() - t0) * 1000.0);
+    }
+    g_hitch.mtl_ms += (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
+    if (lib) {
+        g.fn = NewSpecializedFunction(lib, @"main0");
+        if (!g.fn) g.fn = NewSpecializedFunction(lib, @"bb_gs_pass"); // the pass-through VS
+    }
+    if (!g.fn) {
+        g.failed = true;
+        RLog("msl-fail", "Metal rejected a stage of geometry shader 0x%llx: %s", (unsigned long long)gs_addr,
+             g.job ? g.job->Error().c_str() : e ? e.localizedDescription.UTF8String : "no main0");
+    }
+    return g.fn != nil;
+}
+
+// *compiling: nullptr was returned because the shaders are still compiling in the background.
 const GsPipelineState* GetGsPipelines(Shader* es, Shader* gs, Shader* ps,
                                       const RenderState& rs, const uint32_t color_fmt[8],
                                       const uint32_t write_mask[8], uint32_t depth_fmt,
                                       uint32_t samples, bool alpha_to_cov, uint32_t index_mode,
-                                      bool emulate_depth_neg_one_to_one) {
+                                      bool emulate_depth_neg_one_to_one, bool* compiling) {
     if (!es || !gs) return nullptr;
 
     std::string key;
@@ -8216,11 +8258,11 @@ const GsPipelineState* GetGsPipelines(Shader* es, Shader* gs, Shader* ps,
         if (gcn_compile_gs_shaders_msl(es->sh, gs->sh, emulate_depth_neg_one_to_one, &S.msl, &gset)) {
             RefreshShaderBindings(es);
             RefreshShaderBindings(gs);
-            entry.es_fn = CompileStageFn(gset.es_msl, false, "main0", "GS ES", es->code_addr);
-            entry.es_u16_fn = CompileStageFn(gset.es_u16_msl, false, "main0", "GS ES u16", es->code_addr);
-            entry.es_u32_fn = CompileStageFn(gset.es_u32_msl, false, "main0", "GS ES u32", es->code_addr);
-            entry.gs_fn = CompileStageFn(gset.gs_msl, false, "main0", "GS Kernel", gs->code_addr);
-            entry.vs_fn = CompileStageFn(gset.vs_msl, true, "main0", "GS PassThrough VS", gs->code_addr, "bb_gs_pass");
+            entry.es[0].msl = FinalMslStr(gset.es_msl, false);
+            entry.es[1].msl = FinalMslStr(gset.es_u16_msl, false);
+            entry.es[2].msl = FinalMslStr(gset.es_u32_msl, false);
+            entry.gs.msl = FinalMslStr(gset.gs_msl, false);
+            entry.vs.msl = FinalMslStr(gset.vs_msl, true);
             entry.es_stride = gset.es_stride;
             entry.record_stride = gset.record_stride;
             entry.index_slots = gset.index_slots;
@@ -8233,7 +8275,7 @@ const GsPipelineState* GetGsPipelines(Shader* es, Shader* gs, Shader* ps,
             entry.gs_local_size[0] = std::max(1u, gset.gs_local_size[0]);
             entry.gs_local_size[1] = std::max(1u, gset.gs_local_size[1]);
             entry.gs_local_size[2] = std::max(1u, gset.gs_local_size[2]);
-            entry.valid = entry.es_fn != nil && entry.gs_fn != nil && entry.vs_fn != nil;
+            entry.valid = true;
         } else {
             RLog("gs-fail", "gcn_compile_gs_shaders_msl failed (ES=0x%llx GS=0x%llx): %s",
                  (unsigned long long)es->code_addr, (unsigned long long)gs->code_addr,
@@ -8242,17 +8284,31 @@ const GsPipelineState* GetGsPipelines(Shader* es, Shader* gs, Shader* ps,
         gcn_free_gs_shaders_msl(&gset);
         sit = s_gs_shaders.emplace(sh_key, entry).first;
     }
-    const GsShaderCacheEntry& gsh = sit->second;
+    GsShaderCacheEntry& gsh = sit->second;
     if (!gsh.valid) {
         s_gs_pipelines.emplace(key, GsPipelineState{});
         return nullptr;
     }
 
-    id<MTLFunction> es_fn = index_mode == 1 ? gsh.es_u16_fn : index_mode == 2 ? gsh.es_u32_fn : gsh.es_fn;
-    if (!es_fn) {
+    // ES and GS start before either is waited for: they compile in parallel. As in GetGfxPipeline, a draw
+    // with depth is skipped meanwhile, one without waits.
+    GsStage* const stages[3] = {&gsh.es[index_mode == 1 ? 1 : index_mode == 2 ? 2 : 0], &gsh.gs, &gsh.vs};
+    StartGsStage(*stages[0]);
+    StartGsStage(*stages[1]);
+    // not queued: the pass-through VS is a few lines (about 4 ms), and its entry point is not main0
+    for (GsStage* g : stages) {
+        if (g->job && !g->job->Done() && depth_fmt) {
+            *compiling = true;
+            return nullptr;
+        }
+    }
+    bool compiled = true;
+    for (GsStage* g : stages) compiled &= FinishGsStage(*g, gs->code_addr);
+    if (!compiled) {
         s_gs_pipelines.emplace(key, GsPipelineState{});
         return nullptr;
     }
+    id<MTLFunction> es_fn = stages[0]->fn;
 
     NSError* err = nil;
     MTLComputePipelineDescriptor* es_desc = [[MTLComputePipelineDescriptor alloc] init];
@@ -8270,7 +8326,7 @@ const GsPipelineState* GetGsPipelines(Shader* es, Shader* gs, Shader* ps,
     }
 
     err = nil;
-    id<MTLComputePipelineState> gs_pso = [S.dev newComputePipelineStateWithFunction:gsh.gs_fn error:&err];
+    id<MTLComputePipelineState> gs_pso = [S.dev newComputePipelineStateWithFunction:gsh.gs.fn error:&err];
     if (!gs_pso) {
         RLog("pso-fail", "GS compute pipeline failed: %s",
              err ? err.localizedDescription.UTF8String : "unknown");
@@ -8279,7 +8335,7 @@ const GsPipelineState* GetGsPipelines(Shader* es, Shader* gs, Shader* ps,
     }
 
     MTLRenderPipelineDescriptor* d = [MTLRenderPipelineDescriptor new];
-    d.vertexFunction = gsh.vs_fn;
+    d.vertexFunction = gsh.vs.fn;
     d.fragmentFunction = (ps && !rs.raster.rasterizer_discard) ? PipelineFn(ps) : nil;
     for (int i = 0; i < 8; ++i) {
         if (!color_fmt[i]) continue;
@@ -10984,7 +11040,7 @@ bool PrepareTessDraw(const uint32_t* regs, const DrawArgs& args,
             for (int k = 0; k < 4; ++k) r.ps_rt.fs.color_buffers[i].swizzle[k] = (uint8_t)ex[k];
         }
         DropUnboundZExport(r.ps_rt, rs);
-        ps = GetShader(GCN_HW_PS, GCN_SW_FRAGMENT, r.ps_rt, r.ps_addr, r.ps_ud, false);
+        ps = GetDrawShader(GCN_HW_PS, GCN_SW_FRAGMENT, r.ps_rt, r.ps_addr, r.ps_ud, rs.depth.bound);
         if (ps && !ps->fn && ShaderCompiling(ps)) {
             NoteDrawPendingCompile();
             g_hitch.pending_draws++;
@@ -11096,7 +11152,7 @@ bool PrepareGsDraw(const uint32_t* regs, const DrawArgs& args,
             for (int k = 0; k < 4; ++k) r.ps_rt.fs.color_buffers[i].swizzle[k] = (uint8_t)ex[k];
         }
         DropUnboundZExport(r.ps_rt, rs);
-        ps = GetShader(GCN_HW_PS, GCN_SW_FRAGMENT, r.ps_rt, r.ps_addr, r.ps_ud, false);
+        ps = GetDrawShader(GCN_HW_PS, GCN_SW_FRAGMENT, r.ps_rt, r.ps_addr, r.ps_ud, rs.depth.bound);
         if (ps && !ps->fn && ShaderCompiling(ps)) {
             NoteDrawPendingCompile();
             g_hitch.pending_draws++;
@@ -11722,6 +11778,63 @@ void FlushPendingTess() {
 }
 } // namespace
 
+// A draw with a compute pre-pass (LS + HS of a tessellated draw, ES + GS of a geometry shader draw)
+// into the render pass already open on Main would end that pass and begin it again right after
+// (Bloodborne's deferred lighting pass 43 times per frame on interleaved tessellated light volumes,
+// Gravity Rush's scene pass once per outlined mesh). When none of the pre-pass's inputs was written
+// in the current Main command buffer, it can run in the Upload command buffer (which executes right
+// before Main on the queue) while Main's render encoder stays open. The caller checks that the
+// draw continues the open pass. first, second: LS and HS, or ES and GS.
+bool CanHoistPrePass(const DrawArgs& args, const DrawRec& r, const Shader& first, const std::vector<uint32_t>& first_flat,
+                     const Shader& second, const std::vector<uint32_t>& second_flat) {
+    static const bool enabled = getenv("PS4_GNM_NO_HOIST_TESS") == nullptr;
+    if (!enabled || g_only_clears || S.be->Target() != GnmCmdTarget::Main ||
+        S.be->OpenEncoder() != GnmEncoder::Render || cap::g_pass || args.indirect_addr)
+        return false;
+    auto WrittenInCurCmd = [](uint64_t a, uint64_t sz) {
+        if (!a || !sz) return false;
+        GpuWrite hit{};
+        return OverlapsPendingWrite(a, sz, &hit) && hit.epoch >= S.cmd_start_epoch;
+    };
+    if (args.indexed) {
+        const uint64_t isz = args.index_type == 1 ? 4 : 2;
+        if (WrittenInCurCmd(args.index_base + (uint64_t)args.index_offset * isz, (uint64_t)args.count * isz)) return false;
+    }
+    for (size_t i = 0; i < first.attrs.size(); ++i)
+        if (WrittenInCurCmd(r.vtx[i].bd.address, r.vtx[i].bd.size)) return false;
+    const Shader* shs[2] = {&first, &second};
+    const std::vector<uint32_t>* flats[2] = {&first_flat, &second_flat};
+    for (int si = 0; si < 2; ++si) {
+        const Shader* s = shs[si];
+        if (s->info.uses_guest_memory || !s->imgs.empty()) return false;
+        for (uint32_t bi = 0; bi < s->bufs.size(); ++bi) {
+            const gcn_buffer_binding& bb = s->bufs[bi];
+            if (bb.type == GCN_BUFFER_GDS) return false; // its order with Main's GDS accesses counts
+            if (bb.type != GCN_BUFFER_GUEST) continue;
+            if (bb.is_written) return false;
+            uint32_t v[4];
+            if (!gcn_shader_fetch_buffer_sharp(s->sh, bi, flats[si]->data(), s->code_addr, v)) continue;
+            gcn_buffer_desc bd{};
+            gcn_decode_buffer(v, &bd);
+            if (WrittenInCurCmd(bd.base_address, std::max<uint64_t>(bd.size_bytes, 4))) return false;
+        }
+    }
+    return true;
+}
+
+// The compute encoder of a pre-pass: Main's, or (hoisted, with Upload as the target) Upload's.
+void PrePassEncoder(bool hoisted) {
+    if (!hoisted) {
+        ComputeEncoder();
+        return;
+    }
+    if (S.be->OpenEncoder() == GnmEncoder::Compute) return;
+    if (S.be->OpenEncoder() != GnmEncoder::None) S.be->EndEncoder();
+    static const bool serial = getenv("PS4_GNM_SERIAL_COMPUTE") != nullptr;
+    S.be->BeginCompute(serial);
+    g_cstate.Reset(S.be->EncoderSerial());
+}
+
 void EncodeTessDraw(DrawRec& r) {
     const DrawArgs& args = r.args;
     RenderState& rs = r.rs;
@@ -12004,54 +12117,9 @@ void EncodeTessDraw(DrawRec& r) {
         }
     }
 
-    // If a non-tessellated draw already opened the render pass for `key` on Main, running LS+HS
-    // on Main's ComputeEncoder would end the render pass and reopen it right after (splitting e.g.
-    // Bloodborne's deferred lighting pass 43 times per frame on interleaved tessellated light
-    // volumes). When none of LS/HS's inputs was written in the current Main command buffer, we can
-    // hoist LS+HS to the Upload command buffer (which executes right before Main on the queue) while
-    // keeping Main's render encoder open, then emit DrawPatches directly into the open pass!
-    static const bool kHoistTess = getenv("PS4_GNM_NO_HOIST_TESS") == nullptr;
-    bool can_hoist = kHoistTess && !g_only_clears && S.be->Target() == GnmCmdTarget::Main &&
-                     S.be->OpenEncoder() == GnmEncoder::Render && S.pass == key && !clr.any() &&
-                     g_pending_tess.empty() && !cap::g_pass && !ls->info.uses_guest_memory &&
-                     !hs->info.uses_guest_memory && ls->imgs.empty() && hs->imgs.empty();
-    if (can_hoist) {
-        auto WrittenInCurCmd = [](uint64_t a, uint64_t sz) {
-            if (!a || !sz) return false;
-            GpuWrite hit{};
-            return OverlapsPendingWrite(a, sz, &hit) && hit.epoch >= S.cmd_start_epoch;
-        };
-        if (args.indexed) {
-            const uint64_t isz = args.index_type == 1 ? 4 : 2;
-            const uint64_t addr = args.index_base + (uint64_t)args.index_offset * isz;
-            if (WrittenInCurCmd(addr, (uint64_t)args.count * isz)) can_hoist = false;
-        }
-        for (uint32_t i = 0; can_hoist && i < ls->attrs.size(); ++i) {
-            const BufferDesc& bd = r.vtx[i].bd;
-            if (WrittenInCurCmd(bd.address, bd.size)) can_hoist = false;
-        }
-        const Shader* shs[2] = {ls, hs};
-        const std::vector<uint32_t>* flats[2] = {&r.ls_es_flat, &r.hs_gs_flat};
-        for (int si = 0; can_hoist && si < 2; ++si) {
-            const Shader* s = shs[si];
-            for (uint32_t bi = 0; bi < s->bufs.size(); ++bi) {
-                const gcn_buffer_binding& bb = s->bufs[bi];
-                if (bb.type != GCN_BUFFER_GUEST) continue;
-                if (bb.is_written) {
-                    can_hoist = false;
-                    break;
-                }
-                uint32_t v[4];
-                if (!gcn_shader_fetch_buffer_sharp(s->sh, bi, flats[si]->data(), s->code_addr, v)) continue;
-                gcn_buffer_desc bd{};
-                gcn_decode_buffer(v, &bd);
-                if (WrittenInCurCmd(bd.base_address, std::max<uint64_t>(bd.size_bytes, 4))) {
-                    can_hoist = false;
-                    break;
-                }
-            }
-        }
-    }
+    const bool can_hoist =
+        S.pass == key && !clr.any() && g_pending_tess.empty() &&
+        CanHoistPrePass(args, r, *ls, r.ls_es_flat, *hs, r.hs_gs_flat);
 
     const gcn_push_data push = MakePushData(regs);
     BindCtx bc{&regs, 1};
@@ -12075,25 +12143,13 @@ void EncodeTessDraw(DrawRec& r) {
     if (!g_only_clears) {
         std::optional<UploadTargetScope> hoist_scope;
         if (can_hoist) hoist_scope.emplace();
-        auto EnsureTessCompute = [&]() {
-            if (can_hoist) {
-                if (S.be->OpenEncoder() != GnmEncoder::Compute) {
-                    if (S.be->OpenEncoder() != GnmEncoder::None) S.be->EndEncoder();
-                    static const bool serial = getenv("PS4_GNM_SERIAL_COMPUTE") != nullptr;
-                    S.be->BeginCompute(serial);
-                    g_cstate.Reset(S.be->EncoderSerial());
-                }
-            } else {
-                ComputeEncoder();
-            }
-        };
         for (uint32_t inst_idx = 0; inst_idx < inst; ++inst_idx) {
             const size_t ls_out_inst_off = ls_out_off + inst_idx * ls_out_inst_bytes;
             const size_t hs_cp_inst_off = hs_cp_off + inst_idx * hs_cp_inst_bytes;
             const size_t hs_patch_inst_off = hs_patch_off + inst_idx * hs_patch_inst_bytes;
             const size_t tf_inst_off = tf_off + inst_idx * tf_inst_bytes;
 
-            EnsureTessCompute();
+            PrePassEncoder(can_hoist);
             uint64_t cserial = S.be->EncoderSerial();
             if (!g_cstate.Tracks(cserial) || !g_cstate.Same(g_cstate.pso, (__bridge const void*)tpipe->ls_pso))
                 S.be->SetComputePipeline(tpipe->ls_pso);
@@ -12106,7 +12162,7 @@ void EncodeTessDraw(DrawRec& r) {
                 return;
             }
             if (S.be->OpenEncoder() != GnmEncoder::Compute || S.be->EncoderSerial() != cserial) {
-                EnsureTessCompute();
+                PrePassEncoder(can_hoist);
                 cserial = S.be->EncoderSerial();
                 if (!g_cstate.Tracks(cserial) || !g_cstate.Same(g_cstate.pso, (__bridge const void*)tpipe->ls_pso))
                     S.be->SetComputePipeline(tpipe->ls_pso);
@@ -12144,7 +12200,7 @@ void EncodeTessDraw(DrawRec& r) {
                 return;
             }
             if (S.be->OpenEncoder() != GnmEncoder::Compute || S.be->EncoderSerial() != cserial) {
-                EnsureTessCompute();
+                PrePassEncoder(can_hoist);
                 cserial = S.be->EncoderSerial();
                 if (!g_cstate.Tracks(cserial) || !g_cstate.Same(g_cstate.pso, (__bridge const void*)tpipe->hs_pso))
                     S.be->SetComputePipeline(tpipe->hs_pso);
@@ -12465,9 +12521,14 @@ void EncodeGsDraw(DrawRec& r) {
     const bool a2c = (regs[0xA2DC] & 1) != 0;
     const bool emulate_depth_neg_one_to_one =
         ((regs[0xA204] >> 19) & 1u) == 0 && !S.profile.supports_depth_clip_control;
+    bool gs_compiling = false;
     const GsPipelineState* gpipe =
         GetGsPipelines(es, gs, ps, rs, color_fmt, write_mask, depth_fmt, samples, a2c, index_mode,
-                       emulate_depth_neg_one_to_one);
+                       emulate_depth_neg_one_to_one, &gs_compiling);
+    if (!gpipe && gs_compiling) {
+        NoteDrawPendingCompile();
+        return;
+    }
     if (!gpipe) {
         NoteSkip(SkipReason::PipelineFailed);
         return;
@@ -12639,8 +12700,13 @@ void EncodeGsDraw(DrawRec& r) {
     std::string why;
 
     // ---- Step 1: Compute Pre-Pass (ES + GS)
+    key.layered = gpipe->writes_layer;
+    const bool can_hoist = S.pass.CanSubsume(key) && !clr.any() &&
+                           CanHoistPrePass(args, r, *es, r.ls_es_flat, *gs, r.hs_gs_flat);
     if (!g_only_clears) {
-        ComputeEncoder();
+        std::optional<UploadTargetScope> hoist_scope;
+        if (can_hoist) hoist_scope.emplace();
+        PrePassEncoder(can_hoist);
         if (indirect) {
             const GsIndirectKernels& ind_k = GetGsIndirectKernels();
             if (!ind_k.prep || !ind_k.copy) {
@@ -12688,7 +12754,7 @@ void EncodeGsDraw(DrawRec& r) {
             return;
         }
         if (S.be->OpenEncoder() != GnmEncoder::Compute || S.be->EncoderSerial() != cserial) {
-            ComputeEncoder();
+            PrePassEncoder(can_hoist);
             cserial = S.be->EncoderSerial();
             if (!g_cstate.Tracks(cserial) || !g_cstate.Same(g_cstate.pso, (__bridge const void*)gpipe->es_pso))
                 S.be->SetComputePipeline(gpipe->es_pso);
@@ -12736,7 +12802,7 @@ void EncodeGsDraw(DrawRec& r) {
             return;
         }
         if (S.be->OpenEncoder() != GnmEncoder::Compute || S.be->EncoderSerial() != cserial) {
-            ComputeEncoder();
+            PrePassEncoder(can_hoist);
             cserial = S.be->EncoderSerial();
             if (!g_cstate.Tracks(cserial) || !g_cstate.Same(g_cstate.pso, (__bridge const void*)gpipe->gs_pso))
                 S.be->SetComputePipeline(gpipe->gs_pso);
@@ -12765,7 +12831,6 @@ void EncodeGsDraw(DrawRec& r) {
     }
 
     // ---- Step 2: Render Pass (Pass-Through VS + PS)
-    key.layered = gpipe->writes_layer;
     if (key.layered && key.color[0]) {
         RLog("gs-layered", "layered draw into 0x%llx: %lux%lu, %lu layers",
              (unsigned long long)key.color_addr[0], (unsigned long)key.color[0].width,
