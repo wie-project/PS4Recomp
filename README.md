@@ -37,6 +37,8 @@ A macOS Apple Silicon ahead-of-time (AOT) static recompiler that translates Play
 | **Hollow Knight: Silksong**                | `CUSA39420` | Unity 6             | **In-Game**  | 60 FPS on base M1                                                                                                                     |
 | **Hogwarts Legacy**                        | `CUSA12824` | Unreal Engine 4     | **In-Game**  | Starts. Has a graphic artifacts                                                                                                       |
 | **Wipeout Omega Collection**               | `CUSA07671` | Clever Beans / EPOS | **In-Game**  | Menus, sound and the first race. Other tracks untested                                                                                |
+| **inFamous First Light**               | `CUSA00575` | in-house 3D engine | **In-Game**  | Menus, sound and the first level. Other levels untested                                                                                |
+| **inFamous Second Son**               | `CUSA00004` | in-house 3D engine | **In-Game**  | Menus, sound and the first level. Other levels untested                                                                                |
 
 ---
 
