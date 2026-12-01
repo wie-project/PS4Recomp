@@ -11,10 +11,13 @@
 #include <time.h>
 #include <unistd.h>
 #if defined(__APPLE__)
+#include <crt_externs.h>
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <libgen.h>
+#include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <spawn.h>
 #endif
 #if defined(__arm64__) || defined(__aarch64__)
 #include <arm_neon.h>
@@ -2120,12 +2123,54 @@ void recomp_spin_pause_sleep(void) {
   nanosleep(&ts, NULL);
 }
 
-void ps4_host_quit(int code) {
+static void host_save_for_quit(void) {
   ps4_gnm_pso_archive_save_for_quit(2.0);
   ps4_gnm_capture_save_for_quit(2.0);
   fflush(NULL);
   ps4_log_drain_sync(1.0);
+}
+
+void ps4_host_quit(int code) {
+  host_save_for_quit();
   _exit(code);
+}
+
+int ps4_host_restart(void) {
+#if defined(__APPLE__)
+  char path[4096];
+  uint32_t size = sizeof(path);
+  if (_NSGetExecutablePath(path, &size) != 0) return ENAMETOOLONG;
+  if (access(path, X_OK) != 0) return errno;
+
+  // Only the standard descriptors, default signals: nothing of this run reaches the next one.
+  posix_spawnattr_t attr;
+  posix_spawn_file_actions_t files;
+  sigset_t none, all;
+  sigemptyset(&none);
+  sigfillset(&all);
+  int err = posix_spawnattr_init(&attr);
+  if (err) return err;
+  if ((err = posix_spawn_file_actions_init(&files)) != 0) {
+    posix_spawnattr_destroy(&attr);
+    return err;
+  }
+  err = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETEXEC | POSIX_SPAWN_CLOEXEC_DEFAULT |
+                                            POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+  if (!err) err = posix_spawnattr_setsigmask(&attr, &none);
+  if (!err) err = posix_spawnattr_setsigdefault(&attr, &all);
+  for (int fd = 0; !err && fd < 3; fd++) {
+    if (fcntl(fd, F_GETFD) >= 0) err = posix_spawn_file_actions_addinherit_np(&files, fd);
+  }
+  if (!err) {
+    host_save_for_quit();
+    err = posix_spawn(NULL, path, &files, &attr, *_NSGetArgv(), *_NSGetEnviron()); // only returns on failure
+  }
+  posix_spawn_file_actions_destroy(&files);
+  posix_spawnattr_destroy(&attr);
+  return err;
+#else
+  return ENOTSUP;
+#endif
 }
 
 int32_t module_start(size_t args, const void *argp) {

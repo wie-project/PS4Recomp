@@ -17,6 +17,9 @@
 #include "ps4_screenshot_cadence.h"
 #include "ps4_vblank_clock.h"
 #include "recomp_runtime.h"
+#include "ps4_settings_text.h"
+
+static void metal_screen_open_settings(void);
 
 @interface PS4ScreenDelegate : NSObject <NSWindowDelegate, NSApplicationDelegate>
 @end
@@ -44,6 +47,11 @@
     (void)sender;
     ps4_host_quit(0);
     return NSTerminateNow;
+}
+
+- (void)openSettings:(id)sender {
+    (void)sender;
+    metal_screen_open_settings();
 }
 
 @end
@@ -160,14 +168,25 @@ static int metal_screen_init_main(int width, int height, const char *title) {
         if (!appName || [appName length] == 0) {
             appName = @"PS4Recomp";
         }
-        NSString *quitTitle = [@"Quit " stringByAppendingString:appName];
+        const int uiLang = ps4_host_ui_language();
+        if (ps4_host_settings_available()) {
+            NSMenuItem *settingsItem =
+                [[NSMenuItem alloc] initWithTitle:@(ps4_settings_text(uiLang, ST_MENU_SETTINGS))
+                                           action:@selector(openSettings:)
+                                    keyEquivalent:@","];
+            [settingsItem setTarget:g_screenDelegate];
+            [appMenu addItem:settingsItem];
+            [appMenu addItem:[NSMenuItem separatorItem]];
+        }
+        NSString *quitTitle = [@(ps4_settings_text(uiLang, ST_MENU_QUIT))
+            stringByReplacingOccurrencesOfString:@"%@" withString:appName];
         NSMenuItem *quitMenuItem = [[NSMenuItem alloc] initWithTitle:quitTitle
                                                               action:@selector(terminate:)
                                                        keyEquivalent:@"q"];
         [quitMenuItem setKeyEquivalentModifierMask:NSEventModifierFlagCommand];
         [appMenu addItem:quitMenuItem];
 
-        NSMenuItem *closeMenuItem = [[NSMenuItem alloc] initWithTitle:@"Close Window"
+        NSMenuItem *closeMenuItem = [[NSMenuItem alloc] initWithTitle:@(ps4_settings_text(uiLang, ST_MENU_CLOSE))
                                                                action:@selector(performClose:)
                                                         keyEquivalent:@"w"];
         [closeMenuItem setKeyEquivalentModifierMask:NSEventModifierFlagCommand];
@@ -596,7 +615,7 @@ int ps4_metal_screen_present_texture(void *texture) {
 
 // ---------------------------------------------------------------------------
 // Optional MetalFX spatial upscaling of the presented frame.
-//   PS4_UPSCALE=metalfx        upscale to the window's backing size (Retina pixels), aspect kept
+//   PS4_UPSCALE=metalfx        or the settings window: upscale to the window's backing size (Retina pixels), aspect kept
 //                              (letterboxed); PS4_UPSCALE=off (default) presents 1:1.
 //   PS4_UPSCALE_FACTOR=<f>     instead of the window size, upscale by a fixed factor (1..4).
 // ---------------------------------------------------------------------------
@@ -615,14 +634,11 @@ static Upscaler g_up = {.mode = -1};
 
 static void upscale_init(void) {
     if (g_up.mode >= 0) return;
-    const char *m = getenv("PS4_UPSCALE");
     g_up.mode = 0;
-    if (m && !strcasecmp(m, "metalfx")) {
-        if ([MTLFXSpatialScalerDescriptor supportsDevice:g_device]) {
-            g_up.mode = 1;
-        } else {
-            fprintf(stderr, "[metal-screen] MetalFX spatial scaling is not supported on this GPU; presenting 1:1\n");
-        }
+    if ([MTLFXSpatialScalerDescriptor supportsDevice:g_device]) {
+        g_up.mode = 1;
+    } else {
+        fprintf(stderr, "[metal-screen] MetalFX spatial scaling is not supported on this GPU; presenting 1:1\n");
     }
     const char *f = getenv("PS4_UPSCALE_FACTOR");
     g_up.factor = f ? atof(f) : 0.0;
@@ -662,6 +678,7 @@ static void upscale_backing_size(NSUInteger *w, NSUInteger *h) {
 // Encodes the MetalFX pass; returns the upscaled texture (or nil to present `src` 1:1).
 // *dw/*dh: drawable size to use.
 static id<MTLTexture> upscale_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, NSUInteger *dw, NSUInteger *dh) {
+    if (!ps4_host_setting_upscale()) return nil;
     upscale_init();
     if (g_up.mode != 1) return nil;
     g_up.frames++;
@@ -780,10 +797,9 @@ static bool is_srgb_format(MTLPixelFormat f) {
 // Performance overlay: frame rate and frame time drawn by the presenter into the corner of
 // the drawable (the screenshot path copies the frame before it, so captures stay clean).
 // It replaces the system Metal HUD, which does not appear for an app started from Finder.
-// Enabled unless MTL_HUD_ENABLED=0 (the "FPS HUD" checkbox of the settings window).
+// On and off with the settings window (MTL_HUD_ENABLED overrides it).
 #define HUD_SLOTS 3
 static struct {
-    int state; // 0 unknown, 1 on, -1 off
     double window_start, last;
     int frames;
     double max_ms;
@@ -805,11 +821,13 @@ const char *ps4_metal_screen_backend_label(void) {
 }
 
 static bool hud_enabled(void) {
-    if (g_hud.state == 0) {
-        const char *e = getenv("MTL_HUD_ENABLED");
-        g_hud.state = (e && strcmp(e, "0") == 0) ? -1 : 1;
-    }
-    return g_hud.state > 0;
+    if (ps4_host_setting_hud()) return true;
+    // Turned on again, it starts a new measurement.
+    g_hud.last = 0;
+    g_hud.frames = 0;
+    g_hud.max_ms = 0;
+    g_hud.text[0] = '\0';
+    return false;
 }
 
 // Accumulates one presented frame; refreshes the text twice a second.
@@ -1744,6 +1762,23 @@ static void metal_screen_capture_pointer(void) {
     [NSCursor hide];
 }
 
+static bool g_pointer_captured;
+
+static void metal_screen_settings_closed(void) {
+    if (!g_pointer_captured) return;
+    metal_screen_capture_pointer();
+}
+
+// Main thread. The game keeps running behind the sheet; a captured pointer is free meanwhile.
+static void metal_screen_open_settings(void) {
+    if (!g_window || g_window.attachedSheet || NSApp.modalWindow || !ps4_host_settings_available()) return;
+    if (g_pointer_captured) {
+        CGAssociateMouseAndMouseCursorPosition(true);
+        [NSCursor unhide];
+    }
+    ps4_host_settings_show((__bridge void *)g_window, metal_screen_settings_closed);
+}
+
 // Converts window mouse events into libSceMouse reports. Wheel deltas are fractional on
 // precise devices, so the remainder carries over until it makes a whole wheel step.
 static void metal_screen_forward_mouse_event(NSEvent *event) {
@@ -1792,7 +1827,10 @@ static void metal_screen_forward_mouse_event(NSEvent *event) {
 
 static void metal_screen_pump_events_main(void) {
     @autoreleasepool {
-        if (ps4_mouse_take_capture_request()) metal_screen_capture_pointer();
+        if (!g_window.attachedSheet && ps4_mouse_take_capture_request() && !g_pointer_captured) {
+            g_pointer_captured = g_window != nil;
+            metal_screen_capture_pointer();
+        }
         NSEvent *event;
         while ((event = [NSApp nextEventMatchingMask:NSEventMaskAny
                                            untilDate:[NSDate distantPast]
@@ -1810,6 +1848,11 @@ static void metal_screen_pump_events_main(void) {
                 // Cmd+Q quits; Escape is the pad's Options button (pause menu).
                 if ((event.modifierFlags & NSEventModifierFlagCommand) && event.keyCode == 12) {
                     ps4_host_quit(0);
+                }
+                if ((event.modifierFlags & NSEventModifierFlagCommand) &&
+                    [event.charactersIgnoringModifiers isEqualToString:@","]) {
+                    metal_screen_open_settings();
+                    continue;
                 }
                 extern void ps4_pad_handle_key(unsigned short keyCode, int isDown);
                 ps4_pad_handle_key(event.keyCode, 1);
@@ -1836,7 +1879,7 @@ static void metal_screen_pump_events_main(void) {
                 ps4_pad_handle_flags(event.keyCode, event.modifierFlags);
                 extern void ps4_keyboard_handle_flags(NSUInteger modifierFlags);
                 ps4_keyboard_handle_flags(event.modifierFlags);
-            } else if (ps4_mouse_host_enabled()) {
+            } else if (ps4_mouse_host_enabled() && !g_window.attachedSheet) {
                 metal_screen_forward_mouse_event(event);
             }
             [NSApp sendEvent:event];

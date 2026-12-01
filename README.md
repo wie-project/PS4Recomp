@@ -104,6 +104,10 @@ Once built, launch the game by double-clicking `<GameName>.app` in Finder, or ru
 ./build/ps4_app
 ```
 
+### Settings
+
+The first launch of a game asks for its language, PS4 Pro mode, MetalFX upscaling and the FPS counter. The window is in your macOS language and offers the languages the game's data names (its trophy packs; every PS4 language when they are missing). Open it again with **⌘,** in the game, or by holding **Option** at launch. Upscaling and the FPS counter change at once; language and PS4 Pro mode need a restart, which the window offers.
+
 ### Key CLI Options
 
 | Flag                    | Description                                                                   | Default       |

@@ -50,7 +50,7 @@ bool ps4_settings_file_read(const char *path, Ps4SettingsFile *s) {
 }
 
 bool ps4_settings_file_write(const char *path, const Ps4SettingsFile *s) {
-    // Static: the settings are written once, from the startup dialog on the main thread.
+    // Static: the settings are only written by the settings window, on the main thread.
     static char old[SETTINGS_FILE_MAX];
     size_t n = 0;
     FILE *in = fopen(path, "r");
@@ -88,5 +88,20 @@ bool ps4_settings_file_write(const char *path, const Ps4SettingsFile *s) {
     ok = fclose(out) == 0 && ok;
     if (ok && rename(tmp, path) == 0) return true;
     unlink(tmp);
+    return false;
+}
+
+bool ps4_settings_file_load(const char *dir, const char *key, const char *base, Ps4SettingsFile *s) {
+    char path[2048];
+    snprintf(path, sizeof(path), "%s/%s.cfg", dir, key);
+    if (ps4_settings_file_read(path, s)) return true;
+    snprintf(path, sizeof(path), "%s/%s.cfg", dir, base);
+    if (ps4_settings_file_read(path, s)) return strcmp(base, "SharedSupport") != 0 && strcmp(base, "Resources") != 0;
+    snprintf(path, sizeof(path), "%s/%s.lang", dir, base);
+    FILE *f = fopen(path, "r");
+    if (!f) return false;
+    int v;
+    if (fscanf(f, "%d", &v) == 1) s->lang = v;
+    fclose(f);
     return false;
 }
