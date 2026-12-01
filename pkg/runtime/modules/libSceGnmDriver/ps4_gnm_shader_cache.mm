@@ -20,10 +20,10 @@
  * (FinishShader) runs on cached shaders as well, so changing it needs no invalidation.
  *
  * Loading. Start() lists the directory and indexes the files by key; a background thread then
- * deserializes every entry into a template (an entry is ~26 KB, mostly SPIR-V and MSL, and its
- * template about as large in memory). A lookup whose key the thread has not reached yet loads
- * that key's entries itself. Hits get a clone of the compatible template with the current code
- * address.
+ * deserializes every entry into a template without its SPIR-V and MSL (most of an entry, up to
+ * megabytes; a template only serves the compatibility check). A hit reads the compatible entry's
+ * file again, whole, with the current code address. A key the thread has not reached yet, or an
+ * entry stored so recently that its file is not written yet, is a miss: the caller translates.
  */
 
 #import <Foundation/Foundation.h>
@@ -233,6 +233,7 @@ std::vector<Entry> LoadFiles(uint64_t bucket, const std::vector<std::string>& fi
             continue;
         }
         C.loaded++;
+        gcn_shader_release_code(e.tmpl, 1);
         e.name = name;
         out.push_back(e);
     }
@@ -331,8 +332,7 @@ void Start(const gcn_profile& profile, const gcn_msl_options& msl) {
                                                attributes:nil
                                                     error:nil];
     PruneOtherConfigs(gcn_root, cfg_name);
-    // every entry is deserialized into memory at startup, so the size limit bounds memory too
-    PruneDir(C.dir, ".gsc", BudgetBytes(160), "GCN translation");
+    PruneDir(C.dir, ".gsc", BudgetBytes(1024), "GCN translation");
     DIR* d = opendir(C.dir.c_str());
     if (!d) {
         fprintf(stderr, "[gnm-cache] cannot open %s; GCN translation cache disabled\n", C.dir.c_str());
@@ -496,8 +496,8 @@ gcn_shader* Lookup(const Key& key, uint64_t code_addr, const uint32_t ud[16], gc
         }
         return hit;
     };
-    // No disk I/O and no waiting here: entries stored in this session are in memory (Store), and
-    // a bucket the startup loader has not finished counts as a miss (the caller translates).
+    // No waiting here: a bucket the startup loader has not finished counts as a miss (the caller
+    // translates). Only a hit reads its file.
     const gcn_shader* base = nullptr;
     {
         std::lock_guard<std::mutex> lk(C.mu);
@@ -593,8 +593,15 @@ gcn_shader* Lookup(const Key& key, uint64_t code_addr, const uint32_t ud[16], gc
     }
     gcn_shader* hit = nullptr;
     if (found) {
-        hit = gcn_shader_clone(found, code_addr);
-        MarkUsed(C.dir + "/" + found_name);
+        const std::string path = C.dir + "/" + found_name;
+        std::vector<uint8_t> data;
+        Key k;
+        const uint8_t* blob = nullptr;
+        size_t blob_size = 0;
+        uint64_t content = 0;
+        if (ReadFile(path, data) && ParseFile(data, &k, &blob, &blob_size, &content) && SameKey(k, key) &&
+            gcn_shader_deserialize(blob, blob_size, code_addr, &hit, nullptr, 0) == GCN_OK)
+            MarkUsed(path);
     }
     gcn_draw_spec_destroy(ds);
     return done(hit);
@@ -622,7 +629,7 @@ void Store(const Key& key, const gcn_shader* sh) {
              (unsigned long long)h.blob_hash);
     // The entry serves lookups of this session from memory at once (no reading back the file).
     gcn_shader* tmpl = nullptr;
-    gcn_shader_deserialize(data, size, 0, &tmpl, nullptr, 0);
+    if (gcn_shader_deserialize(data, size, 0, &tmpl, nullptr, 0) == GCN_OK) gcn_shader_release_code(tmpl, 1);
     {
         std::lock_guard<std::mutex> lk(C.mu);
         if (!C.names.insert(name).second) { // already on disk (or being written)

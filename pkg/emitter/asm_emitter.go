@@ -41,6 +41,10 @@ func writeFileIfChanged(path string, data []byte) error {
 			return nil
 		}
 	}
+	// A new file instead of truncating the old one: a running game has guest_image.bin mapped.
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	return os.WriteFile(path, data, 0o644)
 }
 

@@ -3465,19 +3465,39 @@ static uint64_t ReadablePrefixBytes(const uint8_t* p, uint64_t max_len) {
 constexpr uint64_t kDigestPage = 4096;
 constexpr uint64_t kPageCheckEpochs = 32;
 
+// Eight independent lanes: in one chain each word waits for the one before it, which made hashing
+// what a frame uploads (30 MB in the menu of Uncharted: The Nathan Drake Collection) most of the encoder thread.
 static uint64_t HashGuestPage(const uint8_t* p, uint64_t n) {
-    uint64_t h = n ^ 0x517cc1b727220a95ULL;
-    for (uint64_t i = 0; i < n; i += 8) {
-        uint64_t w = 0;
-        memcpy(&w, p + i, (size_t)std::min<uint64_t>(8, n - i));
-        h = (h ^ w) * 0x9e3779b97f4a7c15ULL;
-        h ^= h >> 32;
+    constexpr uint64_t kMul = 0x9e3779b97f4a7c15ULL;
+    uint64_t h[8];
+    for (uint64_t l = 0; l < 8; ++l) h[l] = (n ^ 0x517cc1b727220a95ULL) + l * kMul;
+    uint64_t i = 0, w;
+    for (; i + 64 <= n; i += 64)
+        for (uint64_t l = 0; l < 8; ++l) {
+            memcpy(&w, p + i + l * 8, 8);
+            h[l] = (h[l] ^ w) * kMul;
+            h[l] ^= h[l] >> 32;
+        }
+    uint64_t r = n;
+    for (uint64_t l = 0; l < 8; ++l) {
+        r = (r ^ h[l]) * kMul;
+        r ^= r >> 32;
     }
-    return h;
+    for (; i < n; i += 8) {
+        w = 0;
+        memcpy(&w, p + i, (size_t)std::min<uint64_t>(8, n - i));
+        r = (r ^ w) * kMul;
+        r ^= r >> 32;
+    }
+    return r;
 }
 
 void TextureCache::HashPagesLocked(Entry* e) {
-    const uint64_t n = e->cpu_digest_valid ? e->readable_bytes : 0;
+    // A linear texture is uploaded again at every lookup (GetTextureImpl), so its hashes are never
+    // compared.
+    const bool linear = e->surf.tile_mode == TileMode::DisplayLinearAligned ||
+                        e->surf.tile_mode == TileMode::DisplayLinearGeneral;
+    const uint64_t n = e->cpu_digest_valid && !linear ? e->readable_bytes : 0;
     e->page_hashes.resize(n > kDigestPage ? (size_t)((n + kDigestPage - 1) / kDigestPage) : 0); // else fully digested
     for (size_t k = 0; k < e->page_hashes.size(); ++k)
         e->page_hashes[k] = HashGuestPage(mem_base_ + e->address + k * kDigestPage,
@@ -4810,6 +4830,20 @@ bool TextureCache::DepthHoldsImage(const ImageDesc& img) const {
     if (!d) return false;
     const Entry* c = LastWrittenLocked(img.address, Entry::Color, [&](const Entry* e) {
         return GetPixelFormat(e->dfmt, e->nfmt).bytes_per_block == img.pixel.bytes_per_block && extent(e);
+    });
+    return !c || c->write_order <= d->write_order;
+}
+
+bool TextureCache::StencilHoldsImage(const ImageDesc& img, uint64_t z_address) const {
+    if (img.pixel.compressed || img.pixel.bytes_per_block != 1) return false;
+    TimedLock lk(mutex_);
+    const auto extent = [&](const Entry* c) { return c->width >= img.width && c->height >= img.height; };
+    const Entry* d = LastWrittenLocked(z_address, Entry::Depth, extent);
+    if (!d) return false;
+    const Entry* c = LastWrittenLocked(img.address, Entry::Color, [&](const Entry* e) {
+        // a storage image over the whole plane is copied into the stencil (SyncStorageToStencil)
+        if (e->mtl_format == MTLPixelFormatR8Uint && e->width == d->width && e->height == d->height) return false;
+        return GetPixelFormat(e->dfmt, e->nfmt).bytes_per_block == 1 && extent(e);
     });
     return !c || c->write_order <= d->write_order;
 }

@@ -503,6 +503,16 @@ GCN_API gcn_status gcn_shader_deserialize(const void* data, size_t size, uint64_
     return GCN_OK;
 }
 
+GCN_API void gcn_shader_release_code(gcn_shader* s, int msl) {
+    if (!s) {
+        return;
+    }
+    std::vector<u32>().swap(s->spirv);
+    if (msl) {
+        std::string().swap(s->msl);
+    }
+}
+
 GCN_API gcn_shader* gcn_shader_clone(const gcn_shader* s, uint64_t code_addr) {
     if (!s) {
         return nullptr;

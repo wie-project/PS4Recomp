@@ -112,11 +112,7 @@ int ps4_join_guest_thread(uint64_t handle, uint64_t *ret) {
 }
 
 static void register_entry(uint64_t addr, recomp_fn_t fn) {
-    const uint64_t l1 = (addr >> DISPATCH_L1_SHIFT) & DISPATCH_LEVEL_MASK;
-    const uint64_t l2 = (addr >> DISPATCH_L2_SHIFT) & DISPATCH_LEVEL_MASK;
-    if (!g_dispatch_l1[l1]) g_dispatch_l1[l1] = calloc(DISPATCH_LEVEL_SIZE, sizeof(recomp_fn_t *));
-    if (!g_dispatch_l1[l1][l2]) g_dispatch_l1[l1][l2] = calloc(DISPATCH_LEVEL_SIZE, sizeof(recomp_fn_t));
-    g_dispatch_l1[l1][l2][addr & DISPATCH_LEVEL_MASK] = fn;
+    recomp_dispatch_set(addr, fn);
 }
 
 // ---- Shim calls.

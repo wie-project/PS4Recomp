@@ -1341,6 +1341,10 @@ func copyFile(src, dst string) error {
 		mode = 0o644
 	}
 
+	// A new file instead of truncating the old one: a running game has guest_image.bin mapped.
+	if err := os.Remove(dst); err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
 	if err != nil {
 		return err

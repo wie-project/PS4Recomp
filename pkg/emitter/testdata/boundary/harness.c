@@ -9,6 +9,7 @@
 
 #include <stdarg.h>
 #include <stdatomic.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <unistd.h>
 
@@ -846,6 +847,75 @@ static size_t extents_in(uint64_t start, uint64_t end) {
   return n;
 }
 
+static int64_t footprint(void) {
+  task_vm_info_data_t i;
+  mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+  task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&i, &n);
+  return (int64_t)i.phys_footprint;
+}
+
+static const char *g_dispatch_hit;
+static void dispatch_fn_a(GuestContext *ctx) { (void)ctx; g_dispatch_hit = "a"; }
+static void dispatch_fn_b(GuestContext *ctx) { (void)ctx; g_dispatch_hit = "b"; }
+
+// The dispatch table: aligned and unaligned functions, alone and in the same 16 bytes in either
+// order, and the addresses around them; lookups from C and through the assembly (a guest call).
+static void test_dispatch_table(void) {
+  const uint64_t base = 0x912340000ULL; // a 64 KiB page nothing else uses
+  expect("empty page", recomp_dispatch_find(base) == NULL, 1);
+  recomp_register_fn(base + 0x20, dispatch_fn_a);
+  expect("aligned", recomp_dispatch_find(base + 0x20) == dispatch_fn_a, 1);
+  expect("after aligned", recomp_dispatch_find(base + 0x24) == NULL, 1);
+  recomp_register_fn(base + 0x33, dispatch_fn_b);
+  expect("unaligned alone", recomp_dispatch_find(base + 0x33) == dispatch_fn_b, 1);
+  expect("its block start", recomp_dispatch_find(base + 0x30) == NULL, 1);
+  recomp_register_fn(base + 0x2f, dispatch_fn_b);
+  expect("unaligned beside aligned", recomp_dispatch_find(base + 0x2f) == dispatch_fn_b, 1);
+  expect("aligned kept", recomp_dispatch_find(base + 0x20) == dispatch_fn_a, 1);
+  recomp_register_fn(base + 0x30, dispatch_fn_a);
+  expect("aligned into a leaf", recomp_dispatch_find(base + 0x30) == dispatch_fn_a, 1);
+  expect("unaligned kept", recomp_dispatch_find(base + 0x33) == dispatch_fn_b, 1);
+  recomp_register_fn(base + 0xffff, dispatch_fn_b);
+  expect("last byte of the page", recomp_dispatch_find(base + 0xffff) == dispatch_fn_b, 1);
+  expect("next page", recomp_dispatch_find(base + 0x10000) == NULL, 1);
+  expect("outside 48 bits", recomp_dispatch_find(1ULL << 48) == NULL, 1);
+  // the assembly lookup: the C functions return to it like guest functions
+  const struct { uint64_t addr; const char *want; } calls[] = {
+      {base + 0x20, "a"}, {base + 0x2f, "b"}, {base + 0x30, "a"}, {base + 0x33, "b"}, {base + 0xffff, "b"}};
+  extern void recomp_indirect_call(void);
+  for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+    g_dispatch_hit = "";
+    register uint64_t x0 __asm__("x0") = calls[i].addr;
+    __asm__ volatile("bl _recomp_indirect_call" : "+r"(x0) : : "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9",
+                     "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x30", "cc", "memory");
+    expect("assembly lookup", g_dispatch_hit[0], calls[i].want[0]);
+  }
+}
+
+// The guest image is mapped from its file: its bytes are there, reading them costs no footprint,
+// writes do not reach the file and memory behind it is zero.
+static void test_image_map(const char *path) {
+  const size_t len = (64u << 20) + 5;
+  char *bytes = malloc(len);
+  memset(bytes, 7, len);
+  FILE *f = fopen(path, "wb");
+  expect("image written", f && fwrite(bytes, 1, len, f) == len && fclose(f) == 0, 1);
+  free(bytes);
+  const int64_t before = footprint();
+  GuestContext *ctx = recomp_init_runtime_file(path, 256u << 20, "image_test");
+  expect("loaded", ctx != NULL, 1);
+  uint64_t sum = 0;
+  for (size_t i = 0; i < len; i += 4096) sum += ctx->mem_base[i];
+  expect("bytes", sum, 7 * ((len + 4095) / 4096));
+  expect("not resident", footprint() - before < (16 << 20), 1);
+  expect("zero behind the image", ctx->mem_base[len], 0);
+  ctx->mem_base[100] = 9;
+  f = fopen(path, "rb");
+  fseek(f, 100, SEEK_SET);
+  expect("file unchanged", (uint64_t)fgetc(f), 7);
+  fclose(f);
+}
+
 static void test_memory_pool(void) {
   const uint64_t len = 1ULL << 20, block = 64 << 10;
   const uint64_t pool = recomp_vm_alloc_named_aligned(g_proc, len, block, 3, 0, "pool_reserved");
@@ -925,6 +995,10 @@ int main(int argc, char **argv) {
     test_rip();
   } else if (strcmp(c, "memory-pool") == 0) {
     test_memory_pool();
+  } else if (strcmp(c, "dispatch-table") == 0) {
+    test_dispatch_table();
+  } else if (strcmp(c, "image-map") == 0) {
+    test_image_map(getenv("IMAGE_MAP_FILE"));
   } else if (strcmp(c, "profile") == 0) {
     test_profile();
   } else if (strcmp(c, "bench-shim") == 0) {

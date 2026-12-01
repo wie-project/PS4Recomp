@@ -50,8 +50,8 @@ bool MakeKey(gcn_hw_stage hw, gcn_sw_stage sw, const gcn_runtime_info& rt, uint6
              gcn_read_guest_fn read, void* ctx, Key* out);
 
 // A new shader for code_addr from a cached permutation compatible with this draw, or nullptr.
-// Never reads the disk and never waits for the startup loader: entries stored in this session
-// are in memory, and a key whose entries are still being loaded misses. Permutations are
+// Only a hit reads the disk (its own entry), and nothing waits for the startup loader: a key whose
+// entries are still being loaded or written misses. Permutations are
 // indexed by their specialization hash (gcn_draw_spec_hash), so the cost does not grow with the
 // number of permutations of the program.
 gcn_shader* Lookup(const Key& key, uint64_t code_addr, const uint32_t ud[16],

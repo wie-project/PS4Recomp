@@ -3209,18 +3209,18 @@ void StartShaderWarmup() {
                               withIntermediateDirectories:YES attributes:nil error:nil];
     S.pso_list_path = S.msl_cache_dir + "/pipelines.bin";
     // MSL of older recompiler builds is never asked for again; the size limit drops it
-    ps4gnm_shader_cache::PruneDir(S.msl_cache_dir, ".metal", ps4gnm_shader_cache::BudgetBytes(48), "MSL");
+    ps4gnm_shader_cache::PruneDir(S.msl_cache_dir, ".metal", ps4gnm_shader_cache::BudgetBytes(256), "MSL");
     if (FILE* pf = fopen(S.pso_list_path.c_str(), "rb")) {
         uint64_t h;
         while (fread(&h, sizeof(h), 1, pf) == 1) S.known_psos.insert(h);
         fclose(pf);
     }
     {
-        // PS4_GNM_LIB_STORE_MB: size budget of the library store; not a positive number -> 256
+        // PS4_GNM_LIB_STORE_MB: size budget of the library store; not a positive number -> 1024
         const char* mb = getenv("PS4_GNM_LIB_STORE_MB");
         char* end = nullptr;
         long long v = mb ? strtoll(mb, &end, 10) : 0;
-        if (!mb || end == mb || *end || v <= 0 || v > (1ll << 20)) v = 256;
+        if (!mb || end == mb || *end || v <= 0 || v > (1ll << 20)) v = 1024;
         // the configuration is derived from these options (ps4gnm_lib_store::OptionsTag)
         ps4gnm_lib_store::Open(S.dev, title_dir, CompileOptions(), (uint64_t)v << 20);
     }
@@ -3556,6 +3556,9 @@ Shader* FinishShader(gcn_shader* sh, gcn_hw_stage hw, uint64_t code_addr, uint64
         return s;
     }
 
+    // Linking with other stages and RectList shaders need a vertex shader's SPIR-V; those of
+    // pixel and compute shaders are not needed again.
+    if (hw != GCN_HW_VS) gcn_shader_release_code(sh, 0);
     const std::string msl_str = FinalMsl(sh, hw);
     const char* msl = msl_str.c_str();
     DumpMsl(s, msl);
@@ -6424,7 +6427,7 @@ id<MTLTexture> DepthTargetAsColor(const ImageDesc& img) {
 
 id<MTLTexture> StencilPlaneDepth(const ImageDesc& img) {
     auto sz = S.stencil_to_z.find(img.address);
-    if (sz == S.stencil_to_z.end()) return nil;
+    if (sz == S.stencil_to_z.end() || !S.tex->StencilHoldsImage(img, sz->second)) return nil;
     id<MTLTexture> dt = DepthTargetFor(sz->second, img);
     return dt && dt.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? dt : nil;
 }

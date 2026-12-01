@@ -359,6 +359,8 @@ func TestGuestStateBoundary(t *testing.T) {
 		{"thread-start-and-tls", "thread", nil, false},
 		{"shim-sets-ctx-rip", "rip", nil, false},
 		{"memory-pool-commit-maps", "memory-pool", nil, false},
+		{"dispatch-table", "dispatch-table", nil, false},
+		{"guest-image-is-mapped", "image-map", []string{"IMAGE_MAP_FILE=" + filepath.Join(t.TempDir(), "guest_image.bin")}, false},
 		{"stall-profile-in-guest-code", "profile", []string{"PS4_STALL_PROFILE=20"}, false},
 		{"crash-in-guest-code", "crash", nil, true},
 		{"guest-longjmp-stops", "longjmp", nil, true},

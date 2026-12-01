@@ -24,7 +24,7 @@
  *
  * Environment:
  *   PS4_GNM_NO_LIB_STORE=1   disable the store (libraries come from MSL as before)
- *   PS4_GNM_LIB_STORE_MB     size budget (default 256)
+ *   PS4_GNM_LIB_STORE_MB     size budget (default 1024)
  */
 #pragma once
 
