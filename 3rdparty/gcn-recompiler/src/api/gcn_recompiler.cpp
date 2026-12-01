@@ -201,6 +201,7 @@ bool ToRuntimeInfo(const gcn_runtime_info& c, RuntimeInfo& r, std::vector<u32>* 
         f.dual_source_blending = c.fs.dual_source_blending;
         f.clip_distance_emulation = c.fs.clip_distance_emulation;
         f.depth_before_shader = c.fs.depth_before_shader;
+        f.obj_prim_id = c.fs.obj_prim_id;
         break;
     }
     case HwStage::Compute:
@@ -508,6 +509,15 @@ GCN_API bool gcn_runtime_info_from_regs(const uint32_t* regs_raw, size_t num_reg
             f.inputs[i].is_default = u8(in.use_default || in.input_offset >= vs_param_exports);
             f.inputs[i].is_flat = u8(in.flat_shade);
             f.inputs[i].default_value = u8(in.default_value);
+        }
+        // PS4Recomp: PA_CL_OBJPRIM_ID_CNTL (Neo). ADD_PIPED_PRIM_ID with the object ID of register
+        // 0xC248 as the base is the only form seen; MRT7 of 32 bits is the ID buffer then.
+        if (const auto& id = regs.color_buffers[IdBufferTarget];
+            (regs_raw[0xA20D] & 7) == 2 && id &&
+            regs.color_control.mode != AmdGpu::ColorControl::OperationMode::Disable) {
+            f.obj_prim_id = regs.color_target_mask.GetMask(IdBufferTarget) &&
+                            id.GetDataFmt() == AmdGpu::DataFormat::Format32 &&
+                            id.GetNumberFmt() == AmdGpu::NumberFormat::Uint;
         }
         // Colour buffers: first pass of PipelineCache::RefreshGraphicsKey.
         const bool skip_cb =
@@ -1809,3 +1819,4 @@ GCN_API const char* gcn_version(void) {
 static_assert(GCN_MAX_BUFFERS == Shader::NUM_BUFFERS, "gcn_push_data.buf_sizes size");
 static_assert(offsetof(gcn_push_data, buf_sizes) == 56, "push block layout (DefinePushDataBlock)");
 static_assert(offsetof(gcn_push_data, point_size) == 56 + 4 * GCN_MAX_BUFFERS, "push block layout (point_size)");
+static_assert(offsetof(gcn_push_data, object_id) == 60 + 4 * GCN_MAX_BUFFERS, "push block layout (object_id)");

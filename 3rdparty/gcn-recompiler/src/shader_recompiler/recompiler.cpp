@@ -149,6 +149,9 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
     Shader::Optimization::CollectShaderInfoPass(program, profile);
     Shader::IR::DumpProgram(program, info);
 
+    if (info.hw_stage == HwStage::Fragment && runtime_info.hw.fs.obj_prim_id) {
+        info.mrt_mask |= 1u << IdBufferTarget; // PS4Recomp: written without an export
+    }
     return program;
 }
 

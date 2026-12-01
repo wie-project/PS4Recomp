@@ -38,7 +38,7 @@ id<MTLTexture> PresentTextureView(id<MTLTexture> src, uint32_t pixel_format);
 // samples in every other row. False: a sample is nowhere in the first pixel's pattern (its bits are 0).
 bool SampleOrderOfQuad(const uint32_t locs[4], uint32_t samples, uint32_t* out);
 
-// A util function that reads single samples (eqaa_resolve_*, depth_from_ms_fs, depth2color_ms_fs; the
+// A util function that reads single samples (eqaa_resolve_*, eqaa_reorder_*, depth_from_ms_fs, depth2color_ms_fs; the
 // spreads ignore it), for a SampleOrderOfQuad.
 id<MTLFunction> SampleOrderFunction(id<MTLLibrary> lib, const char* name, uint32_t sample_order, NSError** err);
 

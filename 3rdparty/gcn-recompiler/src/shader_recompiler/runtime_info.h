@@ -180,6 +180,8 @@ struct PsColorBuffer {
     bool operator==(const PsColorBuffer& other) const = default;
 };
 
+constexpr u32 IdBufferTarget = 7; // PS4Recomp: the color target of the Neo ID buffer
+
 struct HwFragmentRuntimeInfo {
     struct PsInput {
         u16 param_index : 5;
@@ -210,7 +212,8 @@ struct HwFragmentRuntimeInfo {
     u32 dual_source_blending : 1;
     u32 clip_distance_emulation : 1;
     u32 depth_before_shader : 1;
-    u32 : 12;
+    u32 obj_prim_id : 1; // PS4Recomp: MRT7 is the Neo ID buffer
+    u32 : 11;
     u32 alpha_to_mask_enable : 1;
     u32 coverage_to_mask_enable : 1;
     u32 alpha_to_mask_eqaa_disable : 1;
@@ -232,6 +235,7 @@ struct HwFragmentRuntimeInfo {
                dual_source_blending == other.dual_source_blending &&
                clip_distance_emulation == other.clip_distance_emulation &&
                depth_before_shader == other.depth_before_shader &&
+               obj_prim_id == other.obj_prim_id &&
                alpha_to_mask_enable == other.alpha_to_mask_enable &&
                coverage_to_mask_enable == other.coverage_to_mask_enable &&
                alpha_to_mask_eqaa_disable == other.alpha_to_mask_eqaa_disable &&
