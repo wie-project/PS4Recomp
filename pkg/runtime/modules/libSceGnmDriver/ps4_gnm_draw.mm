@@ -947,6 +947,8 @@ struct State {
     std::map<uint64_t, SmallTarget> small_targets;
     std::unordered_map<uint32_t, id<MTLRenderPipelineState>> depth_from_color_psos;
     std::unordered_map<void*, uint64_t> depth_last_write;
+    // SingleMipTarget: swizzled views of a target
+    std::unordered_map<void*, std::vector<std::pair<CompMapping, id<MTLTexture>>>> mip_target_views;
     std::unordered_map<void*, uint32_t> depth_sample_order; // PassKey::sample_order it was drawn with, if not 0
     uint64_t depth_write_clock = 0;
     std::unordered_map<uint64_t, id<MTLRenderPipelineState>> depth_copy_psos;
@@ -1743,6 +1745,7 @@ void ForgetTexture(void* key) {
     S.depth_version.erase(key);
     S.depth_last_write.erase(key);
     S.depth_sample_order.erase(key);
+    S.mip_target_views.erase(key);
     auto tw = S.eqaa_twin.find(key);
     if (tw != S.eqaa_twin.end()) {
         OwnTextureDropped(tw->second);
@@ -6544,6 +6547,35 @@ bool FloatCopyExact(MTLPixelFormat f) {
 // target: the game rendered each level separately (bloom/downsample/IBL chains). Assemble a
 // mipmapped copy from the render targets found at the mip addresses (blits encoded into the
 // current command buffer).
+// The render target of the one level `img` sees, when it can stand for it: `img` becomes that level.
+// Downsampling passes read a level each, and a chain would be copied again for every one of them.
+static id<MTLTexture> SingleMipTarget(ImageDesc& img, id<MTLTexture> base, uint32_t last_slice, bool encode) {
+    const uint32_t level = img.base_level;
+    if (!level || img.NumViewLevels() != 1 || img.last_level < level || img.pixel.mtl_format != (uint32_t)base.pixelFormat)
+        return nil;
+    id<MTLTexture> srcs[kMaxMips];
+    uint64_t addrs[kMaxMips] = {};
+    if (level >= MipChainSources(img, base, srcs, addrs)) return nil;
+    id<MTLTexture> src = srcs[level];
+    const uint32_t w = std::max(1u, img.width >> level), h = std::max(1u, img.height >> level);
+    if (!src || src.sampleCount > 1 || src.width != w || src.height != h || src.pixelFormat != base.pixelFormat ||
+        TextureTotalSlices(src) <= last_slice)
+        return nil;
+    if (encode) RefreshGuestNewer(addrs[level], src, false);
+    SelectMipLevel(&img);
+    if (encode || img.view_swizzle == CompMapping{}) return src;
+    auto& views = S.mip_target_views[(__bridge void*)src]; // few swizzles per target
+    for (const auto& [swizzle, view] : views)
+        if (swizzle == img.view_swizzle) return view;
+    id<MTLTexture> view = [src newTextureViewWithPixelFormat:src.pixelFormat
+                                                 textureType:src.textureType
+                                                      levels:NSMakeRange(0, src.mipmapLevelCount)
+                                                      slices:NSMakeRange(0, TextureTotalSlices(src))
+                                                     swizzle:ToMTLSwizzle(img.view_swizzle)];
+    views.emplace_back(img.view_swizzle, view);
+    return view;
+}
+
 id<MTLTexture> MipChainFor(ImageDesc& img, bool encode) {
     const bool packed = img.pixel.compressed;
     const bool volume = img.mtl_texture_type == MTLTextureType3D;
@@ -6569,6 +6601,8 @@ id<MTLTexture> MipChainFor(ImageDesc& img, bool encode) {
     const uint32_t first_slice = std::min(img.base_array, total_slices - 1);
     const uint32_t last_slice = std::min(std::max(img.last_array, first_slice), total_slices - 1);
     const uint32_t want_slices = last_slice - first_slice + 1;
+    if (!packed && !volume)
+        if (id<MTLTexture> t = SingleMipTarget(img, base, last_slice, encode)) return t;
     const bool compact = want_slices < total_slices;
     const MTLTextureType type = compact ? MTLTextureType2DArray : (MTLTextureType)img.mtl_texture_type;
     const uint64_t key = MipChainKey(img, first_slice, want_slices);
@@ -6621,6 +6655,10 @@ id<MTLTexture> MipChainFor(ImageDesc& img, bool encode) {
     uint32_t dirty = 0;
     for (uint32_t m = 0; m < levels; ++m) {
         if (!srcs[m]) continue;
+        if (m < img.base_level || m > std::max(img.last_level, img.base_level)) { // not read: copied when it is
+            if (!allocate) versions[m] = mc.versions[m];
+            continue;
+        }
         if (track_versions) versions[m] = S.tex->ColorTargetVersion(addrs[m], srcs[m]);
         if (allocate || !versions[m].first || versions[m] != mc.versions[m]) dirty |= 1u << m;
     }
@@ -13526,9 +13564,8 @@ void DrawEncode(DrawRec& r) {
             return;
         }
 
-        const bool base_omit_ok = (samples == 1 && !key.sample_locs && any_rt);
         bool allow_depth_omit = false;
-        if (base_omit_ok && S.be->OpenEncoder() == GnmEncoder::Render) {
+        if (any_rt && S.be->OpenEncoder() == GnmEncoder::Render) {
             uint32_t pass_w = UINT32_MAX, pass_h = UINT32_MAX;
             bool pass_has_rt = false;
             for (int i = 0; i < 8; ++i) {
@@ -13554,7 +13591,7 @@ void DrawEncode(DrawRec& r) {
                 if (!color_fmt[i] && S.pass.color[i]) color_fmt[i] = (uint32_t)S.pass.color[i].pixelFormat;
             }
             if (!depth_fmt && S.pass.depth) depth_fmt = (uint32_t)S.pass.depth.pixelFormat;
-        } else if (base_omit_ok) {
+        } else if (any_rt && samples == 1 && !key.sample_locs) {
             ApplyPassLookahead(r, key, hold, color_fmt, depth_fmt, sc);
         }
 
