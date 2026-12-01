@@ -50,6 +50,7 @@
 
 #include "ps4_audioout.h"
 #include "ps4_audioout_internal.h"
+#include "ps4_audioout_mastering.h"
 #include <errno.h>
 #include <math.h>
 #include <pthread.h>
@@ -152,6 +153,7 @@ typedef struct {
   uint64_t stat_frames;
   uint64_t stat_nonzero_bufs;
   double stat_ch_sq[8]; // raw guest channel energy (before volume)
+  MasteringChain mastering; // MAIN, BGM and AUDIO3D ports
 } Ps4AudioPort;
 
 static Ps4AudioPort g_ports[MAX_AUDIO_PORTS];
@@ -159,6 +161,10 @@ static pthread_mutex_t g_audio_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_audio_cond = PTHREAD_COND_INITIALIZER;
 static pthread_mutex_t g_open_lock = PTHREAD_MUTEX_INITIALIZER; // port opens (their log buffer)
 static bool g_audio_inited = false;
+// libSceAudioOut mastering, under g_audio_lock.
+static bool g_mastering_inited = false;
+static bool g_mastering_swap = false;
+static OrbisMasteringParamsV2 g_mastering_params;
 static int g_log = -1;
 static float g_padspk_override = -1.0f; // PS4_AUDIO_PADSPK; < 0: the ports' mix levels
 
@@ -949,6 +955,16 @@ static inline float audio_sample(const uint8_t *src, int is_float, uint32_t idx)
   return (float)s * (1.0f / 32768.0f);
 }
 
+// Brings a port's mastering chain in line with the library's parameters.
+static void audio_port_update_mastering(Ps4AudioPort *p) {
+  if (g_mastering_inited && (p->type == PORT_MAIN || p->type == PORT_BGM ||
+                             p->type == PS4_AUDIO_OUT_PORT_AUDIO3D)) {
+    mastering_set_params(&p->mastering, &g_mastering_params, g_mastering_swap);
+  } else {
+    mastering_disable(&p->mastering);
+  }
+}
+
 // Convert one grain of guest PCM into stereo float (with volume applied).
 // 8ch input is FL FR FC LFE + two surround pairs (pair order differs between
 // the normal and "STD" layouts, but both pairs are L,R so the downmix is the
@@ -957,22 +973,34 @@ static int audio_convert(Ps4AudioPort *p, const uint8_t *src, float *dst, uint32
   const float g = p->port_gain;
   const float k = 0.7071f;
   int nonzero = 0;
+  // The chain works on the signal scaled by the port's loudest channel.
+  float pre_gain = 0.0f;
+  for (uint32_t ch = 0; ch < p->channels; ch++) {
+    pre_gain = fmaxf(pre_gain, p->vol[ch]);
+  }
+  const bool mastered = p->mastering.active && pre_gain > 0.0f;
+  const bool is_std = p->format == 6 || p->format == 7;
+  if (mastered) mastering_begin(&p->mastering, p->channels);
   for (uint32_t f = 0; f < len; f++) {
+    float c[8];
+    for (uint32_t ch = 0; ch < p->channels; ch++) {
+      c[ch] = audio_sample(src, p->is_float, f * p->channels + ch);
+      if (p->channels == 8) p->stat_ch_sq[ch] += (double)c[ch] * c[ch];
+    }
+    if (mastered) {
+      double x[MASTERING_CHANNELS];
+      for (uint32_t ch = 0; ch < p->channels; ch++) x[ch] = (double)c[ch] * pre_gain;
+      mastering_frame(&p->mastering, x, is_std);
+      for (uint32_t ch = 0; ch < p->channels; ch++) c[ch] = (float)(x[ch] / pre_gain);
+    }
+    for (uint32_t ch = 0; ch < p->channels; ch++) c[ch] *= p->vol[ch];
     float l, r;
     if (p->channels == 1) {
-      float m = audio_sample(src, p->is_float, f) * p->vol[0];
-      l = m;
-      r = m;
+      l = r = c[0];
     } else if (p->channels == 2) {
-      l = audio_sample(src, p->is_float, f * 2 + 0) * p->vol[0];
-      r = audio_sample(src, p->is_float, f * 2 + 1) * p->vol[1];
+      l = c[0];
+      r = c[1];
     } else {
-      float c[8];
-      for (int ch = 0; ch < 8; ch++) {
-        float raw = audio_sample(src, p->is_float, f * 8 + ch);
-        p->stat_ch_sq[ch] += (double)raw * raw;
-        c[ch] = raw * p->vol[ch];
-      }
       l = c[0] + k * c[2] + k * c[4] + k * c[6];
       r = c[1] + k * c[2] + k * c[5] + k * c[7];
     }
@@ -985,6 +1013,7 @@ static int audio_convert(Ps4AudioPort *p, const uint8_t *src, float *dst, uint32
     if (a > p->stat_peak) p->stat_peak = a;
     p->stat_sq += (double)l * l + (double)r * r;
   }
+  if (mastered) mastering_end(&p->mastering);
   p->stat_frames += len;
   if (nonzero) p->stat_nonzero_bufs++;
   return nonzero;
@@ -1187,6 +1216,7 @@ int32_t ps4_audioout_port_open(int32_t user, int32_t type, int32_t index, uint32
                           : (float)PS4_AUDIO_OUT_MIXLEVEL_PADSPK_DEFAULT / (float)VOLUME_0DB;
   }
   if (type == PORT_AUX) port->port_gain = 0.0f;
+  audio_port_update_mastering(port);
   // Allow one grain playing + one queued, plus slack for the device's
   // callback size (typically 512 frames at 48 kHz).
   port->ring_limit = 2 * len + 1024;
@@ -1588,5 +1618,86 @@ void shim_sceAudioOutGetSystemState(GuestContext *ctx) {
   OrbisAudioOutSystemState *s = (OrbisAudioOutSystemState *)(ctx->mem_base + ctx->rdi);
   memset(s, 0, sizeof(*s));
   ctx->rax = 0;
+  SHIM_RETURN();
+}
+
+static void audio_update_mastering(void) {
+  for (int i = 1; i < MAX_AUDIO_PORTS; i++) {
+    if (g_ports[i].in_use) audio_port_update_mastering(&g_ports[i]);
+  }
+}
+
+void shim_sceAudioOutMasteringInit(GuestContext *ctx) {
+  if ((uint32_t)ctx->rdi != 0) {
+    RET_ERR(ctx, MASTERING_ERROR_INVALID_API_PARAM);
+    SHIM_RETURN();
+  }
+  pthread_mutex_lock(&g_audio_lock);
+  g_mastering_inited = true;
+  g_mastering_swap = false;
+  memset(&g_mastering_params, 0, sizeof(g_mastering_params));
+  g_mastering_params.paramsHeader.paramsId = MASTERING_PARAMS_ID_DEFAULT;
+  g_mastering_params.moduleBypassFlags = MASTERING_BYPASS_EQ | MASTERING_BYPASS_COMPRESSOR |
+                                         MASTERING_BYPASS_VOLUME | MASTERING_BYPASS_LIMITER;
+  audio_update_mastering();
+  pthread_mutex_unlock(&g_audio_lock);
+  ctx->rax = 0;
+  SHIM_RETURN();
+}
+
+void shim_sceAudioOutMasteringTerm(GuestContext *ctx) {
+  pthread_mutex_lock(&g_audio_lock);
+  g_mastering_inited = false;
+  audio_update_mastering();
+  pthread_mutex_unlock(&g_audio_lock);
+  ctx->rax = 0;
+  SHIM_RETURN();
+}
+
+void shim_sceAudioOutMasteringSetParam(GuestContext *ctx) {
+  const uint32_t flags = (uint32_t)ctx->rsi;
+  int32_t ret = 0;
+  if (!ctx->rdi || (flags & ~MASTERING_FLAG_SWAP_EQ_COMPRESSOR)) {
+    RET_ERR(ctx, MASTERING_ERROR_INVALID_API_PARAM);
+    SHIM_RETURN();
+  }
+  const uint32_t id = MEM_U32(ctx->rdi);
+  pthread_mutex_lock(&g_audio_lock);
+  if (!g_mastering_inited) {
+    ret = MASTERING_ERROR_NOT_INITIALIZED;
+  } else if (id != MASTERING_PARAMS_ID_DEFAULT && id != MASTERING_PARAMS_ID_V2) {
+    ret = MASTERING_ERROR_INVALID_CONFIG;
+  } else {
+    memset(&g_mastering_params, 0, sizeof(g_mastering_params));
+    memcpy(&g_mastering_params, &MEM_U8(ctx->rdi),
+           id == MASTERING_PARAMS_ID_V2 ? sizeof(OrbisMasteringParamsV2) : sizeof(OrbisMasteringParams));
+    g_mastering_swap = (flags & MASTERING_FLAG_SWAP_EQ_COMPRESSOR) != 0;
+    audio_update_mastering();
+  }
+  pthread_mutex_unlock(&g_audio_lock);
+  RET_ERR(ctx, ret);
+  SHIM_RETURN();
+}
+
+void shim_sceAudioOutMasteringGetState(GuestContext *ctx) {
+  int32_t ret = 0;
+  if (!ctx->rdi) {
+    RET_ERR(ctx, MASTERING_ERROR_INVALID_API_PARAM);
+    SHIM_RETURN();
+  }
+  OrbisMasteringStates *const out = (OrbisMasteringStates *)&MEM_U8(ctx->rdi);
+  pthread_mutex_lock(&g_audio_lock);
+  if (!g_mastering_inited) {
+    ret = MASTERING_ERROR_NOT_INITIALIZED;
+  } else if (out->statesHeader.statesId != MASTERING_STATES_ID_DEFAULT) {
+    ret = MASTERING_ERROR_INVALID_STATES_ID;
+  } else {
+    mastering_states_init(out);
+    for (int i = 1; i < MAX_AUDIO_PORTS; i++) {
+      if (g_ports[i].in_use) mastering_states_add(out, &g_ports[i].mastering);
+    }
+  }
+  pthread_mutex_unlock(&g_audio_lock);
+  RET_ERR(ctx, ret);
   SHIM_RETURN();
 }

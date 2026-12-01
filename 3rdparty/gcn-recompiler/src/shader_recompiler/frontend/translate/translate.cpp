@@ -371,7 +371,13 @@ T Translator::GetSrc(const InstOperand& operand) {
         value = ir.GetScalarReg<T>(IR::ScalarReg(operand.code));
         break;
     case OperandField::VectorGPR:
-        value = ir.GetVectorReg<T>(IR::VectorReg(operand.code));
+        if (!operand.dpp) {
+            value = ir.GetVectorReg<T>(IR::VectorReg(operand.code));
+        } else if constexpr (is_float) {
+            value = ir.BitCast<IR::F32>(GetSrcVgpr(operand));
+        } else {
+            value = GetSrcVgpr(operand);
+        }
         break;
     case OperandField::ConstZero:
         value = get_imm(0U);
@@ -507,6 +513,15 @@ T Translator::GetSrc(const InstOperand& operand) {
 template IR::U32 Translator::GetSrc<IR::U32>(const InstOperand&);
 template IR::F32 Translator::GetSrc<IR::F32>(const InstOperand&);
 
+// PS4Recomp: the dword of a VGPR operand, of another lane of the quad with a DPP quad broadcast.
+IR::U32 Translator::GetSrcVgpr(const InstOperand& operand) {
+    const IR::U32 value = ir.GetVectorReg<IR::U32>(IR::VectorReg(operand.code));
+    if (!operand.dpp || !operand.dpp->IsQuadBroadcast()) {
+        return value;
+    }
+    return ir.QuadBroadcast(value, ir.Imm32(u32(operand.dpp->value & 3)));
+}
+
 template <typename T, bool is_signed>
 T Translator::GetSrc16(const InstOperand& operand) {
     constexpr bool is_float = std::is_same_v<T, IR::F32>;
@@ -544,7 +559,12 @@ T Translator::GetSrc16(const InstOperand& operand) {
         }
     };
 
-    const auto op_sel = operand.op_sel.op_sel;
+    // PS4Recomp: SDWA selects the word instead of op_sel.
+    const bool op_sel = operand.op_sel.op_sel || operand.sdwa_sel == SdwaSelector::Word1;
+    if (static_cast<u32>(operand.sdwa_sel) < static_cast<u32>(SdwaSelector::Word0)) {
+        LOG_ERROR(Render_Recompiler, "unhandled SDWA byte select of a 16-bit operand");
+        info.translation_failed = true;
+    }
 
     T value{};
     switch (operand.field) {
@@ -555,9 +575,8 @@ T Translator::GetSrc16(const InstOperand& operand) {
         break;
     }
     case OperandField::VectorGPR: {
-        const auto v = ir.GetVectorReg<T>(IR::VectorReg(operand.code));
-        value = cast(IR::F32{
-            ir.CompositeExtract(ir.Unpack2x16(number_format, bitcast_to_u(v)), op_sel ? 1 : 0)});
+        value = cast(IR::F32{ir.CompositeExtract(
+            ir.Unpack2x16(number_format, GetSrcVgpr(operand)), op_sel ? 1 : 0)});
         break;
     }
     case OperandField::ConstZero:
@@ -570,7 +589,12 @@ T Translator::GetSrc16(const InstOperand& operand) {
         value = get_imm(-s32(operand.code) + SignedConstIntNegMin - 1);
         break;
     case OperandField::LiteralConst:
-        value = get_imm(operand.code);
+        // PS4Recomp: the literal of an F16 operand is an F16 value.
+        if constexpr (is_float) {
+            value = IR::F32{ir.CompositeExtract(ir.Unpack2x16(number_format, ir.Imm32(operand.code)), 0)};
+        } else {
+            value = get_imm(operand.code);
+        }
         break;
     case OperandField::ConstFloatPos_1_0:
         value = get_imm(1.f);
@@ -615,6 +639,10 @@ T Translator::GetSrc16(const InstOperand& operand) {
             value = cast(IR::F32{ir.CompositeExtract(
                 ir.Unpack2x16(number_format, bitcast_to_u(ir.GetVccLo())), op_sel ? 1 : 0)});
         }
+        break;
+    case OperandField::VccHi:
+        value = cast(IR::F32{
+            ir.CompositeExtract(ir.Unpack2x16(number_format, ir.GetVccHi()), op_sel ? 1 : 0)});
         break;
     default:
         UNREACHABLE_MSG("Unexpected operand: {}", std::to_underlying(operand.field));
@@ -727,7 +755,11 @@ IR::F32 Translator::GetSrcMix(const InstOperand& operand) {
         break;
     }
     case OperandField::VccHi:
-        UNREACHABLE();
+        value = !operand.op_sel.op_sel_hi
+                    ? IR::F32{ir.BitCast<IR::F32>(ir.GetVccHi())}
+                    : IR::F32{ir.CompositeExtract(
+                          ir.Unpack2x16(AmdGpu::NumberFormat::Float, ir.GetVccHi()),
+                          operand.op_sel.op_sel ? 1 : 0)};
         break;
     case OperandField::M0:
         UNREACHABLE();
@@ -978,6 +1010,9 @@ pk_type<T> Translator::GetSrcPk(const InstOperand& operand) {
     case OperandField::VccLo:
         value = extract(ir.GetVccLo());
         break;
+    case OperandField::VccHi:
+        value = extract(ir.GetVccHi());
+        break;
     default:
         UNREACHABLE_MSG("Unexpected operand: {}", std::to_underlying(operand.field));
     }
@@ -1004,6 +1039,30 @@ template pk_type<IR::U32> Translator::GetSrcPk<IR::U32, true>(const InstOperand&
 template pk_type<IR::U32> Translator::GetSrcPk<IR::U32, false>(const InstOperand&);
 template pk_type<IR::F32> Translator::GetSrcPk<IR::F32, false>(const InstOperand&);
 
+// SDWA destination select: writes a byte or word of the VGPR; the other bits are zeroed,
+// sign-extended from the field or preserved (dst_unused).
+void Translator::SetDstSdwa(const InstOperand& operand, const IR::U32& bits) {
+    const u32 sel = static_cast<u32>(operand.sdwa_sel);
+    const u32 offset = sel < 4 ? sel * 8 : (sel - 4) * 16;
+    const u32 count = sel < 4 ? 8 : 16;
+    const IR::VectorReg reg{operand.code};
+    IR::U32 out;
+    switch (operand.sdwa_dst) {
+    case SdwaDstUnused::Preserve:
+        out = IR::U32{ir.BitFieldInsert(ir.GetVectorReg(reg), bits, ir.Imm32(offset), ir.Imm32(count))};
+        break;
+    case SdwaDstUnused::Sext:
+        out = IR::U32{ir.ShiftLeftLogical(ir.BitFieldExtract(bits, ir.Imm32(0), ir.Imm32(count), true),
+                                          ir.Imm32(offset))};
+        break;
+    default:
+        out = IR::U32{ir.ShiftLeftLogical(ir.BitFieldExtract(bits, ir.Imm32(0), ir.Imm32(count)),
+                                          ir.Imm32(offset))};
+        break;
+    }
+    ir.SetVectorReg(reg, out);
+}
+
 void Translator::SetDst(const InstOperand& operand, const IR::U32F32& value) {
     IR::U32F32 result = value;
     if (value.Type() == IR::Type::F32) {
@@ -1019,36 +1078,17 @@ void Translator::SetDst(const InstOperand& operand, const IR::U32F32& value) {
         }
     }
 
-    // SDWA destination select: write a byte or word of the VGPR; the other bits are zeroed,
-    // sign-extended from the field or preserved (dst_unused).
     if (const u32 sel = static_cast<u32>(operand.sdwa_sel);
         operand.field == OperandField::VectorGPR && sel < static_cast<u32>(SdwaSelector::Dword)) {
-        const u32 offset = sel < 4 ? sel * 8 : (sel - 4) * 16;
-        const u32 count = sel < 4 ? 8 : 16;
         IR::U32 bits;
         if (result.Type() == IR::Type::F32) {
-            bits = count == 16
+            bits = sel >= static_cast<u32>(SdwaSelector::Word0)
                        ? IR::U32{ir.UConvert(32, ir.BitCast<IR::U16>(IR::F16{ir.FPConvert(16, IR::F32{result})}))}
                        : ir.BitCast<IR::U32>(IR::F32{result});
         } else {
             bits = IR::U32{result};
         }
-        const IR::VectorReg reg{operand.code};
-        IR::U32 out;
-        switch (operand.sdwa_dst) {
-        case SdwaDstUnused::Preserve:
-            out = IR::U32{ir.BitFieldInsert(ir.GetVectorReg(reg), bits, ir.Imm32(offset), ir.Imm32(count))};
-            break;
-        case SdwaDstUnused::Sext:
-            out = IR::U32{ir.ShiftLeftLogical(ir.BitFieldExtract(bits, ir.Imm32(0), ir.Imm32(count), true),
-                                              ir.Imm32(offset))};
-            break;
-        default:
-            out = IR::U32{ir.ShiftLeftLogical(ir.BitFieldExtract(bits, ir.Imm32(0), ir.Imm32(count)),
-                                              ir.Imm32(offset))};
-            break;
-        }
-        return ir.SetVectorReg(reg, out);
+        return SetDstSdwa(operand, bits);
     }
 
     switch (operand.field) {
@@ -1126,6 +1166,12 @@ void Translator::SetDst16(const InstOperand& operand, const IR::U32F32& value) {
             UNREACHABLE();
         }
     };
+
+    // PS4Recomp: SDWA selects the destination word instead of op_sel.
+    if (operand.field == OperandField::VectorGPR &&
+        static_cast<u32>(operand.sdwa_sel) < static_cast<u32>(SdwaSelector::Dword)) {
+        return SetDstSdwa(operand, cast(result));
+    }
 
     const auto op_sel = operand.op_sel.op_sel;
 

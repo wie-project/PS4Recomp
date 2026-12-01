@@ -213,6 +213,19 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_RSQ_LEGACY_F32(inst);
     case Opcode::V_RSQ_F32:
         return V_RSQ_F32(inst);
+    case Opcode::V_RCP_F16:
+    case Opcode::V_SQRT_F16:
+    case Opcode::V_RSQ_F16:
+    case Opcode::V_LOG_F16:
+    case Opcode::V_EXP_F16:
+    case Opcode::V_FLOOR_F16:
+    case Opcode::V_CEIL_F16:
+    case Opcode::V_TRUNC_F16:
+    case Opcode::V_RNDNE_F16:
+    case Opcode::V_FRACT_F16:
+    case Opcode::V_SIN_F16:
+    case Opcode::V_COS_F16:
+        return V_UNARY_F16(inst);
     case Opcode::V_SQRT_F32:
         return V_SQRT_F32(inst);
     case Opcode::V_SIN_F32:
@@ -557,6 +570,27 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_ADD_LSHL_U32(inst);
     case Opcode::V_LSHL_ADD_U32:
         return V_LSHL_ADD_U32(inst);
+    // PS4Recomp: F16 compares of Neo
+    case Opcode::V_CMP_F_F16:
+        return V_CMP_F32(ConditionOp::F, true, false, inst, true);
+    case Opcode::V_CMP_LT_F16:
+        return V_CMP_F32(ConditionOp::LT, true, false, inst, true);
+    case Opcode::V_CMP_EQ_F16:
+        return V_CMP_F32(ConditionOp::EQ, true, false, inst, true);
+    case Opcode::V_CMP_LE_F16:
+        return V_CMP_F32(ConditionOp::LE, true, false, inst, true);
+    case Opcode::V_CMP_GT_F16:
+        return V_CMP_F32(ConditionOp::GT, true, false, inst, true);
+    case Opcode::V_CMP_LG_F16:
+        return V_CMP_F32(ConditionOp::LG, true, false, inst, true);
+    case Opcode::V_CMP_GE_F16:
+        return V_CMP_F32(ConditionOp::GE, true, false, inst, true);
+    case Opcode::V_MAC_F16:
+    case Opcode::V_MADMK_F16:
+    case Opcode::V_MADAK_F16:
+        return V_MAD_LITERAL_F16(inst);
+    case Opcode::V_MAD_F16:
+        return V_MAD_F16(inst);
     case Opcode::V_MIN3_F16:
         return V_MIN3_F16(inst);
     case Opcode::V_MAX3_F16:
@@ -625,6 +659,10 @@ void Translator::V_CNDMASK_B32(const GcnInst& inst) {
         mask = ir.PackUint2x32(ir.CompositeConstruct(ir.GetVccLo(), ir.GetVccHi()));
     } else {
         mask = GetSrc64(inst.src[2]);
+    }
+    if (inst.dst[0].sdwa_sel != SdwaSelector::Invalid) { // PS4Recomp: as in V_MOV
+        return SetDst(inst.dst[0], IR::U32{ir.Select(ir.InverseBallot(mask), GetSrc<IR::U32>(inst.src[1]),
+                                                     GetSrc<IR::U32>(inst.src[0]))});
     }
     const IR::Value result = ir.Select(ir.InverseBallot(mask), GetSrc<IR::F32>(inst.src[1]),
                                        GetSrc<IR::F32>(inst.src[0]));
@@ -956,6 +994,10 @@ void Translator::V_MIN_F16(const GcnInst& inst) {
 // VOP1
 
 void Translator::V_MOV(const GcnInst& inst) {
+    // PS4Recomp: SDWA moves bytes and words of it, whatever they mean: no float conversion.
+    if (inst.dst[0].sdwa_sel != SdwaSelector::Invalid) {
+        return SetDst(inst.dst[0], GetSrc<IR::U32>(inst.src[0]));
+    }
     SetDst(inst.dst[0], GetSrc<IR::F32>(inst.src[0]));
 }
 
@@ -1011,18 +1053,8 @@ void Translator::V_CVT_F16_F32(const GcnInst& inst) {
 }
 
 void Translator::V_CVT_F32_F16(const GcnInst& inst) {
-    const IR::U32 src0 = GetSrc(inst.src[0]);
-
-    IR::F32 src0l;
-    if (profile.support_float16) {
-        const IR::U16 converted = ir.UConvert(16, src0);
-        src0l = ir.FPConvert(32, ir.BitCast<IR::F16>(converted));
-    } else {
-        const IR::Value unpacked = ir.Unpack2x16(AmdGpu::NumberFormat::Float, src0);
-        src0l = IR::F32{ir.CompositeExtract(unpacked, 0)};
-    }
-
-    SetDst(inst.dst[0], src0l);
+    // PS4Recomp: op_sel, SDWA selects and the sign modifiers apply to the half float.
+    SetDst(inst.dst[0], GetSrc16<IR::F32>(inst.src[0]));
 }
 
 void Translator::V_CVT_RPI_I32_F32(const GcnInst& inst) {
@@ -1159,6 +1191,42 @@ void Translator::V_SQRT_F32(const GcnInst& inst) {
     SetDst(inst.dst[0], ir.FPSqrt(src0));
 }
 
+// PS4Recomp: the one-operand F16 instructions of Neo. Calculated in F32 like the other F16 ones.
+void Translator::V_UNARY_F16(const GcnInst& inst) {
+    const auto src0 = GetSrc16<IR::F32>(inst.src[0]);
+    const auto result = [&]() -> IR::F32 {
+        switch (inst.opcode) {
+        case Opcode::V_RCP_F16:
+            return ir.FPRecip(src0);
+        case Opcode::V_SQRT_F16:
+            return ir.FPSqrt(src0);
+        case Opcode::V_RSQ_F16:
+            return IR::F32{ir.FPRecipSqrt(src0)};
+        case Opcode::V_LOG_F16:
+            return ir.FPLog2(src0);
+        case Opcode::V_EXP_F16:
+            return ir.FPExp2(src0);
+        case Opcode::V_FLOOR_F16:
+            return IR::F32{ir.FPFloor(src0)};
+        case Opcode::V_CEIL_F16:
+            return IR::F32{ir.FPCeil(src0)};
+        case Opcode::V_TRUNC_F16:
+            return IR::F32{ir.FPTrunc(src0)};
+        case Opcode::V_RNDNE_F16:
+            return IR::F32{ir.FPRoundEven(src0)};
+        case Opcode::V_FRACT_F16:
+            return IR::F32{ir.FPFract(src0)};
+        case Opcode::V_SIN_F16:
+            return ir.FPSin(src0);
+        case Opcode::V_COS_F16:
+            return ir.FPCos(src0);
+        default:
+            UNREACHABLE();
+        }
+    }();
+    SetDst16(inst.dst[0], result);
+}
+
 void Translator::V_SIN_F32(const GcnInst& inst) {
     const IR::F32 src0{GetSrc<IR::F32>(inst.src[0])};
     SetDst(inst.dst[0], ir.FPSin(src0));
@@ -1260,9 +1328,10 @@ void Translator::V_MOVRELSD_B32(const GcnInst& inst) {
 
 // VOPC
 
-void Translator::V_CMP_F32(ConditionOp op, bool ordered, bool set_exec, const GcnInst& inst) {
-    const IR::F32 src0{GetSrc<IR::F32>(inst.src[0])};
-    const IR::F32 src1{GetSrc<IR::F32>(inst.src[1])};
+void Translator::V_CMP_F32(ConditionOp op, bool ordered, bool set_exec, const GcnInst& inst,
+                           bool is_f16) {
+    const IR::F32 src0{is_f16 ? GetSrc16<IR::F32>(inst.src[0]) : GetSrc<IR::F32>(inst.src[0])};
+    const IR::F32 src1{is_f16 ? GetSrc16<IR::F32>(inst.src[1]) : GetSrc<IR::F32>(inst.src[1])};
     const IR::U1 result = [&] {
         switch (op) {
         case ConditionOp::F:
@@ -1804,6 +1873,29 @@ void Translator::V_LSHL_ADD_U32(const GcnInst& inst) {
     SetDst(inst.dst[0], result);
 }
 
+// PS4Recomp: V_MAC_F16 (S0 * S1 + D), V_MADMK_F16 (S0 * K + S1), V_MADAK_F16 (S0 * S1 + K).
+void Translator::V_MAD_LITERAL_F16(const GcnInst& inst) {
+    const auto src0 = GetSrc16<IR::F32>(inst.src[0]);
+    const auto src1 = GetSrc16<IR::F32>(inst.src[1]);
+    // SDWA does not reach the accumulator: it is the low half of the destination
+    const auto third = inst.opcode == Opcode::V_MAC_F16
+                           ? GetSrc16<IR::F32>(InstOperand{.field = OperandField::VectorGPR,
+                                                           .op_sel = inst.dst[0].op_sel,
+                                                           .code = inst.dst[0].code})
+                           : GetSrc16<IR::F32>(inst.src[2]);
+    SetDst16(inst.dst[0], inst.opcode == Opcode::V_MADMK_F16
+                              ? ir.FPAdd(ir.FPMul(src0, third), src1)
+                              : ir.FPAdd(ir.FPMul(src0, src1), third));
+}
+
+void Translator::V_MAD_F16(const GcnInst& inst) {
+    const auto src0 = GetSrc16<IR::F32>(inst.src[0]);
+    const auto src1 = GetSrc16<IR::F32>(inst.src[1]);
+    const auto src2 = GetSrc16<IR::F32>(inst.src[2]);
+
+    SetDst16(inst.dst[0], ir.FPAdd(ir.FPMul(src0, src1), src2));
+}
+
 void Translator::V_MIN3_F16(const GcnInst& inst) {
     const auto src0 = GetSrc16<IR::F32>(inst.src[0]);
     const auto src1 = GetSrc16<IR::F32>(inst.src[1]);
@@ -2041,14 +2133,19 @@ void Translator::V_MAD_MIXLO_F16(const GcnInst& inst) {
     const auto src1 = GetSrcMix(inst.src[1]);
     const auto src2 = GetSrcMix(inst.src[2]);
 
-    const IR::F32 result = ir.FPAdd(ir.FPMul(src0, src1), src2);
+    IR::F32 result = ir.FPAdd(ir.FPMul(src0, src1), src2);
+    if (inst.dst[0].output_modifier.clamp) { // PS4Recomp: the write below is of raw bits
+        result = runtime_info.props.dx10_clamp
+                     ? IR::F32{ir.FPSaturate(result)}
+                     : IR::F32{ir.FPClamp(result, ir.Imm32(0.f), ir.Imm32(1.f))};
+    }
     const IR::F16 result_f16 = ir.FPConvert(16, result);
     const IR::U16 result_f16_u16 = ir.BitCast<IR::U16, IR::F16>(result_f16);
 
     const IR::U32 old_value{GetSrc(inst.dst[0])};
     const IR::U32 new_value{
         ir.BitFieldInsert(old_value, ir.UConvert(32, result_f16_u16), ir.Imm32(0U), ir.Imm32(16U))};
-    SetDst(inst.dst[0], new_value);
+    ir.SetVectorReg(IR::VectorReg(inst.dst[0].code), new_value);
 }
 
 void Translator::V_MAD_MIXHI_F16(const GcnInst& inst) {
@@ -2056,14 +2153,19 @@ void Translator::V_MAD_MIXHI_F16(const GcnInst& inst) {
     const auto src1 = GetSrcMix(inst.src[1]);
     const auto src2 = GetSrcMix(inst.src[2]);
 
-    const IR::F32 result = ir.FPAdd(ir.FPMul(src0, src1), src2);
+    IR::F32 result = ir.FPAdd(ir.FPMul(src0, src1), src2);
+    if (inst.dst[0].output_modifier.clamp) { // PS4Recomp: the write below is of raw bits
+        result = runtime_info.props.dx10_clamp
+                     ? IR::F32{ir.FPSaturate(result)}
+                     : IR::F32{ir.FPClamp(result, ir.Imm32(0.f), ir.Imm32(1.f))};
+    }
     const IR::F16 result_f16 = ir.FPConvert(16, result);
     const IR::U16 result_f16_u16 = ir.BitCast<IR::U16, IR::F16>(result_f16);
 
     const IR::U32 old_value{GetSrc(inst.dst[0])};
     const IR::U32 new_value{ir.BitFieldInsert(old_value, ir.UConvert(32, result_f16_u16),
                                               ir.Imm32(16U), ir.Imm32(16U))};
-    SetDst(inst.dst[0], new_value);
+    ir.SetVectorReg(IR::VectorReg(inst.dst[0].code), new_value);
 }
 
 IR::U32 Translator::GetCarryIn(const GcnInst& inst) {

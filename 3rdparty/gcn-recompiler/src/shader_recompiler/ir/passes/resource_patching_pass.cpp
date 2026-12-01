@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <vector>
 #include "shader_recompiler/info.h"
+#include "shader_recompiler/specialization.h"
 #include "shader_recompiler/ir/basic_block.h"
 #include "shader_recompiler/ir/ir_emitter.h"
 #include "shader_recompiler/ir/opcodes.h"
@@ -2380,8 +2381,21 @@ void PatchBufferArgs(IR::Inst& inst, Info& info) {
                 CalculateBufferAddress(ir, inst, info, buffer, buffer.stride));
 }
 
+// PS4Recomp: D16 results of float data are half floats: the translator gets the half bits and
+// packs the low 16 bits of two components into one VGPR.
+IR::Value HalfBitsVec4(IR::IREmitter& ir, const IR::Value& texel) {
+    std::array<IR::Value, 4> halves;
+    for (u32 i = 0; i < 4; ++i) {
+        const IR::F32 c{ir.CompositeExtract(texel, i)};
+        halves[i] = ir.BitCast<IR::F32>(
+            IR::U32{ir.UConvert(32, ir.BitCast<IR::U16>(IR::F16{ir.FPConvert(16, c)}))});
+    }
+    return ir.CompositeConstruct(halves[0], halves[1], halves[2], halves[3]);
+}
+
 void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image_res,
-                          const AmdGpu::Image& image, const Profile& profile, IR::U1 cond = {}) {
+                          const AmdGpu::Image& image, const Profile& profile, u64 ta_bc_base,
+                          IR::U1 cond = {}) {
     const auto handle = inst.Arg(0);
     const auto& sampler_res = info.samplers[(handle.U32() >> 16) & 0xFFFF];
     const auto sampler = sampler_res.GetSharp(info);
@@ -2624,10 +2638,33 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
     if (sampler.force_degamma && image.GetNumberFmt() != AmdGpu::NumberFormat::Srgb) {
         converted = ApplyForceDegamma(ir, texel);
     }
+    // PS4Recomp: the border color of the table, see CustomBorder
+    if (const CustomBorder border{sampler, ta_bc_base};
+        border.axes && !is_msaa && !inst_info.is_depth && !AmdGpu::IsInteger(image.GetNumberFmt()) &&
+        (addr_type == AmdGpu::ImageType::Color2D || addr_type == AmdGpu::ImageType::Color2DArray)) {
+        IR::U1 outside = ir.Imm1(false);
+        for (u32 axis = 0; axis < 2; ++axis) {
+            if (border.axes & (1u << axis)) {
+                const IR::F32 c{ir.CompositeExtract(coords, axis)};
+                outside = ir.LogicalOr(outside, ir.LogicalOr(ir.FPLessThan(c, ir.Imm32(0.f)),
+                                                             ir.FPGreaterThan(c, ir.Imm32(1.f))));
+            }
+        }
+        std::array<IR::Value, 4> comps;
+        for (u32 i = 0; i < 4; ++i) {
+            comps[i] = ir.Select(outside, ir.Imm32(std::bit_cast<float>(border.color[i])),
+                                 IR::F32{ir.CompositeExtract(converted, i)});
+        }
+        converted = ir.CompositeConstruct(comps[0], comps[1], comps[2], comps[3]);
+    }
+    if (inst_info.is_d16 && !AmdGpu::IsInteger(image.GetNumberFmt())) {
+        converted = HalfBitsVec4(ir, converted);
+    }
     inst.ReplaceUsesWith(converted);
 }
 
-void PatchImageArgs(IR::Inst& inst, Info& info, const Profile& profile, IR::U1 cond = {}) {
+void PatchImageArgs(IR::Inst& inst, Info& info, const Profile& profile, u64 ta_bc_base,
+                    IR::U1 cond = {}) {
     const auto image_handle = inst.Arg(0);
     const auto binding_index = image_handle.U32() & 0xFFFF;
     const auto& image_res = info.images[binding_index];
@@ -2654,7 +2691,7 @@ void PatchImageArgs(IR::Inst& inst, Info& info, const Profile& profile, IR::U1 c
 
     // Sample instructions must be handled separately using address register data.
     if (inst.GetOpcode() == IR::Opcode::ImageSampleRaw) {
-        return PatchImageSampleArgs(inst, info, image_res, image, profile, cond);
+        return PatchImageSampleArgs(inst, info, image_res, image, profile, ta_bc_base, cond);
     }
 
     IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
@@ -2732,15 +2769,7 @@ void PatchImageArgs(IR::Inst& inst, Info& info, const Profile& profile, IR::U1 c
         }
         auto converted = ApplyReadNumberConversionVec4(ir, texel, image.GetNumberConversion());
         if (inst_info.is_d16 && !AmdGpu::IsInteger(image.GetNumberFmt())) {
-            // D16 loads of float data return half floats: hand the translator the half bits
-            // (it packs the low 16 bits of two components into one VGPR).
-            std::array<IR::Value, 4> halves;
-            for (u32 i = 0; i < 4; ++i) {
-                const IR::F32 c{ir.CompositeExtract(converted, i)};
-                halves[i] = ir.BitCast<IR::F32>(
-                    IR::U32{ir.UConvert(32, ir.BitCast<IR::U16>(IR::F16{ir.FPConvert(16, c)}))});
-            }
-            converted = ir.CompositeConstruct(halves[0], halves[1], halves[2], halves[3]);
+            converted = HalfBitsVec4(ir, converted);
         }
         inst.ReplaceUsesWith(converted);
     } else {
@@ -2762,7 +2791,8 @@ void PatchImageArgs(IR::Inst& inst, Info& info, const Profile& profile, IR::U1 c
 }
 
 void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resources,
-                          const Profile& profile) {
+                          const Profile& profile,
+                          u64 ta_bc_base) {
     // Iterate over discovered resources and patch them after finding the sharp.
     // Pass 1: Track resource sharps
     Descriptors descriptors{info};
@@ -2838,7 +2868,7 @@ void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resou
         if (IsBufferInstruction(inst)) {
             PatchBufferArgs(inst, info);
         } else if (IsImageInstruction(inst)) {
-            PatchImageArgs(inst, info, profile);
+            PatchImageArgs(inst, info, profile, ta_bc_base);
         } else if (IsDataRingInstruction(inst)) {
             PatchGlobalDataShareAccess(inst, info, descriptors, profile);
         }
@@ -2847,7 +2877,7 @@ void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resou
         info.PadTableEntries();
     }
     for (const auto& [clone, cond] : table_clones) {
-        PatchImageArgs(*clone, info, profile, cond);
+        PatchImageArgs(*clone, info, profile, ta_bc_base, cond);
     }
 }
 

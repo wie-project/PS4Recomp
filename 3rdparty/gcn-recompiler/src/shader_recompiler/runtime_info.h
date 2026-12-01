@@ -276,6 +276,9 @@ struct RuntimeInfo {
         u32 reserved : 8;
         bool operator==(const Properties&) const = default;
     } props;
+    // PS4Recomp: the border color table. Not compared: what a sampler reads from it is in
+    // SamplerSpecialization.
+    u64 ta_bc_base;
     union SwInfo {
         SwVertexRuntimeInfo vs;
         SwTessControlRuntimeInfo tcs;

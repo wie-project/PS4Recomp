@@ -36,6 +36,7 @@ A macOS Apple Silicon ahead-of-time (AOT) static recompiler that translates Play
 | **Bloodborne: Game of the Year Edition**   | `CUSA03173` | FromSoftware Engine | **In-Game**  | Starts, settings, cutscenes and character editor works. The gameplay starts. Has a graphic artifacts                                  |     |
 | **Hollow Knight: Silksong**                | `CUSA39420` | Unity 6             | **In-Game**  | 60 FPS on base M1                                                                                                                     |
 | **Hogwarts Legacy**                        | `CUSA12824` | Unreal Engine 4     | **In-Game**  | Starts. Has a graphic artifacts                                                                                                       |
+| **Wipeout Omega Collection**               | `CUSA07671` | Clever Beans / EPOS | **In-Game**  | Menus, sound and the first race. Other tracks untested                                                                                |
 
 ---
 

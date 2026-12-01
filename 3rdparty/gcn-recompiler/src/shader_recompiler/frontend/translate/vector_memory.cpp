@@ -483,25 +483,11 @@ void Translator::IMAGE_LOAD(bool has_mip, const GcnInst& inst) {
         ir.ImageRead(ir.ImageHandle(tsharp_low, tsharp_high), body, {}, {}, info);
 
     if (mimg.d16) {
-        // Two enabled components per VGPR: the first in the low half, the next in the high half
-        // (integer texels as their low 16 bits, float texels as half floats, see the patching pass).
-        std::optional<IR::U32> lo;
+        std::array<IR::F32, 4> comps;
         for (u32 i = 0; i < 4; i++) {
-            if (((mimg.dmask >> i) & 1) == 0) {
-                continue;
-            }
-            const IR::U32 bits{ir.BitCast<IR::U32>(IR::F32{ir.CompositeExtract(texel, i)})};
-            if (!lo) {
-                lo = ir.BitFieldExtract(bits, ir.Imm32(0), ir.Imm32(16));
-                continue;
-            }
-            ir.SetVectorReg(dest_reg++,
-                            IR::U32{ir.BitFieldInsert(*lo, bits, ir.Imm32(16), ir.Imm32(16))});
-            lo.reset();
+            comps[i] = IR::F32{ir.CompositeExtract(texel, i)};
         }
-        if (lo) {
-            ir.SetVectorReg(dest_reg++, *lo);
-        }
+        SetD16(dest_reg, comps, mimg.dmask);
         return;
     }
 
@@ -671,6 +657,11 @@ IR::Value EmitImageSample(IR::IREmitter& ir, const GcnInst& inst, const IR::Scal
     info.is_unnormalized.Assign(mimg.unrm);
     info.is_r128.Assign(mimg.r128);
     info.pc.Assign(pc);
+    // PS4Recomp: depth comparisons are always float, the callers convert them
+    info.is_d16.Assign(mimg.d16 && !flags.test(MimgModifier::Pcf));
+    if (mimg.a16) {
+        UNREACHABLE_MSG("A16 addresses of an image sample");
+    }
 
     if (gather) {
         info.gather_comp.Assign(std::bit_width(mimg.dmask) - 1);
@@ -739,6 +730,29 @@ IR::Value EmitImageSample(IR::IREmitter& ir, const GcnInst& inst, const IR::Scal
     return texel;
 }
 
+// PS4Recomp: D16 results, two enabled components per VGPR: the first in the low half, the next in
+// the high half (integer texels as their low 16 bits, float texels as half floats, see the patching
+// pass).
+void Translator::SetD16(IR::VectorReg dest_reg, const std::array<IR::F32, 4>& comps, u32 mask) {
+    std::optional<IR::U32> lo;
+    for (u32 i = 0; i < 4; i++) {
+        if (((mask >> i) & 1) == 0) {
+            continue;
+        }
+        const IR::U32 bits{ir.BitCast<IR::U32>(comps[i])};
+        if (!lo) {
+            lo = ir.BitFieldExtract(bits, ir.Imm32(0), ir.Imm32(16));
+            continue;
+        }
+        ir.SetVectorReg(dest_reg++,
+                        IR::U32{ir.BitFieldInsert(*lo, bits, ir.Imm32(16), ir.Imm32(16))});
+        lo.reset();
+    }
+    if (lo) {
+        ir.SetVectorReg(dest_reg++, *lo);
+    }
+}
+
 void Translator::IMAGE_SAMPLE(const GcnInst& inst) {
     const auto& mimg = inst.control.mimg;
     IR::VectorReg addr_reg{inst.src[0].code};
@@ -748,6 +762,21 @@ void Translator::IMAGE_SAMPLE(const GcnInst& inst) {
     const auto flags = MimgModifierFlags(mimg.mod);
 
     const IR::Value texel = EmitImageSample(ir, inst, tsharp_reg, sampler_reg, addr_reg, false, pc);
+    if (mimg.d16) {
+        std::array<IR::F32, 4> comps;
+        for (u32 i = 0; i < 4; i++) {
+            if (!flags.test(MimgModifier::Pcf)) {
+                comps[i] = IR::F32{ir.CompositeExtract(texel, i)};
+            } else {
+                // half bits of the depth comparison; the patching pass leaves those as they are
+                const IR::F32 value = i < 3 ? IR::F32{texel} : ir.Imm32(1.0f);
+                comps[i] = ir.BitCast<IR::F32>(
+                    IR::U32{ir.UConvert(32, ir.BitCast<IR::U16>(IR::F16{ir.FPConvert(16, value)}))});
+            }
+        }
+        SetD16(dest_reg, comps, mimg.dmask);
+        return;
+    }
     for (u32 i = 0; i < 4; i++) {
         if (((mimg.dmask >> i) & 1) == 0) {
             continue;
@@ -777,6 +806,18 @@ void Translator::IMAGE_GATHER(const GcnInst& inst) {
     ASSERT(!flags.test(MimgModifier::Pcf) || mimg.dmask & 1);
 
     const IR::Value texel = EmitImageSample(ir, inst, tsharp_reg, sampler_reg, addr_reg, true, pc);
+    if (mimg.d16) {
+        std::array<IR::F32, 4> comps;
+        for (u32 i = 0; i < 4; i++) {
+            const IR::F32 value{ir.CompositeExtract(texel, i)};
+            comps[i] = !flags.test(MimgModifier::Pcf)
+                           ? value
+                           : ir.BitCast<IR::F32>(IR::U32{ir.UConvert(
+                                 32, ir.BitCast<IR::U16>(IR::F16{ir.FPConvert(16, value)}))});
+        }
+        SetD16(dest_reg, comps, 0xF);
+        return;
+    }
     for (u32 i = 0; i < 4; i++) {
         const IR::F32 value = IR::F32{ir.CompositeExtract(texel, i)};
         ir.SetVectorReg(dest_reg++, value);

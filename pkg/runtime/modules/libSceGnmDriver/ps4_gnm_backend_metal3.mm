@@ -399,9 +399,9 @@ void Metal3Backend::CopyTextureRegion(id<MTLTexture> src, uint32_t src_slice, ui
 }
 
 void Metal3Backend::CopyTextureToBuffer(id<MTLTexture> src, MTLSize size, id<MTLBuffer> dst, uint64_t row_bytes,
-                                        uint64_t dst_off, uint32_t src_slice) {
+                                        uint64_t dst_off, uint32_t src_slice, MTLOrigin origin) {
     BeforeCommand();
-    [Cur().blit copyFromTexture:src sourceSlice:src_slice sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+    [Cur().blit copyFromTexture:src sourceSlice:src_slice sourceLevel:0 sourceOrigin:origin
                    sourceSize:size toBuffer:dst destinationOffset:dst_off destinationBytesPerRow:row_bytes
      destinationBytesPerImage:0];
 }

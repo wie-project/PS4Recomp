@@ -15,6 +15,10 @@ void shim_sceAudioOutClose(GuestContext *ctx);
 void shim_sceAudioOutGetPortState(GuestContext *ctx);
 void shim_sceAudioOutSetVolume(GuestContext *ctx);
 void shim_sceAudioOutSetMixLevelPadSpk(GuestContext *ctx);
+void shim_sceAudioOutMasteringInit(GuestContext *ctx);
+void shim_sceAudioOutMasteringSetParam(GuestContext *ctx);
+void shim_sceAudioOutMasteringGetState(GuestContext *ctx);
+void shim_sceAudioOutMasteringTerm(GuestContext *ctx);
 
 #ifdef __cplusplus
 }
