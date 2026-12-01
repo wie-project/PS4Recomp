@@ -178,6 +178,7 @@ typedef struct gcn_runtime_info {
     uint32_t num_user_data;       /* USER_SGPR */
     uint32_t num_input_vgprs;     /* VGPR_COMP_CNT */
     bool dx10_clamp;
+    uint64_t ta_bc_base; /* guest address of the border color table (TA_BC_BASE_ADDR) */
 
     /* SW Vertex */
     struct {

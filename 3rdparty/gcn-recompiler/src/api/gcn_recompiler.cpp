@@ -117,6 +117,7 @@ bool ToRuntimeInfo(const gcn_runtime_info& c, RuntimeInfo& r, std::vector<u32>* 
     r.props.num_user_data = c.num_user_data;
     r.props.num_input_vgprs = c.num_input_vgprs;
     r.props.dx10_clamp = c.dx10_clamp;
+    r.ta_bc_base = c.ta_bc_base;
     switch (hw) {
     case HwStage::Local:
         r.hw.ls.ls_stride = c.ls.ls_stride;
@@ -406,6 +407,9 @@ GCN_API bool gcn_runtime_info_from_regs(const uint32_t* regs_raw, size_t num_reg
     std::memset(out, 0, sizeof(*out));
     out->hw_stage = hw_stage;
     out->sw_stage = sw_stage;
+    // TA_BC_BASE_ADDR, for compute TA_CS_BC_BASE_ADDR
+    const u32 bc_reg = hw_stage == GCN_HW_CS ? 0xC380 : 0xA020;
+    out->ta_bc_base = ((u64(regs_raw[bc_reg + 1]) & 0xFF) << 40) | (u64(regs_raw[bc_reg]) << 8);
     const auto common = [&](const AmdGpu::ShaderProgram& p) {
         FillCommon(*out, p.settings);
         out->num_input_vgprs = p.settings.vgpr_comp_cnt;
@@ -1616,7 +1620,14 @@ u64 SpecHash(const Shader::StageSpecialization& sp,
         }
     }
     for (const auto& sa : sp.samplers)
+    {
         HashMix(h, (u64(sa.lod_bias) << 2) | (u64(sa.force_unnormalized) << 1) | sa.force_degamma);
+        if (sa.border.axes) {
+            HashMix(h, sa.border.axes | (u64(sa.border.color[0]) << 32));
+            HashMix(h, sa.border.color[1] | (u64(sa.border.color[2]) << 32));
+            HashMix(h, sa.border.color[3]);
+        }
+    }
     return h;
 }
 } // namespace

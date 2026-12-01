@@ -75,6 +75,12 @@ struct DppOperation {
     bool bc;
     u8 row_mask;
     u8 bank_mask;
+
+    // Every lane of a quad gets the value of the same lane.
+    bool IsQuadBroadcast() const {
+        return op == DppCtrl::DppQuadPerm && value % 0x55 == 0 && row_mask == 0xF &&
+               bank_mask == 0xF;
+    }
 };
 
 struct InstOperand {

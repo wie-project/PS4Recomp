@@ -129,6 +129,67 @@ static uint64_t DrawSpecHash(const gcn_shader* base, float bias) {
     return h;
 }
 
+// The border color table of CheckCustomBorder, at guest address 0x200000.
+static float g_border[4] = {3.f, 5.f, 7.f, 9.f};
+static bool ReadBorder(void*, uint64_t addr, void* dst, uint64_t size) {
+    if (addr < 0x200020u || addr + size > 0x200020u + sizeof(g_border)) return false;
+    memcpy(dst, (const uint8_t*)g_border + (addr - 0x200020u), size);
+    return true;
+}
+
+// Draws a 4x4 white texture with clamp-to-border coordinates and entry 2 of the border color table: the
+// color outside, the texture inside, and another color is another permutation.
+static void CheckCustomBorder(id<MTLDevice> dev) {
+    gcn_runtime_info rt;
+    Runtime(&rt);
+    rt.ta_bc_base = 0x200000u;
+    gcn_profile profile;
+    gcn_profile_default_metal(&profile);
+    gcn_compile_desc d;
+    memset(&d, 0, sizeof(d));
+    d.hw_stage = GCN_HW_PS;
+    d.sw_stage = GCN_SW_FRAGMENT;
+    d.code = k_sample;
+    d.code_size = sizeof(k_sample);
+    d.code_addr = 0x1000;
+    UserData(0.f, d.user_data);
+    d.user_data[8] = 6u | (6u << 3);          // clamp to border
+    d.user_data[11] = (3u << 30) | 2u;        // entry 2
+    d.runtime = &rt;
+    d.profile = &profile;
+    d.read_guest = ReadBorder;
+    d.flags = GCN_COMPILE_EMIT_MSL | GCN_COMPILE_ALLOW_NO_FOOTER;
+    gcn_shader* sh = NULL;
+    char err[256];
+    if (gcn_compile(&d, &sh, err, sizeof(err)) != GCN_OK) {
+        fprintf(stderr, "FAIL: compile: %s\n", err);
+        exit(1);
+    }
+    const char* msl = gcn_shader_msl(sh);
+    Check(msl && strstr(msl, "3.0") && strstr(msl, "5.0") && strstr(msl, "7.0") && strstr(msl, "9.0"),
+          "the border color is in the shader");
+    if (!strstr(msl, "> 1.0") && !strstr(msl, "1.0 <")) fprintf(stderr, "%s\n", msl);
+    Check(strstr(msl, "> 1.0") || strstr(msl, "1.0 <"), "coordinates above 1 get the border color");
+    CheckMetalCompiles(dev, msl);
+    const auto hash = [&] {
+        gcn_draw_spec* spec = gcn_draw_spec_create(sh, d.user_data, &rt, ReadBorder, NULL);
+        Check(spec != NULL, "draw specialization");
+        uint64_t mask[GCN_STAGE_RESOURCE_MASK_WORDS];
+        gcn_draw_spec_mask(spec, mask);
+        const uint64_t h = gcn_draw_spec_hash(spec, mask);
+        gcn_draw_spec_destroy(spec);
+        return h;
+    };
+    const uint64_t before = hash();
+    g_border[0] = 4.f;
+    Check(hash() != before, "another border color is another permutation");
+    d.user_data[8] = 2u | (2u << 3); // clamp to the last texel
+    const uint64_t edge = hash();
+    g_border[0] = 3.f;
+    Check(hash() == edge, "a sampler without border does not depend on the color");
+    gcn_shader_destroy(sh);
+}
+
 int main(void) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
@@ -175,6 +236,8 @@ int main(void) {
         Check(strstr(msl, "bias(") == NULL, "derivatives: no bias operand");
         CheckMetalCompiles(dev, msl);
         gcn_shader_destroy(gradient);
+
+        CheckCustomBorder(dev);
     }
     puts("sampler LOD bias in the shader: bias operand, offset level, specialization");
     return 0;

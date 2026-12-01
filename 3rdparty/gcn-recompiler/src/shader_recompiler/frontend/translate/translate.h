@@ -236,6 +236,7 @@ public:
     void V_RCP_F64(const GcnInst& inst);
     void V_RSQ_LEGACY_F32(const GcnInst& inst);
     void V_RSQ_F32(const GcnInst& inst);
+    void V_UNARY_F16(const GcnInst& inst);
     void V_RSQ_CLAMP_F32(const GcnInst& inst);
     void V_SQRT_F32(const GcnInst& inst);
     void V_SIN_F32(const GcnInst& inst);
@@ -255,7 +256,7 @@ public:
     void V_MOVRELSD_B32(const GcnInst& inst);
 
     // VOPC
-    void V_CMP_F32(ConditionOp op, bool ordered, bool set_exec, const GcnInst& inst);
+    void V_CMP_F32(ConditionOp op, bool ordered, bool set_exec, const GcnInst& inst, bool is_f16 = false);
     void V_CMP_F64(ConditionOp op, bool ordered, bool set_exec, const GcnInst& inst);
     void V_CMP_U32(ConditionOp op, bool is_signed, bool set_exec, const GcnInst& inst);
     void V_CMP_16(ConditionOp op, bool is_signed, const GcnInst& inst);
@@ -302,6 +303,8 @@ public:
     void V_LSHLREV_B16(const GcnInst& inst);
     void V_LSHL_ADD_U32(const GcnInst& inst);
     void V_ADD_LSHL_U32(const GcnInst& inst);
+    void V_MAD_F16(const GcnInst& inst);
+    void V_MAD_LITERAL_F16(const GcnInst& inst);
     void V_MIN3_F16(const GcnInst& inst);
     void V_MAX3_F16(const GcnInst& inst);
     void V_MED3_F16(const GcnInst& inst);
@@ -380,6 +383,9 @@ private:
     template <typename T = IR::U32, bool is_signed = false>
     [[nodiscard]] pk_type<T> GetSrcPk(const InstOperand& operand);
     void SetDst(const InstOperand& operand, const IR::U32F32& value);
+    void SetD16(IR::VectorReg dest_reg, const std::array<IR::F32, 4>& comps, u32 mask);
+    IR::U32 GetSrcVgpr(const InstOperand& operand);
+    void SetDstSdwa(const InstOperand& operand, const IR::U32& bits);
     template <bool is_signed = false>
     void SetDst16(const InstOperand& operand, const IR::U32F32& value);
     void SetDst64(const InstOperand& operand, const IR::U64F64& value_raw);

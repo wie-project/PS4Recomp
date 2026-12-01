@@ -73,12 +73,42 @@ struct FMaskSpecialization {
     bool operator==(const FMaskSpecialization&) const = default;
 };
 
+// PS4Recomp: a border color of the table (TA_BC_BASE_ADDR). Metal samplers have fixed ones, so the
+// shader returns the color for coordinates outside of [0, 1] on the axes that clamp to the border
+// (the sampler clamps those to the edge).
+// shortcut: filtering does not blend the last half texel with the border; the table is read when a
+// draw's resources are, a title that rewrites only the table is not noticed.
+struct CustomBorder {
+    u32 axes{}; // bit 0 x, bit 1 y; 0: no custom border
+    std::array<u32, 4> color{};
+
+    CustomBorder() = default;
+    CustomBorder(const AmdGpu::Sampler& sampler, u64 table) {
+        if (sampler.border_color_type != AmdGpu::BorderColor::Custom || !table) {
+            return;
+        }
+        const auto is_border = [](AmdGpu::ClampMode mode) {
+            return mode == AmdGpu::ClampMode::ClampHalfBorder ||
+                   mode == AmdGpu::ClampMode::ClampBorder;
+        };
+        axes = u32(is_border(sampler.clamp_x)) | u32(is_border(sampler.clamp_y)) << 1;
+        if (axes) {
+            GcnShim::ReadGuest(table + sampler.border_color_ptr.Value() * 16, color.data(),
+                               sizeof(color));
+        }
+    }
+
+    bool operator==(const CustomBorder&) const = default;
+};
+
 struct SamplerSpecialization {
     u8 force_unnormalized : 1;
     u8 force_degamma : 1;
     // PS4Recomp: the raw S# LOD_BIAS field, with Profile::needs_sampler_lod_bias only (the
     // shader adds it then); 0 otherwise, so other hosts do not specialize on it
     u16 lod_bias;
+    // PS4Recomp: the border the shader applies, see CustomBorder
+    CustomBorder border;
 
     bool operator==(const SamplerSpecialization&) const = default;
 };
@@ -173,7 +203,8 @@ struct StageSpecialization {
                          spec.height = sharp.height;
                      });
         ForEachSharp(samplers, info->samplers,
-                     [&profile_](auto& spec, const auto& desc, AmdGpu::Sampler sharp) {
+                     [&](auto& spec, const auto& desc, AmdGpu::Sampler sharp) {
+                         spec.border = CustomBorder{sharp, runtime_info.ta_bc_base};
                          spec.force_unnormalized = sharp.force_unnormalized;
                          spec.force_degamma = sharp.force_degamma;
                          spec.lod_bias =

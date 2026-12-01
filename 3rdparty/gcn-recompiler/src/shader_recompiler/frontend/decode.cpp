@@ -93,7 +93,8 @@ bool HasAdditionalLiteral(InstEncoding encoding, Opcode opcode) {
         return opcode == Opcode::S_SETREG_IMM32_B32;
     }
     case InstEncoding::VOP2: {
-        return opcode == Opcode::V_MADMK_F32 || opcode == Opcode::V_MADAK_F32;
+        return opcode == Opcode::V_MADMK_F32 || opcode == Opcode::V_MADAK_F32 ||
+               opcode == Opcode::V_MADMK_F16 || opcode == Opcode::V_MADAK_F16;
     }
     default:
         return false;
@@ -244,7 +245,7 @@ uint32_t GcnDecodeContext::mapEncodingOp(InstEncoding encoding, Opcode opcode) {
             uint32_t op =
                 static_cast<uint32_t>(opcode) - static_cast<uint32_t>(OpcodeMap::OP_MAP_VOP2);
             encodingOp = op + static_cast<uint32_t>(OpMapVOP3VOPX::VOP3_TO_VOP2);
-        } else if (opcode >= Opcode::V_NOP && opcode <= Opcode::V_SQRT_F16) {
+        } else if (opcode >= Opcode::V_NOP && opcode <= Opcode::V_COS_F16) {
             uint32_t op =
                 static_cast<uint32_t>(opcode) - static_cast<uint32_t>(OpcodeMap::OP_MAP_VOP1);
             encodingOp = op + static_cast<uint32_t>(OpMapVOP3VOPX::VOP3_TO_VOP1);
@@ -459,8 +460,12 @@ void GcnDecodeContext::decodeSubDwordAddressing(InstEncoding encoding, GcnCodeSl
             m_instruction.src[1].input_modifier.abs = sdwa.src1_abs;
             m_instruction.src[1].input_modifier.sext = sdwa.src1_sext;
 
-            m_instruction.dst[0].field = sdwa.sd ? OperandField::ScalarGPR : OperandField::VccLo;
-            m_instruction.dst[0].code = sdwa.sdst;
+            // PS4Recomp: the compares write dst[1] (decodeInstructionVOPC), and the mask can be VCC
+            // with SD set too.
+            if (sdwa.sd) {
+                m_instruction.dst[1].field = getOperandField(sdwa.sdst);
+                m_instruction.dst[1].code = sdwa.sdst;
+            }
 
         } else if (encoding == InstEncoding::VOP1 || encoding == InstEncoding::VOP2) {
             SdwaVop12 sdwa = *reinterpret_cast<SdwaVop12*>(&m_instruction.src[0].code);
@@ -531,6 +536,11 @@ void GcnDecodeContext::decodeDataParallelPrimitive(InstEncoding encoding, GcnCod
         }
 
         auto op = dpp.GetOperation();
+        // PS4Recomp: quad broadcasts of every lane are done by Translator::GetSrcVgpr.
+        if (op.IsQuadBroadcast()) {
+            m_instruction.src[0].dpp = op;
+            return;
+        }
         LOG_ERROR(
             Render_Recompiler,
             "unhandled DPP operation: {} ({:#x}), value {}, bc {}, row_mask {:#b}, bank_mask {:#b}",
@@ -750,7 +760,7 @@ void GcnDecodeContext::decodeInstructionVOP3(uint64_t hexInstruction) {
         m_instruction.opcode =
             static_cast<Opcode>(vop2Op + static_cast<u32>(OpcodeMap::OP_MAP_VOP2));
     } else if (op >= static_cast<u32>(OpcodeVOP3::V_NOP) &&
-               op <= static_cast<u32>(OpcodeVOP3::V_SQRT_F16)) {
+               op <= static_cast<u32>(OpcodeVOP3::V_COS_F16)) {
         // Map from VOP3 to VOP1
         u32 vop1Op = op - static_cast<u32>(OpMapVOP3VOPX::VOP3_TO_VOP1);
         m_instruction.opcode =
