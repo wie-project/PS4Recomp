@@ -124,6 +124,9 @@ void ps4_host_run_main_loop(void);
 // Ends the process from an exit path (window close, Cmd+Q) without running static
 // destructors: game threads and Metal completion handlers still use global state.
 void ps4_host_quit(int code) __attribute__((noreturn));
+// Replaces the process by a fresh start of the same program, with the same arguments, environment
+// and pid. Returns an errno value when that failed and the game goes on.
+int ps4_host_restart(void);
 // Nonzero once the crash handler runs (it ends the process with exit(1) so the logs flush): exit
 // handlers and destructors that would wait for other threads or the GPU skip that work then.
 int ps4_host_crashing(void);
@@ -135,6 +138,15 @@ void ps4_host_settings_init(void);
 void ps4_stall_watchdog_note_present(void); // frame stall diagnostics (PS4_STALL_WATCHDOG)
 void ps4_stall_watchdog_arm(void);          // starts it at sceVideoOutOpen: the stall counts from the open
 int ps4_host_setting_pro_mode(void);
+// Presentation options: they change while the game runs, read them every frame.
+int ps4_host_setting_upscale(void);
+int ps4_host_setting_hud(void);
+// The settings window as a sheet of the game window (NSWindow). Main thread only; closed runs on
+// it once the window and the questions after it are gone. ps4_host_settings_available: false when
+// PS4_NO_DIALOGS forbids the window.
+void ps4_host_settings_show(void *ns_window, void (*closed)(void));
+bool ps4_host_settings_available(void);
+int ps4_host_ui_language(void); // Orbis code of the macOS user language, for the texts of the runtime
 void ps4_keyboard_destroy(void);
 void ps4_vfs_destroy(void);
 void ps4_aio_destroy(void);

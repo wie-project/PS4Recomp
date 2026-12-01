@@ -27,6 +27,12 @@ bool ps4_settings_file_read(const char *path, Ps4SettingsFile *s);
 // file in the same directory, then rename). Returns false on an I/O error or a file over 64 KiB.
 bool ps4_settings_file_write(const char *path, const Ps4SettingsFile *s);
 
+// Loads the settings of game `key` from dir into s. Without <key>.cfg the files of older builds,
+// named after the app root's base name, are read: <base>.cfg, then <base>.lang (the language only).
+// Returns whether the user's choice for this game is known, false to ask for it: a .lang file and
+// the .cfg that every app bundle shared (base "SharedSupport" or "Resources") only preset s.
+bool ps4_settings_file_load(const char *dir, const char *key, const char *base, Ps4SettingsFile *s);
+
 #ifdef __cplusplus
 }
 #endif
