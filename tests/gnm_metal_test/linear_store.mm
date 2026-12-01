@@ -106,6 +106,47 @@ int main() {
             }
             Check(at[y * ls.row_bytes + 3 * 16] == 0xee, "row padding overwritten");
         }
+        // A small tiled color target, texel by texel (Wipeout Omega Collection reads its exposure from
+        // the memory of a 3x1 target as a constant buffer): where the CPU tiler puts them.
+        ColorTarget small;
+        small.address = 131072;
+        small.pitch = small.height = 64;
+        small.slice_bytes = 64 * 64 * 16;
+        small.raw_format = 14;
+        small.dfmt = DataFormat::Format32_32_32_32;
+        small.nfmt = NumberFormat::Uint;
+        small.bpp = 128;
+        small.tile_mode = TileMode::Thin2DThin;
+        small.tiled = true;
+        small.mtl_format = MTLPixelFormatRGBA32Uint;
+        std::vector<TexelAt> texels;
+        Check(!SmallTargetTexelsAt(small, 16, 8, &texels), "large target accepted");
+        Check(SmallTargetTexelsAt(small, 3, 2, &texels) && texels.size() == 6, "small target refused");
+        small.num_samples = 4;
+        Check(!SmallTargetTexelsAt(small, 3, 2, &texels), "multisampled target accepted");
+        small.num_samples = 1;
+        Check(SmallTargetTexelsAt(small, 3, 2, &texels), "small target refused");
+        backend->BeginCmd(GnmCmdTarget::Main, @"small target", false);
+        backend->BeginCopies();
+        for (const TexelAt& t : texels)
+            backend->CopyTextureToBuffer(tex, MTLSizeMake(1, 1, 1), guest, 16, small.address + t.offset, 0,
+                                         MTLOriginMake(t.x, t.y, 0));
+        backend->EndEncoder();
+        backend->Commit(2, [](void*, const GnmCompletion&) {}, nullptr);
+        while (backend->CompletedSeq() < 2) usleep(1000);
+        SurfaceLayout layout;
+        small.GetLayout(&layout);
+        std::vector<uint32_t> linear(small.slice_bytes / 4, 0xeeeeeeee);
+        for (uint32_t y = 0; y < 2; ++y)
+            for (uint32_t x = 0; x < 3; ++x) {
+                const uint32_t v[4] = {x, y, 7, 9};
+                memcpy(&linear[layout.mips[0].offset / 4 + (y * layout.mips[0].pitch + x) * 4], v, 16);
+            }
+        std::vector<uint8_t> tiled_bytes(small.slice_bytes, 0xee);
+        Check(TileSurface(small.ToSurfaceDesc(), layout, (const uint8_t*)linear.data(), small.slice_bytes,
+                          tiled_bytes.data(), tiled_bytes.size(), 0, 1, true), "CPU tiler");
+        Check(!memcmp((const uint8_t*)guest.contents + small.address, tiled_bytes.data(), small.slice_bytes),
+              "small target not where the tiler puts it");
         puts("[gnm-linear-store-test] PASSED");
     }
     return 0;

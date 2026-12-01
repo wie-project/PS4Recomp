@@ -1877,7 +1877,8 @@ bool DecodeSampler(const uint32_t dwords[4], SamplerDesc* s) {
     case BorderColor::OpaqueBlack: s->mtl_border_color = MTLSamplerBorderColorOpaqueBlack; break;
     case BorderColor::White: s->mtl_border_color = MTLSamplerBorderColorOpaqueWhite; break;
     default:
-        // Custom border colors (TA_BC_BASE_ADDR table) are not expressible in Metal.
+        // Custom border colors (TA_BC_BASE_ADDR table) are not expressible in Metal: the shader
+        // applies them outside of the image (gcn CustomBorder).
         s->mtl_border_color = MTLSamplerBorderColorOpaqueBlack;
         exact = false;
         break;
@@ -1915,6 +1916,10 @@ MTLSamplerDescriptor* MakeSamplerDescriptor(const SamplerDesc& s, bool compare) 
     d.rAddressMode = (MTLSamplerAddressMode)s.mtl_address_r;
     d.maxAnisotropy = (NSUInteger)std::max(1.f, std::min(16.f, s.max_anisotropy));
     d.borderColor = (MTLSamplerBorderColor)s.mtl_border_color;
+    if (s.border_color_type == BorderColor::Custom && !compare) {
+        if (d.sAddressMode == MTLSamplerAddressModeClampToBorderColor) d.sAddressMode = MTLSamplerAddressModeClampToEdge;
+        if (d.tAddressMode == MTLSamplerAddressModeClampToBorderColor) d.tAddressMode = MTLSamplerAddressModeClampToEdge;
+    }
     d.lodMinClamp = s.min_lod;
     d.lodMaxClamp = std::max(s.min_lod, s.max_lod);
     d.normalizedCoordinates = YES;
@@ -3000,6 +3005,22 @@ static RowFmt RowFmtFromVideoOut(uint32_t fmt) {
     }
 }
 
+// The sRGB curve for the rows of a linear display buffer.
+// shortcut: on 8-bit values, which bands dark gradients; the CPU only presents as a fallback.
+static void EncodeLinearVideoOut(uint32_t videoout_format, uint8_t* bgra, size_t pixels) {
+    if (!IsLinearVideoOut(videoout_format)) return;
+    static const std::array<uint8_t, 256> curve = [] {
+        std::array<uint8_t, 256> t{};
+        for (int i = 0; i < 256; ++i) {
+            const float c = i / 255.f;
+            t[i] = (uint8_t)lroundf(255.f * (c <= 0.0031308f ? 12.92f * c : 1.055f * powf(c, 1.f / 2.4f) - 0.055f));
+        }
+        return t;
+    }();
+    for (size_t i = 0; i < pixels * 4; ++i)
+        if ((i & 3) != 3) bgra[i] = curve[bgra[i]];
+}
+
 bool ReadVideoOutBufferBGRA8(const uint8_t* mem_base, uint64_t mem_size, uint64_t address,
                              uint32_t width, uint32_t height, uint32_t pitch, bool tiled,
                              uint32_t videoout_format, uint8_t* out, uint32_t out_row_bytes) {
@@ -3024,6 +3045,7 @@ bool ReadVideoOutBufferBGRA8(const uint8_t* mem_base, uint64_t mem_size, uint64_
     const uint32_t row = l.LinearRowBytes(0, d.bpp);
     for (uint32_t y = 0; y < height; ++y) {
         ConvertRow(rf, lin.data() + (size_t)y * row, out + (size_t)y * out_row_bytes, width);
+        EncodeLinearVideoOut(videoout_format, out + (size_t)y * out_row_bytes, width);
     }
     return true;
 }
@@ -5357,6 +5379,21 @@ bool LinearStoreLayout(const ImageDesc& img, LinearStore* out) {
     return true;
 }
 
+bool SmallTargetTexelsAt(const ColorTarget& c, uint32_t width, uint32_t height, std::vector<TexelAt>* out) {
+    out->clear();
+    const PixelFormatInfo pf = GetPixelFormat(c.dfmt, c.nfmt);
+    if (!width || !height || (uint64_t)width * height > kSmallTargetTexels || c.num_samples != 1 || c.base_slice ||
+        c.num_slices != 1 || !c.format_exact || pf.swap_rb || pf.mtl_format != c.mtl_format || pf.bytes_per_block * 8u != c.bpp)
+        return false;
+    SurfaceLayout layout;
+    c.GetLayout(&layout);
+    if (!layout.num_mips) return false;
+    const SurfaceDesc sd = c.ToSurfaceDesc();
+    for (uint32_t y = 0; y < height; ++y)
+        for (uint32_t x = 0; x < width; ++x) out->push_back({x, y, TiledElementOffset(sd, layout, 0, x, y, 0)});
+    return true;
+}
+
 id<MTLTexture> TextureCache::GetStorageTexture(const ImageDesc& img, bool guest_write_pending) {
     if (!img.valid || img.address == 0 || img.pixel.mtl_format == 0 || img.pixel.compressed ||
         !device_)
@@ -5546,6 +5583,7 @@ bool TextureCache::ReadDisplayBufferBGRA8(uint64_t address, uint32_t width, uint
             for (uint32_t y = 0; y < height && y < rt.height; ++y)
                 memcpy(out->data() + (size_t)y * width * 4, full.data() + (size_t)y * tw * 4,
                        (size_t)std::min(width, tw) * 4);
+            EncodeLinearVideoOut(videoout_format, out->data(), (size_t)width * height);
             return true;
         }
     }

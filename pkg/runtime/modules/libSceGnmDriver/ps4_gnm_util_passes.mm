@@ -37,10 +37,12 @@ vertex VOut present_vs(uint vid [[vertex_id]]) {
     o.pos = float4(uv * 2.0 - 1.0, 0.0, 1.0);
     return o;
 }
+constant uint kSampleOrder [[function_constant(0)]]; // SampleOrderOfQuad
+static uint sample_at(uint2 p, uint s) { return s ^ ((kSampleOrder >> (8 * ((p.x & 1) + 2 * (p.y & 1)) + 2 * (s & 3))) & 3); }
 struct DepthOutC { float depth [[depth(any)]]; };
 fragment float4 depth2color_ms_fs(VOut in [[stage_in]], uint sid [[sample_id]], depth2d_ms<float> src [[texture(0)]]) {
     uint2 p = min(uint2(in.pos.xy), uint2(src.get_width() - 1, src.get_height() - 1));
-    return float4(src.read(p, sid), 0.0, 0.0, 1.0);
+    return float4(src.read(p, sample_at(p, sid)), 0.0, 0.0, 1.0);
 }
 fragment DepthOutC depth_from_color_fs(VOut in [[stage_in]], texture2d<float> src [[texture(0)]]) {
     uint2 p = min(uint2(in.pos.xy), uint2(src.get_width() - 1, src.get_height() - 1));
@@ -49,13 +51,13 @@ fragment DepthOutC depth_from_color_fs(VOut in [[stage_in]], texture2d<float> sr
     return o;
 }
 fragment float4 eqaa_resolve_f(VOut in [[stage_in]], texture2d_ms<float> src [[texture(0)]]) {
-    return src.read(uint2(in.pos.xy), 0);
+    return src.read(uint2(in.pos.xy), sample_at(uint2(in.pos.xy), 0));
 }
 fragment uint4 eqaa_resolve_u(VOut in [[stage_in]], texture2d_ms<uint> src [[texture(0)]]) {
-    return src.read(uint2(in.pos.xy), 0);
+    return src.read(uint2(in.pos.xy), sample_at(uint2(in.pos.xy), 0));
 }
 fragment int4 eqaa_resolve_i(VOut in [[stage_in]], texture2d_ms<int> src [[texture(0)]]) {
-    return src.read(uint2(in.pos.xy), 0);
+    return src.read(uint2(in.pos.xy), sample_at(uint2(in.pos.xy), 0));
 }
 fragment float4 eqaa_spread_f(VOut in [[stage_in]], texture2d<float> src [[texture(0)]]) {
     return src.read(uint2(in.pos.xy));
@@ -77,7 +79,7 @@ struct DepthOut { float depth [[depth(any)]]; };
 fragment DepthOut depth_from_ms_fs(VOut in [[stage_in]], depth2d_ms<float> src [[texture(0)]]) {
     uint2 p = min(uint2(in.pos.xy), uint2(src.get_width() - 1, src.get_height() - 1));
     DepthOut o;
-    o.depth = src.read(p, 0);
+    o.depth = src.read(p, sample_at(p, 0));
     return o;
 }
 fragment DepthOut depth_to_ms_fs(VOut in [[stage_in]], depth2d<float> src [[texture(0)]]) {
@@ -237,6 +239,13 @@ fragment float4 present_fs(VOut in [[stage_in]], texture2d<float> src [[texture(
     p = min(p, uint2(src.get_width() - 1, src.get_height() - 1));
     return float4(src.read(p).rgb, 1.0);
 }
+// A display buffer with linear values: the display applies the sRGB curve.
+fragment float4 present_linear_fs(VOut in [[stage_in]], texture2d<float> src [[texture(0)]]) {
+    uint2 p = uint2(in.pos.xy);
+    p = min(p, uint2(src.get_width() - 1, src.get_height() - 1));
+    const float3 c = saturate(src.read(p).rgb);
+    return float4(select(1.055 * pow(c, 1.0 / 2.4) - 0.055, 12.92 * c, c <= 0.0031308), 1.0);
+}
 )";
 
 bool MakeGnmUtil(id<MTLDevice> dev, GnmUtil* out, std::string* why) {
@@ -252,6 +261,11 @@ bool MakeGnmUtil(id<MTLDevice> dev, GnmUtil* out, std::string* why) {
     pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
     out->present = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
     if (!out->present && why) *why = std::string("present: ") + (err ? err.localizedDescription.UTF8String : "?");
+    pd.fragmentFunction = [out->lib newFunctionWithName:@"present_linear_fs"];
+    err = nil;
+    out->present_linear = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+    if (!out->present_linear && why && why->empty())
+        *why = std::string("present_linear: ") + (err ? err.localizedDescription.UTF8String : "?");
     MTLRenderPipelineDescriptor* dd = [MTLRenderPipelineDescriptor new];
     dd.vertexFunction = pd.vertexFunction;
     dd.fragmentFunction = [out->lib newFunctionWithName:@"depth2color_fs"];
@@ -281,6 +295,26 @@ bool MakeGnmUtil(id<MTLDevice> dev, GnmUtil* out, std::string* why) {
             *why = std::string(k.name) + ": " + (err ? err.localizedDescription.UTF8String : "?");
     }
     return true;
+}
+
+bool SampleOrderOfQuad(const uint32_t locs[4], uint32_t samples, uint32_t* out) {
+    bool ok = true;
+    *out = 0;
+    for (uint32_t pixel = 1; pixel < 4; ++pixel) {
+        for (uint32_t s = 0; s < samples && s < 4; ++s) {
+            uint32_t i = 0;
+            while (i < samples && i < 4 && ((locs[0] >> (8 * i)) & 0xFF) != ((locs[pixel] >> (8 * s)) & 0xFF)) ++i;
+            if (i < samples && i < 4) *out |= (i ^ s) << (8 * pixel + 2 * s);
+            else ok = false;
+        }
+    }
+    return ok;
+}
+
+id<MTLFunction> SampleOrderFunction(id<MTLLibrary> lib, const char* name, uint32_t sample_order, NSError** err) {
+    MTLFunctionConstantValues* c = [MTLFunctionConstantValues new];
+    [c setConstantValue:&sample_order type:MTLDataTypeUInt atIndex:0];
+    return [lib newFunctionWithName:@(name) constantValues:c error:err];
 }
 
 bool FullscreenPass(GnmBackend& be, const GnmPassDesc& pd, id<MTLRenderPipelineState> pso, id<MTLDepthStencilState> dss,

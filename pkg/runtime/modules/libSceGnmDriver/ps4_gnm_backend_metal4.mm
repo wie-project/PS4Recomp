@@ -932,13 +932,13 @@ void Metal4Backend::CopyTextureRegion(id<MTLTexture> src, uint32_t src_slice, ui
 }
 
 void Metal4Backend::CopyTextureToBuffer(id<MTLTexture> src, MTLSize size, id<MTLBuffer> dst, uint64_t row_bytes,
-                                        uint64_t dst_off, uint32_t src_slice) {
+                                        uint64_t dst_off, uint32_t src_slice, MTLOrigin origin) {
     BeforeCommand();
     if (check_residency_) CheckResident(src, "copy source"), CheckResident(dst, "copy destination");
     TargetState& x = Cur();
     Keep(x, src);
     BeforeCopy(x);
-    [x.cenc copyFromTexture:src sourceSlice:src_slice sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+    [x.cenc copyFromTexture:src sourceSlice:src_slice sourceLevel:0 sourceOrigin:origin
                  sourceSize:size toBuffer:dst destinationOffset:dst_off destinationBytesPerRow:row_bytes
    destinationBytesPerImage:0];
     x.copied = true;

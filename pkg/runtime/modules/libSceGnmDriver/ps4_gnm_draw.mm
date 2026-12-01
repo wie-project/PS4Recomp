@@ -569,20 +569,21 @@ struct PassKey {
     uint32_t width = 0, height = 0;
     uint32_t samples = 1;
     uint32_t sample_locs = 0; // PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0 of multisampled passes
+    uint32_t sample_order = 0; // ps4gnm::SampleOrderOfQuad
     bool layered = false; // the draw picks the layer of each primitive (render target index)
     bool has_hazard = false;
     bool operator==(const PassKey& o) const {
         for (int i = 0; i < 8; ++i)
             if (color[i] != o.color[i] || color_slice[i] != o.color_slice[i]) return false;
         return depth == o.depth && depth_slice == o.depth_slice && width == o.width && height == o.height &&
-               samples == o.samples && sample_locs == o.sample_locs &&
+               samples == o.samples && sample_locs == o.sample_locs && sample_order == o.sample_order &&
                layered == o.layered;
     }
     bool operator!=(const PassKey& o) const { return !(*this == o); }
     bool CanSubsume(const PassKey& child, bool allow_depth_omit = false) const {
         if (child.has_hazard) return false;
         if (child.layered && !layered) return false;
-        if (sample_locs != child.sample_locs || samples != child.samples) return false;
+        if (sample_locs != child.sample_locs || sample_order != child.sample_order || samples != child.samples) return false;
         bool parent_has_rt = (depth != nil);
         bool child_has_rt = (child.depth != nil);
         for (int i = 0; i < 8; ++i) {
@@ -928,13 +929,25 @@ struct State {
     std::unordered_map<void*, id<MTLTexture>> eqaa_twin;     // target -> twin
     std::unordered_map<void*, id<MTLTexture>> eqaa_orig;     // twin -> target
     std::vector<std::pair<id<MTLTexture>, id<MTLTexture>>> eqaa_open; // (twin, target)
+    uint32_t eqaa_sample_order = 0; // PassKey::sample_order of the pass they are open in
     std::unordered_map<uint64_t, id<MTLRenderPipelineState>> eqaa_psos;
     // storage images bound by the current dispatch (address, texture)
     std::vector<std::pair<uint64_t, id<MTLTexture>>> storage_bound;
     // linear storage images of the dispatch being encoded: their guest memory gets the result
     std::vector<std::pair<LinearStore, id<MTLTexture>>> linear_stores;
+    // Small color targets drawn to in this frame or the last one, by address: a shader that binds
+    // their memory as a buffer gets their texels first (CopySmallTargets).
+    struct SmallTarget {
+        ColorTarget c;
+        id<MTLTexture> tex;
+        uint64_t size;    // guest bytes
+        uint64_t present; // of the last draw
+        bool copied;
+    };
+    std::map<uint64_t, SmallTarget> small_targets;
     std::unordered_map<uint32_t, id<MTLRenderPipelineState>> depth_from_color_psos;
     std::unordered_map<void*, uint64_t> depth_last_write;
+    std::unordered_map<void*, uint32_t> depth_sample_order; // PassKey::sample_order it was drawn with, if not 0
     uint64_t depth_write_clock = 0;
     std::unordered_map<uint64_t, id<MTLRenderPipelineState>> depth_copy_psos;
     id<MTLDepthStencilState> depth_copy_dss = nil;
@@ -943,7 +956,7 @@ struct State {
     id<MTLRenderPipelineState> depth2color_pso = nil;
 
     // present
-    id<MTLRenderPipelineState> present_pso = nil;
+    id<MTLRenderPipelineState> present_pso = nil, present_linear_pso = nil;
     id<MTLTexture> present_tex = nil;
     // display buffers that are not GPU targets, copied from guest memory (GuestDisplayTexture)
     id<MTLTexture> guest_display_tex = nil;
@@ -1729,6 +1742,7 @@ void ForgetTexture(void* key) {
     S.depth_comp.erase(key);
     S.depth_version.erase(key);
     S.depth_last_write.erase(key);
+    S.depth_sample_order.erase(key);
     auto tw = S.eqaa_twin.find(key);
     if (tw != S.eqaa_twin.end()) {
         OwnTextureDropped(tw->second);
@@ -6152,24 +6166,30 @@ id<MTLTexture> DepthFromMemory(const ImageDesc& img, bool encode);
 
 // Depth copy between sample counts: a fullscreen triangle writing [[depth(any)]] from sample 0 of
 // a multisampled depth texture (to 1x) or from a 1x depth texture to every sample (to Nx).
-id<MTLRenderPipelineState> DepthCopyPso(MTLPixelFormat fmt, NSUInteger samples, bool from_ms) {
-    const uint64_t key = ((uint64_t)fmt << 16) | (samples << 1) | (from_ms ? 1 : 0);
+id<MTLRenderPipelineState> DepthCopyPso(MTLPixelFormat fmt, NSUInteger samples, bool from_ms, uint32_t sample_order) {
+    const uint64_t key = ((uint64_t)sample_order << 32) | ((uint64_t)fmt << 16) | (samples << 1) | (from_ms ? 1 : 0);
     auto it = S.depth_copy_psos.find(key);
     if (it != S.depth_copy_psos.end()) return it->second;
     id<MTLRenderPipelineState> pso = nil;
     if (S.util_lib) {
         MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
         pd.vertexFunction = [S.util_lib newFunctionWithName:@"present_vs"];
-        pd.fragmentFunction = [S.util_lib newFunctionWithName:from_ms ? @"depth_from_ms_fs" : @"depth_to_ms_fs"];
+        NSError* err = nil;
+        pd.fragmentFunction =
+            ps4gnm::SampleOrderFunction(S.util_lib, from_ms ? "depth_from_ms_fs" : "depth_to_ms_fs", sample_order, &err);
         pd.depthAttachmentPixelFormat = fmt;
         if (HasStencil(fmt)) pd.stencilAttachmentPixelFormat = fmt;
         pd.rasterSampleCount = samples;
-        NSError* err = nil;
         pso = [S.dev newRenderPipelineStateWithDescriptor:pd error:&err];
         if (!pso) RLog("depth-copy", "depth copy pipeline failed: %s", err.localizedDescription.UTF8String);
     }
     S.depth_copy_psos[key] = pso;
     return pso;
+}
+
+uint32_t DepthSampleOrder(id<MTLTexture> t) {
+    const auto it = S.depth_sample_order.find((__bridge void*)t);
+    return it == S.depth_sample_order.end() ? 0 : it->second;
 }
 
 // Before rendering with depth texture t: if the same depth memory was last written through a
@@ -6182,7 +6202,7 @@ void SyncDepthSibling(const DepthTarget& db, id<MTLTexture> t) {
     if (sw <= tw) return;
     const bool from_ms = sib.sampleCount > 1;
     if (from_ms == (t.sampleCount > 1)) return;
-    id<MTLRenderPipelineState> pso = DepthCopyPso(t.pixelFormat, t.sampleCount, from_ms);
+    id<MTLRenderPipelineState> pso = DepthCopyPso(t.pixelFormat, t.sampleCount, from_ms, from_ms ? DepthSampleOrder(sib) : 0);
     if (!pso) return;
     if (!S.depth_copy_dss) {
         MTLDepthStencilDescriptor* dd = [MTLDepthStencilDescriptor new];
@@ -6329,22 +6349,23 @@ void SyncStorageToDepth() {
 
 // R32F copy of a depth target for shaders that sample the depth surface as a color texture.
 // Encodes a conversion pass into the current command buffer when the depth changed.
-id<MTLRenderPipelineState> Depth2ColorMsPso(NSUInteger samples) {
-    static std::unordered_map<NSUInteger, id<MTLRenderPipelineState>>& psos = *new std::unordered_map<NSUInteger, id<MTLRenderPipelineState>>;
-    auto it = psos.find(samples);
+id<MTLRenderPipelineState> Depth2ColorMsPso(NSUInteger samples, uint32_t sample_order) {
+    static std::unordered_map<uint64_t, id<MTLRenderPipelineState>>& psos = *new std::unordered_map<uint64_t, id<MTLRenderPipelineState>>;
+    const uint64_t key = ((uint64_t)sample_order << 8) | samples;
+    auto it = psos.find(key);
     if (it != psos.end()) return it->second;
     id<MTLRenderPipelineState> pso = nil;
     if (S.util_lib) {
         MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
         pd.vertexFunction = [S.util_lib newFunctionWithName:@"present_vs"];
-        pd.fragmentFunction = [S.util_lib newFunctionWithName:@"depth2color_ms_fs"];
+        NSError* err = nil;
+        pd.fragmentFunction = ps4gnm::SampleOrderFunction(S.util_lib, "depth2color_ms_fs", sample_order, &err);
         pd.colorAttachments[0].pixelFormat = MTLPixelFormatR32Float;
         pd.rasterSampleCount = samples;
-        NSError* err = nil;
         pso = [S.dev newRenderPipelineStateWithDescriptor:pd error:&err];
         if (!pso) RLog("depth-ms", "MSAA depth companion pipeline failed: %s", err.localizedDescription.UTF8String);
     }
-    psos[samples] = pso;
+    psos[key] = pso;
     return pso;
 }
 
@@ -6358,7 +6379,7 @@ id<MTLTexture> DepthCompanion(id<MTLTexture> dt, bool encode) {
     const uint64_t ver = S.depth_version[key];
     if (c.tex && c.version == ver) return c.tex;
     if (!encode) return c.tex;
-    id<MTLRenderPipelineState> pso = ms ? Depth2ColorMsPso(dt.sampleCount) : S.depth2color_pso;
+    id<MTLRenderPipelineState> pso = ms ? Depth2ColorMsPso(dt.sampleCount, DepthSampleOrder(dt)) : S.depth2color_pso;
     if (!pso) return nil;
     if (!c.tex) {
         MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float
@@ -6437,6 +6458,14 @@ id<MTLTexture> ColorTargetFor(uint64_t address, uint32_t w, uint32_t h) {
     return t ? t : S.tex->FindColorTarget(address);
 }
 
+// Whether `img` is assembled although it has one level: it declares more layers than its render
+// target has, so the target itself cannot stand for it, but the target has the layers it sees.
+static bool IsPartialArray(const ImageDesc& img, id<MTLTexture> base) {
+    const uint32_t layers = std::max(1u, img.num_layers), last = std::max(img.last_array, img.base_array);
+    return img.mtl_texture_type == MTLTextureType2DArray && TextureTotalSlices(base) < layers &&
+           last < TextureTotalSlices(base);
+}
+
 // The render targets a mip chain of `img` is assembled from (MipChainFor). For uncompressed
 // images, `base` is level 0 and a smaller level's source can be nil. Packed chains require a
 // target at every level. Returns the number of levels, or zero if not assembled from targets.
@@ -6444,11 +6473,8 @@ uint32_t MipChainSources(const ImageDesc& img, id<MTLTexture> base, __strong id<
                          uint64_t* addrs) {
     if (img.pixel.compressed) return S.tex->FindPackedMipTargets(img, srcs, addrs);
     if (img.mtl_texture_type == MTLTextureType3D) return S.tex->FindVolumeMips(img, srcs, addrs);
-    if (!IsMipChainType(img.mtl_texture_type) || img.num_levels < 2) return 0;
-    const uint32_t want_slices = (img.mtl_texture_type == MTLTextureType2D) ? 1u : std::max(1u, img.num_layers);
-    if (!base || base.sampleCount > 1 || base.width != img.width || base.height != img.height ||
-        TextureTotalSlices(base) < want_slices)
-        return 0;
+    if (!IsMipChainType(img.mtl_texture_type) || (img.num_levels < 2 && !IsPartialArray(img, base))) return 0;
+    if (!base || base.sampleCount > 1 || base.width != img.width || base.height != img.height) return 0;
     SurfaceLayout layout;
     if (!ComputeSurfaceLayout(img.ToSurfaceDesc(), &layout)) return 0;
     SurfaceLayout unpadded_layout{};
@@ -6475,7 +6501,13 @@ uint32_t MipChainSources(const ImageDesc& img, id<MTLTexture> base, __strong id<
         srcs[m] = st;
         if (addrs) addrs[m] = maddr;
     }
-    return levels;
+    // A layer can start at a smaller level (Wipeout Omega Collection's shadow cascade n is layer n, drawn
+    // from level n on): it is enough that one level has the layers the T# sees.
+    const uint32_t layers = img.mtl_texture_type == MTLTextureType2D ? 1u : std::max(1u, img.num_layers);
+    const uint32_t last = std::min(std::max(img.last_array, img.base_array), layers - 1);
+    for (uint32_t m = 0; m < levels; ++m)
+        if (TextureTotalSlices(srcs[m]) > last) return levels;
+    return 0;
 }
 
 id<MTLBuffer> TextureStaging(uint64_t bytes, GnmCmdTarget target) {
@@ -6515,7 +6547,8 @@ bool FloatCopyExact(MTLPixelFormat f) {
 id<MTLTexture> MipChainFor(ImageDesc& img, bool encode) {
     const bool packed = img.pixel.compressed;
     const bool volume = img.mtl_texture_type == MTLTextureType3D;
-    if ((!volume && !IsMipChainType(img.mtl_texture_type)) || (!packed && img.num_levels < 2)) return nil;
+    if ((!volume && !IsMipChainType(img.mtl_texture_type)) || (!packed && img.num_levels < 2 && img.mtl_texture_type != MTLTextureType2DArray))
+        return nil;
     if (packed && (img.mtl_texture_type != MTLTextureType2D || img.pixel.bytes_per_block != 16 ||
                    img.tile_mode != TileMode::Thin1DThin))
         return nil;
@@ -6528,9 +6561,9 @@ id<MTLTexture> MipChainFor(ImageDesc& img, bool encode) {
         base = chain[0];
     } else if (!packed) {
         base = ColorTargetFor(img.address, img.width, img.height);
-        if (!base || base.sampleCount > 1 || base.width != img.width || base.height != img.height ||
-            TextureTotalSlices(base) < total_slices)
+        if (!base || base.sampleCount > 1 || base.width != img.width || base.height != img.height)
             return nil;
+        if (img.num_levels < 2 && !IsPartialArray(img, base)) return nil;
     }
     // Cube shaders use 2D face arrays; assemble only the faces (or array layers) the T# can see.
     const uint32_t first_slice = std::min(img.base_array, total_slices - 1);
@@ -6541,13 +6574,12 @@ id<MTLTexture> MipChainFor(ImageDesc& img, bool encode) {
     const uint64_t key = MipChainKey(img, first_slice, want_slices);
     auto it = S.mip_chains.find(key);
     if (!encode) {
-        if (it == S.mip_chains.end() || !it->second.tex) return nil;
+        if (it == S.mip_chains.end() || !it->second.tex || it->second.built_submit == ~0ull) return nil;
         if (compact) {
             img.base_array = 0;
             img.last_array = want_slices - 1;
         }
         State::MipChain& mc = it->second;
-        if (packed && mc.built_submit == ~0ull) return nil;
         if (!mc.sample_view || !(mc.sample_swizzle == img.view_swizzle)) {
             mc.sample_view = [mc.tex newTextureViewWithPixelFormat:(MTLPixelFormat)img.pixel.mtl_format
                                                        textureType:mc.tex.textureType
@@ -6565,7 +6597,7 @@ id<MTLTexture> MipChainFor(ImageDesc& img, bool encode) {
     uint64_t addrs[kMaxMips] = {};
     const uint32_t levels = MipChainSources(img, base, srcs, addrs);
     if (!levels) {
-        if (packed && it != S.mip_chains.end()) it->second.built_submit = ~0ull;
+        if (it != S.mip_chains.end()) it->second.built_submit = ~0ull;
         return nil;
     }
     State::MipChain& mc = S.mip_chains[key];
@@ -7065,10 +7097,51 @@ id<MTLTexture> SampledTexture(const ImageDesc& img) {
     return S.tex->GetTexture(img);
 }
 
+// Small color targets whose memory the stage reads as a buffer: their texels are copied there
+// first. The hardware has them in memory; here they are only in the target's texture.
+// shortcut: targets of at most kSmallTargetTexels texels (blits of one texel each), drawn by VS/PS
+// draws; a larger one read as a buffer needs a retile on the GPU.
+void CopySmallTargets(const Shader* s, const std::vector<uint32_t>& flat) {
+    for (uint32_t i = 0; i < s->bufs.size() && !S.small_targets.empty(); ++i) {
+        uint32_t v[4];
+        gcn_buffer_desc bd{};
+        if (s->bufs[i].type != GCN_BUFFER_GUEST ||
+            !gcn_shader_fetch_buffer_sharp(s->sh, i, flat.data(), s->code_addr, v))
+            continue;
+        gcn_decode_buffer(v, &bd);
+        // after a frame without a draw its memory may have another use
+        for (auto it = S.small_targets.begin(); it != S.small_targets.end();)
+            it = it->second.present + 1 < S.present_idx ? S.small_targets.erase(it) : std::next(it);
+        for (auto& [address, t] : S.small_targets) {
+            if (t.copied || address >= bd.base_address + bd.size_bytes || address + t.size <= bd.base_address) continue;
+            t.copied = true;
+            static std::vector<TexelAt>& texels = *new std::vector<TexelAt>;
+            id<MTLBuffer> db = nil;
+            uint64_t off = 0;
+            if (!SmallTargetTexelsAt(t.c, (uint32_t)t.tex.width, (uint32_t)t.tex.height, &texels) ||
+                !GuestBuffer(address, t.size, GuestAccess::Write, &db, &off)) {
+                RLog("small-target", "0x%llx not written to guest memory", (unsigned long long)address);
+                continue;
+            }
+            EndEncoders();
+            EnsureCmd();
+            S.be->BeginCopies();
+            for (const TexelAt& x : texels)
+                S.be->CopyTextureToBuffer(t.tex, MTLSizeMake(1, 1, 1), db, t.c.bpp / 8, off + x.offset, 0,
+                                          MTLOriginMake(x.x, x.y, 0));
+            S.be->EndEncoder();
+            S.pending = true;
+            NoteGpuWrite(address, t.size);
+            LogWork("color target -> guest memory");
+        }
+    }
+}
+
 // Sampled textures are uploaded from guest memory by the CPU when bound. If encoded (not yet
 // executed) GPU work writes that memory, the texture is copied on the GPU instead (or, if that
 // is not possible, the GPU is drained first). Must run before encoding starts.
 void ResolveTextureHazards(const Shader* s, const std::vector<uint32_t>& flat) {
+    CopySmallTargets(s, flat);
     if (s->imgs.empty()) return;
     GmApplyInvalidations();
     // sampled and storage images of a GPU-owned surface that buffer stores overwrote; and, while
@@ -7270,7 +7343,7 @@ static bool IsDepthFormat(MTLPixelFormat f) {
            f == MTLPixelFormatDepth32Float_Stencil8;
 }
 
-id<MTLRenderPipelineState> DepthCopyPso(MTLPixelFormat fmt, NSUInteger samples, bool from_ms);
+id<MTLRenderPipelineState> DepthCopyPso(MTLPixelFormat fmt, NSUInteger samples, bool from_ms, uint32_t sample_order);
 
 // Multisampled stand-in of a single-sample color or depth target.
 id<MTLTexture> EqaaTwin(id<MTLTexture> t, uint32_t samples) {
@@ -7295,26 +7368,26 @@ id<MTLTexture> EqaaTwin(id<MTLTexture> t, uint32_t samples) {
 }
 
 // Copies src into dst where one of them is multisampled: every sample from the single-sample
-// texture, or sample 0 of the multisampled one.
-void EqaaCopy(id<MTLTexture> src, id<MTLTexture> dst) {
+// texture, or sample 0 of the multisampled one (sample_order: ps4gnm::SampleOrderOfQuad).
+void EqaaCopy(id<MTLTexture> src, id<MTLTexture> dst, uint32_t sample_order) {
     const bool to_ms = dst.sampleCount > 1;
     const MTLPixelFormat f = dst.pixelFormat;
     id<MTLRenderPipelineState> pso = nil;
     if (IsDepthFormat(f)) {
-        pso = DepthCopyPso(f, dst.sampleCount, !to_ms);
+        pso = DepthCopyPso(f, dst.sampleCount, !to_ms, sample_order);
     } else {
         const int kind = IsUintFormat(f) ? 1 : IsSintFormat(f) ? 2 : 0;
-        const uint64_t key = ((uint64_t)f << 8) | (dst.sampleCount << 3) | (to_ms ? 4 : 0) | kind;
+        const uint64_t key = ((uint64_t)sample_order << 32) | ((uint64_t)f << 8) | (dst.sampleCount << 3) | (to_ms ? 4 : 0) | kind;
         __strong id<MTLRenderPipelineState>& p = S.eqaa_psos[key];
         if (!p && S.util_lib) {
             static const char* names[2][3] = {{"eqaa_resolve_f", "eqaa_resolve_u", "eqaa_resolve_i"},
                                               {"eqaa_spread_f", "eqaa_spread_u", "eqaa_spread_i"}};
             MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
             pd.vertexFunction = [S.util_lib newFunctionWithName:@"present_vs"];
-            pd.fragmentFunction = [S.util_lib newFunctionWithName:[NSString stringWithUTF8String:names[to_ms][kind]]];
+            NSError* err = nil;
+            pd.fragmentFunction = ps4gnm::SampleOrderFunction(S.util_lib, names[to_ms][kind], sample_order, &err);
             pd.colorAttachments[0].pixelFormat = f;
             pd.rasterSampleCount = dst.sampleCount;
-            NSError* err = nil;
             p = [S.dev newRenderPipelineStateWithDescriptor:pd error:&err];
             if (!p) RLog("eqaa-pso", "EQAA copy pipeline failed: %s", err.localizedDescription.UTF8String);
         }
@@ -7345,10 +7418,33 @@ void ResolveEqaaPass() {
     auto open = std::move(S.eqaa_open);
     S.eqaa_open.clear();
     for (auto& [twin, target] : open) {
-        EqaaCopy(twin, target);
+        EqaaCopy(twin, target, S.eqaa_sample_order);
         if (IsDepthFormat(target.pixelFormat)) BumpDepthVersion(target);
     }
     LogWork("EQAA write-back");
+}
+
+// Samples a pass is rasterized with: PA_SC_AA_CONFIG.MSAA_NUM_SAMPLES, which counts only with
+// PA_SC_MODE_CNTL_0.MSAA_ENABLE (games leave the sample count of the last multisampled pass behind).
+template <class Regs>
+uint32_t AaSamples(const Regs& regs) {
+    return regs[0xA292] & 1 ? 1u << (regs[0xA2F8] & 7) : 1u;
+}
+
+// The sample locations of a multisampled pass. Metal has one pattern for all pixels of a pass: that
+// of the quad's first pixel.
+// The others' order of the samples is put right where single samples are read: the write-back of
+// stand-ins and the copies of a multisampled depth buffer.
+// shortcut: shader reads of multisampled color, and EQAA passes without stand-ins (stencil test), keep
+// the first pixel's order, until a title with such a pattern has them.
+template <class Regs>
+void SetSampleLocs(PassKey& key, const Regs& regs, uint32_t samples, uint32_t aa_samples) {
+    if (samples <= 1 || aa_samples <= 1) return;
+    key.sample_locs = regs[0xA2FE];
+    const uint32_t locs[4] = {regs[0xA2FE], regs[0xA302], regs[0xA306], regs[0xA30A]};
+    if (!ps4gnm::SampleOrderOfQuad(locs, samples, &key.sample_order))
+        RLog("sample-locs", "sample locations %08x %08x %08x %08x: the pixels of a quad do not share them", locs[0],
+             locs[1], locs[2], locs[3]);
 }
 
 struct PassSplitStats {
@@ -7424,8 +7520,13 @@ bool BeginPass(const PassKey& key, const ClearReq& clr, id<MTLTexture> const* ho
         auto it = S.eqaa_orig.find((__bridge void*)t);
         if (it == S.eqaa_orig.end()) continue;
         const bool cleared = i < 8 ? clr.color[i] : clr.depth;
-        if (!cleared) EqaaCopy(it->second, t);
+        if (!cleared) EqaaCopy(it->second, t, 0);
         S.eqaa_open.emplace_back(t, it->second);
+        S.eqaa_sample_order = key.sample_order;
+    }
+    if (key.depth && key.depth.sampleCount > 1 && !S.eqaa_orig.count((__bridge void*)key.depth)) {
+        if (key.sample_order) S.depth_sample_order[(__bridge void*)key.depth] = key.sample_order;
+        else S.depth_sample_order.erase((__bridge void*)key.depth);
     }
     EnsureCmd();
     GnmPassDesc pd;
@@ -9928,6 +10029,7 @@ bool Init(GuestContext* ctx) {
         if (MakeGnmUtil(S.dev, &util, &uwhy)) {
             S.util_lib = util.lib;
             S.present_pso = util.present;
+            S.present_linear_pso = util.present_linear;
             S.depth2color_pso = util.depth2color;
             S.detile_pso = util.detile;
             S.quad_prep_pso = util.quad_prep;
@@ -11531,7 +11633,7 @@ TessTargetSig MakeTessTargetSig(const DrawRec& r) {
         sig.depth_slice = db.base_slice;
         sig.depth_fmt = db.mtl_format;
     }
-    sig.aa_samples = 1u << (r.regs[0xA2F8] & 7);
+    sig.aa_samples = AaSamples(r.regs);
     sig.sample_locs = sig.aa_samples > 1 ? r.regs[0xA2FE] : 0;
     return sig;
 }
@@ -11997,8 +12099,8 @@ void EncodeTessDraw(DrawRec& r) {
         }
     }
     if (!samples) samples = 1;
-    const uint32_t aa_samples = 1u << (regs[0xA2F8] & 7);
-    if (samples > 1 && aa_samples > 1) key.sample_locs = regs[0xA2FE];
+    const uint32_t aa_samples = AaSamples(regs);
+    SetSampleLocs(key, regs, samples, aa_samples);
     if (!any_rt) {
         if (!ps) {
             rt_w = 16;
@@ -12463,8 +12565,8 @@ void EncodeGsDraw(DrawRec& r) {
         }
     }
     if (!samples) samples = 1;
-    const uint32_t aa_samples = 1u << (regs[0xA2F8] & 7);
-    if (samples > 1 && aa_samples > 1) key.sample_locs = regs[0xA2FE];
+    const uint32_t aa_samples = AaSamples(regs);
+    SetSampleLocs(key, regs, samples, aa_samples);
     if (!any_rt) {
         if (!ps) {
             rt_w = 16;
@@ -13041,7 +13143,7 @@ void ApplyPassLookahead(const DrawRec& cur, PassKey& key, __strong id<MTLTexture
                 g_pass_splits.la_stop_diff++;
                 break;
             }
-            const uint32_t nx_aa = 1u << (nx->regs[0xA2F8] & 7);
+            const uint32_t nx_aa = AaSamples(nx->regs);
             if (eqaa_twins && nx_aa > 1 && nx_aa <= 4 && !nrs.ds.stencil_test && S.dev.programmableSamplePositionsSupported) {
                 g_pass_splits.la_stop_diff++;
                 break;
@@ -13221,11 +13323,12 @@ void DrawEncode(DrawRec& r) {
                                             MTLSizeMake(t.width, t.height, 1), t, (uint32_t)sl, 0, MTLOriginMake(0, 0, 0));
                 S.be->EndEncoder();
             }
-            if (samples && t.sampleCount != samples) {
+            // Single-sample targets may join multisampled ones (EQAA, see EqaaTwin below).
+            if (samples > 1 && t.sampleCount > 1 && t.sampleCount != samples) {
                 RLog("rt-samples", "%s: mixed sample counts", args.name);
                 continue;
             }
-            samples = (uint32_t)t.sampleCount;
+            samples = std::max(samples, (uint32_t)t.sampleCount);
             key.color[i] = t;
             key.color_slice[i] = t.textureType == MTLTextureType2DArray
                                      ? std::min<uint32_t>(c.base_slice, (uint32_t)t.arrayLength - 1)
@@ -13239,6 +13342,8 @@ void DrawEncode(DrawRec& r) {
             rt_w = std::min<uint32_t>(rt_w, (uint32_t)t.width);
             rt_h = std::min<uint32_t>(rt_h, (uint32_t)t.height);
             any_rt = true;
+            if (t.width * t.height <= kSmallTargetTexels && t.textureType == MTLTextureType2D)
+                S.small_targets[c.address] = {c, t, key.color_size[i], S.present_idx, false};
             uint64_t clear_seq = 0;
             const uint32_t cmask_slice = std::min<uint32_t>(c.base_slice, 63);
             if (c.fast_clear && TakeMetaCleared(c.cmask_address, &clear_seq, cmask_slice, CmaskSliceBytesOf(c))) {
@@ -13291,9 +13396,9 @@ void DrawEncode(DrawRec& r) {
             if (trace)
                 fprintf(stderr, "[gnm-trace]    stencil enable %u depth_control 0x%08x stencil_control 0x%08x refmask 0x%08x 0x%08x clear %d\n",
                         regs[0xA200] & 1, regs[0xA200], regs[0xA10B], regs[0xA10C], regs[0xA10D], db.stencil_clear_enable);
-            if (t && (!samples || t.sampleCount == samples)) {
+            if (t && (samples <= 1 || t.sampleCount == samples)) {
                 SyncDepthSibling(db, t);
-                samples = (uint32_t)t.sampleCount;
+                samples = std::max(samples, (uint32_t)t.sampleCount);
                 key.depth = t;
                 key.depth_slice = t.textureType == MTLTextureType2DArray
                                       ? std::min<uint32_t>(db.base_slice, (uint32_t)t.arrayLength - 1)
@@ -13339,7 +13444,7 @@ void DrawEncode(DrawRec& r) {
             }
         }
         if (!samples) samples = 1;
-        const uint32_t aa_samples = 1u << (regs[0xA2F8] & 7); // PA_SC_AA_CONFIG.MSAA_NUM_SAMPLES
+        const uint32_t aa_samples = AaSamples(regs); // PA_SC_AA_CONFIG.MSAA_NUM_SAMPLES
         static const bool eqaa_twins = getenv("PS4_GNM_EQAA_VIEWPORT") == nullptr;
         if (eqaa_twins && aa_samples > 1 && aa_samples <= 4 && samples == 1 && key.depth && !rs.ds.stencil_test &&
             S.dev.programmableSamplePositionsSupported) {
@@ -13359,8 +13464,21 @@ void DrawEncode(DrawRec& r) {
                 samples = aa_samples;
             }
         }
+        // EQAA: a target with one color fragment in a multisampled pass keeps sample 0's color, so it
+        // is drawn as a stand-in with the samples of the pass.
+        for (int i = 0; i < 8 && samples > 1; ++i) {
+            id<MTLTexture> t = key.color[i];
+            if (!t || t.sampleCount == samples || S.eqaa_orig.count((__bridge void*)t)) continue;
+            id<MTLTexture> tw = t.textureType == MTLTextureType2D ? EqaaTwin(t, samples) : nil;
+            if (!tw) RLog("rt-samples", "%s: mixed sample counts", args.name);
+            key.color[i] = hold[i] = tw;
+            if (!tw) {
+                color_fmt[i] = 0;
+                clr.color[i] = false;
+            }
+        }
         // MSAA passes use the game's sample locations (PA_SC_AA_SAMPLE_LOCS)
-        if (samples > 1 && aa_samples > 1) key.sample_locs = regs[0xA2FE];
+        SetSampleLocs(key, regs, samples, aa_samples);
         if (!any_rt) {
             if (!ps) {
                 // Vertex-only pass with no attachments and no fragment shader: clamp to 16x16 so
@@ -15652,7 +15770,8 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
             EnsureCmd();
             GnmPassDesc pd;
             pd.color[0] = {dst, nil, 0, GnmLoad::DontCare, GnmStore::Store};
-            FullscreenPass(*S.be, pd, S.present_pso, nil, view);
+            const bool linear = IsLinearVideoOut(pixel_format) && S.present_linear_pso;
+            FullscreenPass(*S.be, pd, linear ? S.present_linear_pso : S.present_pso, nil, view);
             LogWork("present");
             HeldFlip* held = hold ? new HeldFlip{seq, std::move(on_done)} : nullptr;
             ps4_metal_screen_present_op op{};

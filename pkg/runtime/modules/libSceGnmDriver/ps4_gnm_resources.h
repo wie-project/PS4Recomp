@@ -412,6 +412,16 @@ struct LinearStore {
     uint32_t width, height, slices;
 };
 bool LinearStoreLayout(const ImageDesc& img, LinearStore* out);
+// Where the texels of a small color target lie in guest memory, for shaders that read them as a
+// buffer (an exposure chain ends in a target of a few texels). False for targets with more texels
+// than this copies one by one, multisampled, layered or ones whose texture holds other bytes.
+struct ColorTarget;
+constexpr uint32_t kSmallTargetTexels = 64;
+struct TexelAt {
+    uint32_t x, y;
+    uint64_t offset; // from the target's address
+};
+bool SmallTargetTexelsAt(const ColorTarget& c, uint32_t width, uint32_t height, std::vector<TexelAt>* out);
 // T#s DecodeImage found valid but no Metal texture can be made of (decoded as invalid: a null
 // binding). The unused entries of T# tables decode to such T#s.
 uint64_t UncreatableImageCount();
@@ -776,6 +786,10 @@ enum : uint32_t {
     kVideoOutA2R10G10B10Bt2020Pq = 0x88740000u,
     kVideoOutA16R16G16B16Float = 0xC1060000u,
 };
+// The formats whose buffers hold linear values (the others are sRGB or PQ encoded already).
+inline bool IsLinearVideoOut(uint32_t format) {
+    return format == kVideoOutA2R10G10B10 || format == kVideoOutA16R16G16B16Float;
+}
 
 // CPU path: read a VideoOut buffer straight from guest memory (tiled = Display2DThin with the
 // pitch rounded to 128 like shadPS4, or linear) into `out` (width*height*4 bytes BGRA8).
