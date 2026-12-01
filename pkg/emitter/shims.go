@@ -2761,6 +2761,10 @@ var knownDirectShims = []string{
 	"sceAudioOutGetPortState",
 	"sceAudioOutSetVolume",
 	"sceAudioOutSetMixLevelPadSpk",
+	"sceAudioOutMasteringInit",
+	"sceAudioOutMasteringSetParam",
+	"sceAudioOutMasteringGetState",
+	"sceAudioOutMasteringTerm",
 	"sceAudioOutGetSystemState",
 	// libSceNgs2 (libSceNgs2/ps4_ngs2.cpp)
 	"sceNgs2SystemCreateWithAllocator",
