@@ -381,6 +381,7 @@ public:
     Id output_layer{};
     Id output_viewport_index{};
     Id primitive_id{};
+    Id id_buffer_output{}; // PS4Recomp: MRT7 of HwFragmentRuntimeInfo::obj_prim_id
     Id vertex_index{};
     Id instance_id{};
     Id push_data_block{};

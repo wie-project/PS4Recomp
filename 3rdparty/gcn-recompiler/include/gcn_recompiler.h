@@ -234,6 +234,7 @@ typedef struct gcn_runtime_info {
         uint32_t mrtz_mask; /* bit0 Z, bit1 stencil, bit2 mask, bit3 coverage_to_mask */
         bool front_face_all_bits, dual_source_blending, clip_distance_emulation,
             depth_before_shader;
+        bool obj_prim_id; /* Neo: MRT7 receives gcn_push_data.object_id + the primitive ID */
     } fs;
     /* HW CS */
     struct {
@@ -615,7 +616,7 @@ GCN_API bool gcn_vertex_format_fetchable(uint32_t dfmt, uint32_t nfmt);
 GCN_API bool gcn_shader_get_vertex_attrib(const gcn_shader* s, uint32_t index,
                                           gcn_vertex_attrib* out);
 
-/* Push constant block (std430, 284 bytes; MSL: `constant AuxData& push_data`).
+/* Push constant block (std430, 288 bytes; MSL: `constant AuxData& push_data`).
  * xoffset..yscale: PA_CL_VPORT_XOFFSET/YOFFSET/XSCALE/YSCALE of viewport 0 (or 0/1 when the
  * corresponding PA_CL_VTE_CNTL enable bit is clear) - only read by VS with clip_disable.
  * buf_offsets: per buffer_slot byte offset (only with profile.needs_buffer_offsets).
@@ -628,6 +629,7 @@ typedef struct gcn_push_data {
     uint8_t buf_offsets[40];
     uint32_t buf_sizes[GCN_MAX_BUFFERS];
     float point_size; /* pixels: PA_SU_POINT_SIZE clamped by PA_SU_POINT_MINMAX; read by a VS that writes none */
+    uint32_t object_id; /* register 0xC248 (Neo); read by a PS with fs.obj_prim_id */
 } gcn_push_data;
 
 /* ---- Draw-time helpers ------------------------------------------------------------------- */

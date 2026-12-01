@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// The write-back of a multisampled stand-in and the copies of a 2x depth buffer take each pixel's
+// The write-back of a multisampled stand-in and the copies of 2x depth and color take each pixel's
 // samples in the order of the guest's 2x2 pattern.
 // PS4 Pro checkerboard rendering swaps the samples in every other row: with the first pixel's sample 0
 // everywhere, Wipeout Omega Collection's picture jumped sideways every frame.
@@ -51,6 +51,7 @@ int main() {
     id<MTLTexture> color = texture(MTLPixelFormatR32Float, 2), depth = texture(MTLPixelFormatDepth32Float, 2);
     id<MTLTexture> copy = texture(MTLPixelFormatR32Float, 2), depth1 = texture(MTLPixelFormatDepth32Float, 1);
     id<MTLTexture> resolved = texture(MTLPixelFormatR32Float, 1), companion = texture(MTLPixelFormatR32Float, 1);
+    id<MTLTexture> ordered = texture(MTLPixelFormatR32Float, 2), ordered1 = texture(MTLPixelFormatR32Float, 1);
     id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
     void (^pass)(id<MTLFunction>, id<MTLTexture>, id<MTLTexture>, id<MTLTexture>) =
         ^(id<MTLFunction> fs, id<MTLTexture> c, id<MTLTexture> z, id<MTLTexture> src) {
@@ -84,11 +85,13 @@ int main() {
     pass(util_fs("eqaa_resolve_f", order), resolved, nil, color);
     pass(util_fs("depth2color_ms_fs", order), copy, nil, depth);
     pass(util_fs("eqaa_resolve_f", 0), companion, nil, copy);
+    pass(util_fs("eqaa_reorder_f", order), ordered, nil, color);
+    pass(util_fs("eqaa_resolve_f", 0), ordered1, nil, ordered);
     pass(util_fs("depth_from_ms_fs", order), nil, depth1, depth);
     [cb commit];
     [cb waitUntilCompleted];
     Check(cb.status == MTLCommandBufferStatusCompleted, "command buffer");
-    id<MTLTexture> outs[] = {resolved, companion, depth1};
+    id<MTLTexture> outs[] = {resolved, companion, depth1, ordered1};
     for (id<MTLTexture> t : outs) {
         float px[8][8];
         [t getBytes:px bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];

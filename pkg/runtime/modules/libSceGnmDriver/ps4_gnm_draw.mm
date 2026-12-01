@@ -161,6 +161,7 @@ struct RegSnap {
     }();
     uint32_t a[kSize];
     uint32_t cs_num_thread[3]; // COMPUTE_NUM_THREAD_X/Y/Z
+    uint32_t object_id;        // Neo object ID (its public name is not known)
     void Capture(const uint32_t* r) {
         uint32_t o = 0;
         for (const Range& g : kRanges) {
@@ -168,6 +169,7 @@ struct RegSnap {
             o += g.hi - g.lo;
         }
         memcpy(cs_num_thread, r + 0x2E07, sizeof(cs_num_thread));
+        object_id = r[0xC248];
     }
     uint32_t operator[](uint32_t reg) const {
         if (reg - 0xA000u < 0x310u) {
@@ -175,6 +177,7 @@ struct RegSnap {
             if (o != 0xFFFF) return a[o];
         }
         if (reg >= 0x2E07 && reg < 0x2E0A) return cs_num_thread[reg - 0x2E07];
+        if (reg == 0xC248) return object_id;
         RLog("regsnap", "register 0x%x read after the draw left the CP (not in the snapshot); read as 0", reg);
         return 0;
     }
@@ -947,6 +950,13 @@ struct State {
     std::map<uint64_t, SmallTarget> small_targets;
     std::unordered_map<uint32_t, id<MTLRenderPipelineState>> depth_from_color_psos;
     std::unordered_map<void*, uint64_t> depth_last_write;
+    // Multisampled color targets drawn with a PassKey::sample_order (SampleOrderCopy)
+    struct OrderedColor {
+        uint32_t order = 0;
+        uint64_t version = 0, copied = 0; // of the target's passes; the one the copy holds
+        id<MTLTexture> copy;
+    };
+    std::unordered_map<void*, OrderedColor> color_sample_order;
     // SingleMipTarget: swizzled views of a target
     std::unordered_map<void*, std::vector<std::pair<CompMapping, id<MTLTexture>>>> mip_target_views;
     std::unordered_map<void*, uint32_t> depth_sample_order; // PassKey::sample_order it was drawn with, if not 0
@@ -1746,6 +1756,10 @@ void ForgetTexture(void* key) {
     S.depth_last_write.erase(key);
     S.depth_sample_order.erase(key);
     S.mip_target_views.erase(key);
+    if (auto o = S.color_sample_order.find(key); o != S.color_sample_order.end()) {
+        OwnTextureDropped(o->second.copy);
+        S.color_sample_order.erase(o);
+    }
     auto tw = S.eqaa_twin.find(key);
     if (tw != S.eqaa_twin.end()) {
         OwnTextureDropped(tw->second);
@@ -2204,6 +2218,9 @@ void OcclBeforeDraw(uint32_t count_control);
 id<MTLTexture> DepthTargetFor(uint64_t address, const ImageDesc& img);
 id<MTLTexture> DepthTargetAsColor(const ImageDesc& img);
 id<MTLTexture> MipChainFor(ImageDesc& img, bool encode);
+// A multisampled color target with the samples in the guest's order (the copy of one whose passes had
+// a PassKey::sample_order); others unchanged.
+id<MTLTexture> SampleOrderCopy(id<MTLTexture> t, bool encode);
 // The color target at `address` for a level of `w` x `h`: the last written one of that size, else
 // the last written one.
 id<MTLTexture> ColorTargetFor(uint64_t address, uint32_t w, uint32_t h);
@@ -5988,7 +6005,7 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
             } else if (id<MTLTexture> mc = MipChainFor(img, false)) {
                 tex = mc;
             } else {
-                tex = SampledTexture(img);
+                tex = SampleOrderCopy(SampledTexture(img), false);
                 static const bool texdbg3d = getenv("PS4_GNM_TEXDBG3D") != nullptr;
                 if (texdbg3d && tex && tex.textureType == MTLTextureType3D && tex.storageMode == MTLStorageModeShared) {
                     static std::unordered_set<uint64_t>& seen3d = *new std::unordered_set<uint64_t>;
@@ -6842,6 +6859,7 @@ void PrepareDepthCompanions(const Shader* s, const std::vector<uint32_t>& flat) 
             continue;
         }
         if (id<MTLTexture> dt = DepthTargetAsColor(img)) DepthCompanion(dt, true);
+        else if (img.num_samples > 1) SampleOrderCopy(S.tex->FindColorTarget(img.address), true);
         else MipChainFor(img, true);
     }
 }
@@ -7252,6 +7270,7 @@ gcn_push_data MakePushData(const Regs& regs) {
     const uint32_t mm = regs[0xA281];
     const float lo = float(mm & 0xffff) / 8.f, hi = float(mm >> 16) / 8.f;
     p.point_size = std::min(std::max(float(regs[0xA280] >> 16) / 8.f, lo), hi);
+    p.object_id = regs[0xC248];
     return p;
 }
 
@@ -7405,7 +7424,8 @@ id<MTLTexture> EqaaTwin(id<MTLTexture> t, uint32_t samples) {
     return twin;
 }
 
-// Copies src into dst where one of them is multisampled: every sample from the single-sample
+// Copies src into dst where one of them is multisampled (both: the samples reordered by sample_order,
+// colors only): every sample from the single-sample
 // texture, or sample 0 of the multisampled one (sample_order: ps4gnm::SampleOrderOfQuad).
 void EqaaCopy(id<MTLTexture> src, id<MTLTexture> dst, uint32_t sample_order) {
     const bool to_ms = dst.sampleCount > 1;
@@ -7415,15 +7435,17 @@ void EqaaCopy(id<MTLTexture> src, id<MTLTexture> dst, uint32_t sample_order) {
         pso = DepthCopyPso(f, dst.sampleCount, !to_ms, sample_order);
     } else {
         const int kind = IsUintFormat(f) ? 1 : IsSintFormat(f) ? 2 : 0;
-        const uint64_t key = ((uint64_t)sample_order << 32) | ((uint64_t)f << 8) | (dst.sampleCount << 3) | (to_ms ? 4 : 0) | kind;
+        const int op = !to_ms ? 0 : src.sampleCount > 1 ? 2 : 1;
+        const uint64_t key = ((uint64_t)sample_order << 32) | ((uint64_t)f << 12) | (dst.sampleCount << 4) | (op << 2) | kind;
         __strong id<MTLRenderPipelineState>& p = S.eqaa_psos[key];
         if (!p && S.util_lib) {
-            static const char* names[2][3] = {{"eqaa_resolve_f", "eqaa_resolve_u", "eqaa_resolve_i"},
-                                              {"eqaa_spread_f", "eqaa_spread_u", "eqaa_spread_i"}};
+            static const char* names[3][3] = {{"eqaa_resolve_f", "eqaa_resolve_u", "eqaa_resolve_i"},
+                                              {"eqaa_spread_f", "eqaa_spread_u", "eqaa_spread_i"},
+                                              {"eqaa_reorder_f", "eqaa_reorder_u", "eqaa_reorder_i"}};
             MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
             pd.vertexFunction = [S.util_lib newFunctionWithName:@"present_vs"];
             NSError* err = nil;
-            pd.fragmentFunction = ps4gnm::SampleOrderFunction(S.util_lib, names[to_ms][kind], sample_order, &err);
+            pd.fragmentFunction = ps4gnm::SampleOrderFunction(S.util_lib, names[op][kind], sample_order, &err);
             pd.colorAttachments[0].pixelFormat = f;
             pd.rasterSampleCount = dst.sampleCount;
             p = [S.dev newRenderPipelineStateWithDescriptor:pd error:&err];
@@ -7450,6 +7472,35 @@ void EqaaCopy(id<MTLTexture> src, id<MTLTexture> dst, uint32_t sample_order) {
     S.pending = true;
 }
 
+id<MTLTexture> SampleOrderCopy(id<MTLTexture> t, bool encode) {
+    if (!t || t.sampleCount < 2 || S.color_sample_order.empty()) return t;
+    id<MTLTexture> src = t.parentTexture ? t.parentTexture : t;
+    auto it = S.color_sample_order.find((__bridge void*)src);
+    if (it == S.color_sample_order.end() || !it->second.order || src.textureType != MTLTextureType2DMultisample) return t;
+    State::OrderedColor& o = it->second;
+    if (encode && o.copied != o.version) {
+        if (!o.copy) {
+            MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat width:src.width
+                                                                                         height:src.height mipmapped:NO];
+            td.textureType = MTLTextureType2DMultisample;
+            td.sampleCount = src.sampleCount;
+            td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+            td.storageMode = MTLStorageModePrivate;
+            o.copy = [S.dev newTextureWithDescriptor:td];
+            if (!o.copy) return t;
+            OwnTextureMade(o.copy);
+        }
+        EndEncoders(); // the stand-ins of an open pass are written back
+        EqaaCopy(src, o.copy, o.order);
+        LogWork("sample order copy");
+        o.copied = o.version;
+    }
+    if (!o.copy || o.copied != o.version) return t;
+    if (t == src) return o.copy;
+    return [o.copy newTextureViewWithPixelFormat:t.pixelFormat textureType:t.textureType levels:NSMakeRange(0, 1)
+                                          slices:NSMakeRange(0, 1) swizzle:t.swizzle];
+}
+
 // Writes sample 0 of the stand-ins of the render pass that just ended back to their targets.
 void ResolveEqaaPass() {
     if (S.eqaa_open.empty()) return;
@@ -7472,9 +7523,9 @@ uint32_t AaSamples(const Regs& regs) {
 // The sample locations of a multisampled pass. Metal has one pattern for all pixels of a pass: that
 // of the quad's first pixel.
 // The others' order of the samples is put right where single samples are read: the write-back of
-// stand-ins and the copies of a multisampled depth buffer.
-// shortcut: shader reads of multisampled color, and EQAA passes without stand-ins (stencil test), keep
-// the first pixel's order, until a title with such a pattern has them.
+// stand-ins and the copies of multisampled depth buffers and color targets.
+// shortcut: EQAA passes without stand-ins (stencil test) keep the first pixel's order, until a title
+// with such a pattern has them.
 template <class Regs>
 void SetSampleLocs(PassKey& key, const Regs& regs, uint32_t samples, uint32_t aa_samples) {
     if (samples <= 1 || aa_samples <= 1) return;
@@ -7561,6 +7612,13 @@ bool BeginPass(const PassKey& key, const ClearReq& clr, id<MTLTexture> const* ho
         if (!cleared) EqaaCopy(it->second, t, 0);
         S.eqaa_open.emplace_back(t, it->second);
         S.eqaa_sample_order = key.sample_order;
+    }
+    for (id<MTLTexture> t : key.color) {
+        if (!t || t.sampleCount < 2 || S.eqaa_orig.count((__bridge void*)t)) continue;
+        if (!key.sample_order && !S.color_sample_order.count((__bridge void*)t)) continue;
+        State::OrderedColor& o = S.color_sample_order[(__bridge void*)t];
+        o.order = key.sample_order;
+        o.version++;
     }
     if (key.depth && key.depth.sampleCount > 1 && !S.eqaa_orig.count((__bridge void*)key.depth)) {
         if (key.sample_order) S.depth_sample_order[(__bridge void*)key.depth] = key.sample_order;

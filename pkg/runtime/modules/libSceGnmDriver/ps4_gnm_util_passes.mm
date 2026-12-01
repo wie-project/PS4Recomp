@@ -68,6 +68,15 @@ fragment uint4 eqaa_spread_u(VOut in [[stage_in]], texture2d<uint> src [[texture
 fragment int4 eqaa_spread_i(VOut in [[stage_in]], texture2d<int> src [[texture(0)]]) {
     return src.read(uint2(in.pos.xy));
 }
+fragment float4 eqaa_reorder_f(VOut in [[stage_in]], uint s [[sample_id]], texture2d_ms<float> src [[texture(0)]]) {
+    return src.read(uint2(in.pos.xy), sample_at(uint2(in.pos.xy), s));
+}
+fragment uint4 eqaa_reorder_u(VOut in [[stage_in]], uint s [[sample_id]], texture2d_ms<uint> src [[texture(0)]]) {
+    return src.read(uint2(in.pos.xy), sample_at(uint2(in.pos.xy), s));
+}
+fragment int4 eqaa_reorder_i(VOut in [[stage_in]], uint s [[sample_id]], texture2d_ms<int> src [[texture(0)]]) {
+    return src.read(uint2(in.pos.xy), sample_at(uint2(in.pos.xy), s));
+}
 struct StencilOut { uint stencil [[stencil]]; };
 fragment StencilOut stencil_from_color_fs(VOut in [[stage_in]], texture2d<uint> src [[texture(0)]]) {
     uint2 p = min(uint2(in.pos.xy), uint2(src.get_width() - 1, src.get_height() - 1));

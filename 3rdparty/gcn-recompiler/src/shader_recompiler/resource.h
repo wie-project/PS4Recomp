@@ -327,6 +327,8 @@ struct PushData {
     static constexpr u32 BufSizeIndex = 7;
     // PS4Recomp: member 8 = float point_size (pixels) after buf_sizes, for a VS that writes none.
     static constexpr u32 PointSizeIndex = 8;
+    // PS4Recomp: member 9 = u32 object_id, for a PS that writes the Neo ID buffer.
+    static constexpr u32 ObjectIdIndex = 9;
 
     float xoffset;
     float yoffset;

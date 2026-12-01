@@ -16,6 +16,18 @@ void EmitPrologue(EmitContext& ctx) {
                         ctx.ConstU32(0xFFFFFFFFu));
         }
     }
+    // PS4Recomp: the Neo ID buffer, which the hardware writes without the shader: 31 bits, the object
+    // ID plus the primitive's number in its draw. Only its equality within a frame means something.
+    // shortcut: a quad or rectangle has two triangles here and so two IDs, until a title draws its
+    // scene with them.
+    if (ctx.hw_stage == HwStage::Fragment && ctx.runtime_info.hw.fs.obj_prim_id) {
+        const Id ptr{ctx.OpAccessChain(ctx.TypePointer(spv::StorageClass::PushConstant, ctx.U32[1]),
+                                       ctx.push_data_block, ctx.ConstU32(PushData::ObjectIdIndex))};
+        const Id id{ctx.OpIAdd(ctx.U32[1], ctx.OpLoad(ctx.U32[1], ptr),
+                               ctx.OpLoad(ctx.U32[1], ctx.primitive_id))};
+        ctx.OpStore(ctx.id_buffer_output,
+                    ctx.OpBitwiseAnd(ctx.U32[1], id, ctx.ConstU32(0x7FFFFFFFu)));
+    }
     if (ctx.info.loads.Get(IR::Attribute::WorkgroupIndex)) {
         ctx.DefineWorkgroupIndex();
     }

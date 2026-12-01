@@ -803,6 +803,13 @@ void EmitContext::DefineOutputs() {
             frag_outputs[i] = GetAttributeInfo(num_format, id, num_components, true);
             ++num_render_targets;
         }
+        if (runtime_info.hw.fs.obj_prim_id) {
+            primitive_id =
+                DefineVariable(U32[1], spv::BuiltIn::PrimitiveId, spv::StorageClass::Input);
+            Decorate(primitive_id, spv::Decoration::Flat);
+            id_buffer_output = DefineOutput(U32[1], IdBufferTarget);
+            Name(id_buffer_output, "frag_id");
+        }
         // Dual source blending allows at most 2 render targets, one for each source.
         // Fewer targets are allowed but the missing blending source values will be
         // undefined.
@@ -832,7 +839,8 @@ void EmitContext::DefinePushDataBlock() {
     const Id buf_sizes_type{TypeArray(U32[1], ConstU32(static_cast<u32>(NUM_BUFFERS)))};
     Decorate(buf_sizes_type, spv::Decoration::ArrayStride, 4U);
     const Id struct_type{Name(
-        TypeStruct(F32[1], F32[1], F32[1], F32[1], U32[4], U32[4], U32[2], buf_sizes_type, F32[1]),
+        TypeStruct(F32[1], F32[1], F32[1], F32[1], U32[4], U32[4], U32[2], buf_sizes_type, F32[1],
+                   U32[1]),
         "AuxData")};
     Decorate(struct_type, spv::Decoration::Block);
     MemberName(struct_type, PushData::XOffsetIndex, "xoffset");
@@ -854,6 +862,9 @@ void EmitContext::DefinePushDataBlock() {
     MemberName(struct_type, PushData::PointSizeIndex, "point_size");
     MemberDecorate(struct_type, PushData::PointSizeIndex, spv::Decoration::Offset,
                    56U + 4U * static_cast<u32>(NUM_BUFFERS));
+    MemberName(struct_type, PushData::ObjectIdIndex, "object_id");
+    MemberDecorate(struct_type, PushData::ObjectIdIndex, spv::Decoration::Offset,
+                   60U + 4U * static_cast<u32>(NUM_BUFFERS));
     push_data_block = DefineVar(struct_type, spv::StorageClass::PushConstant);
     Name(push_data_block, "push_data");
     interfaces.push_back(push_data_block);
