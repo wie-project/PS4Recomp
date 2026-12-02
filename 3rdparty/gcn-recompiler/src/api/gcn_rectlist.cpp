@@ -178,6 +178,92 @@ std::string ExpandMsl(const std::string& out_struct, const std::vector<Member>& 
     return s;
 }
 
+// User location of an output struct member ("user(locn5)" -> 5), -1 for builtins.
+int UserLocation(const Member& m) {
+    if (m.attr.compare(0, 9, "user(locn") != 0 || m.attr.back() != ')') {
+        return -1;
+    }
+    return std::atoi(m.attr.c_str() + 9);
+}
+
+// Triangles with per-vertex parameters (gcn_shader_vertex_params_msl): 3 vertices per triangle,
+// each with its own outputs plus, for every location in pv_mask, the parameter of all three
+// vertices and, for every qualifier in bary_mask, the I/J barycentrics of its corner.
+std::string TriangleMsl(const std::vector<Member>& members, uint32_t stride, uint64_t pv_mask,
+                        uint32_t bary_mask) {
+    std::string in_struct = "struct main0_out\n{\n", out_struct = "struct spvTriOut\n{\n", body;
+    for (const Member& m : members) {
+        const std::string arr = m.array ? " [" + std::to_string(m.array) + "]" : "";
+        in_struct += "    " + m.type + " " + m.name + arr + ";\n";
+        out_struct += "    " + m.type + " " + m.name + " [[" + m.attr + "]]" + arr + ";\n";
+        if (m.array) {
+            body += "    for (uint j = 0; j < " + std::to_string(m.array) + "u; j++) {\n        out." + m.name +
+                    "[j] = v[corner]." + m.name + "[j];\n    }\n";
+        } else {
+            body += "    out." + m.name + " = v[corner]." + m.name + ";\n";
+        }
+    }
+    for (uint32_t loc = 0; loc < 64; loc++) {
+        if (!(pv_mask >> loc & 1)) {
+            continue;
+        }
+        const Member* src = nullptr;
+        for (const Member& m : members) {
+            if (UserLocation(m) == int(loc) && !m.array) {
+                src = &m;
+            }
+        }
+        const std::string type = src ? src->type : "float4";
+        // vertex 0 is the parameter's own location: the vertex shader's member when it writes one
+        for (uint32_t k = src ? 1 : 0; k < 3; k++) {
+            const std::string name = "spvVertex" + std::to_string(k) + "_" + std::to_string(loc);
+            out_struct += "    " + type + " " + name + " [[user(locn" +
+                          std::to_string(loc + k * GCN_VERTEX_PARAM_STRIDE) + ")]];\n";
+            // a parameter the vertex shader does not write reads 0, as from an unwritten export
+            body += "    out." + name + " = " + (src ? "v[" + std::to_string(k) + "]." + src->name : type + "(0)") + ";\n";
+        }
+        if (src) { // the triangle's vertex 0 also at the parameter's own location
+            body += "    out." + src->name + " = v[0]." + src->name + ";\n";
+        }
+    }
+    for (uint32_t q = 0; q < GCN_BARY_COUNT; q++) {
+        if (bary_mask >> q & 1) {
+            const std::string name = "spvBary" + std::to_string(q);
+            out_struct += "    float2 " + name + " [[user(locn" + std::to_string(GCN_BARY_INPUT_LOCATION + q) + ")]];\n";
+            body += "    out." + name + " = ij;\n";
+        }
+    }
+    in_struct += "};";
+    out_struct += "};";
+    std::string s;
+    s += "// Triangles with per-vertex parameters (gcn_shader_vertex_params_msl): 3 vertices per\n"
+         "// triangle from the captured vertices of the guest vertex shader.\n"
+         "#include <metal_stdlib>\n"
+         "using namespace metal;\n\n";
+    s += in_struct + "\n\n" + out_struct + "\n\n";
+    s += "static_assert(sizeof(main0_out) == " + std::to_string(stride) + ", \"captured vertex layout\");\n\n";
+    s += "vertex spvTriOut main0(const device main0_out* spvRectIn [[buffer(0)]],\n"
+         "                       const device uint* spvRectSlots [[buffer(1)]],\n"
+         "                       const device uint* spvRectParams [[buffer(2)]],\n"
+         "                       uint gl_VertexIndex [[vertex_id]], uint gl_InstanceIndex [[instance_id]],\n"
+         "                       uint gl_BaseInstance [[base_instance]])\n"
+         "{\n"
+         "    const uint tri = gl_VertexIndex / 3u;\n"
+         "    const uint corner = gl_VertexIndex % 3u;\n"
+         "    const device main0_out* in = spvRectIn + (gl_InstanceIndex - gl_BaseInstance) * spvRectParams[0];\n"
+         "    uint3 slot = uint3(0u, 1u, 2u) + tri * 3u;\n"
+         "    if (spvRectParams[1] == 0u) {\n"
+         "        slot = uint3(spvRectSlots[slot.x], spvRectSlots[slot.y], spvRectSlots[slot.z]);\n"
+         "    }\n"
+         "    const main0_out v[3] = {in[slot.x], in[slot.y], in[slot.z]};\n"
+         "    // GCN's I and J are the weights of the triangle's vertices 1 and 2\n"
+         "    const float2 ij = float2(corner == 1u ? 1.0 : 0.0, corner == 2u ? 1.0 : 0.0);\n"
+         "    spvTriOut out = {};\n";
+    s += body;
+    s += "    return out;\n}\n";
+    return s;
+}
+
 char* Dup(const std::string& s) {
     char* r = static_cast<char*>(std::malloc(s.size() + 1));
     std::memcpy(r, s.c_str(), s.size() + 1);
@@ -192,8 +278,12 @@ void SetErr(char* err, size_t err_size, const std::string& msg) {
 
 } // namespace
 
-GCN_API gcn_status gcn_shader_rectlist_msl(const gcn_shader* vs, const gcn_msl_options* opt,
-                                           gcn_rectlist_msl* out, char* err, size_t err_size) {
+namespace {
+
+// The capture variant of vs and its expansion vertex shader: RectList (pv_mask, bary_mask unused)
+// or triangles with per-vertex parameters.
+gcn_status ExpansionMsl(const gcn_shader* vs, const gcn_msl_options* opt, bool triangles, uint64_t pv_mask,
+                        uint32_t bary_mask, gcn_rectlist_msl* out, char* err, size_t err_size) {
     if (!vs || !out) {
         SetErr(err, err_size, "invalid arguments");
         return GCN_ERR_INVALID_ARG;
@@ -247,11 +337,25 @@ GCN_API gcn_status gcn_shader_rectlist_msl(const gcn_shader* vs, const gcn_msl_o
         return GCN_ERR_MSL;
     }
     out->capture_msl = Dup(capture);
-    out->expand_msl = Dup(ExpandMsl(body, members, *pos, stride));
+    out->expand_msl = Dup(triangles ? TriangleMsl(members, stride, pv_mask, bary_mask)
+                                    : ExpandMsl(body, members, *pos, stride));
     out->vertex_stride = stride;
     out->capture_buffer = slots.output_buffer;
     out->params_buffer = slots.params_buffer;
     return GCN_OK;
+}
+
+} // namespace
+
+GCN_API gcn_status gcn_shader_rectlist_msl(const gcn_shader* vs, const gcn_msl_options* opt,
+                                           gcn_rectlist_msl* out, char* err, size_t err_size) {
+    return ExpansionMsl(vs, opt, false, 0, 0, out, err, err_size);
+}
+
+GCN_API gcn_status gcn_shader_vertex_params_msl(const gcn_shader* vs, const gcn_msl_options* opt,
+                                                uint64_t vertex_param_locations, uint32_t barycentric_inputs,
+                                                gcn_rectlist_msl* out, char* err, size_t err_size) {
+    return ExpansionMsl(vs, opt, true, vertex_param_locations, barycentric_inputs, out, err, err_size);
 }
 
 GCN_API void gcn_rectlist_msl_free(gcn_rectlist_msl* m) {

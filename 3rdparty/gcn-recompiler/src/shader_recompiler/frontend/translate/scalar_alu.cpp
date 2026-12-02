@@ -105,7 +105,7 @@ void Translator::EmitScalarAlu(const GcnInst& inst) {
         case Opcode::S_NOT_B64:
             return S_NOT_B64(inst);
         case Opcode::S_WQM_B64:
-            break;
+            return S_WQM_B64(inst);
         case Opcode::S_BREV_B32:
             return S_BREV_B32(inst);
         case Opcode::S_BCNT1_I32_B32:
@@ -556,6 +556,26 @@ void Translator::S_MOV_B64(const GcnInst& inst) {
 void Translator::S_NOT_B64(const GcnInst& inst) {
     const IR::U64 src0{GetSrc64(inst.src[0])};
     const IR::U64 result = ir.BitwiseNot(src0);
+    ir.SetScc(ir.InverseBallot(result));
+    SetDst64(inst.dst[0], result);
+}
+
+IR::U64 Translator::WholeQuadMask(const IR::U64& mask) {
+    // bit 4k of `any` gathers bits 4k..4k+3, then it is copied back to the quad's four bits
+    IR::U64 any{ir.BitwiseOr(mask, ir.ShiftRightLogical(mask, ir.Imm32(1)))};
+    any = IR::U64{ir.BitwiseOr(any, ir.ShiftRightLogical(any, ir.Imm32(2)))};
+    const IR::U64 lead{ir.BitwiseAnd(any, ir.Imm64(u64{0x1111111111111111ULL}))};
+    const IR::U64 pair{ir.BitwiseOr(lead, ir.ShiftLeftLogical(lead, ir.Imm32(1)))};
+    return IR::U64{ir.BitwiseOr(pair, ir.ShiftLeftLogical(pair, ir.Imm32(2)))};
+}
+
+void Translator::S_WQM_B64(const GcnInst& inst) {
+    // WQM of EXEC itself changes nothing a translated lane can see: a lane outside EXEC does not
+    // run the translated code, and Metal runs the helper lanes of a fragment quad on its own.
+    if (inst.dst[0].field == OperandField::ExecLo && inst.src[0].field == OperandField::ExecLo) {
+        return;
+    }
+    const IR::U64 result = WholeQuadMask(GetSrc64(inst.src[0]));
     ir.SetScc(ir.InverseBallot(result));
     SetDst64(inst.dst[0], result);
 }

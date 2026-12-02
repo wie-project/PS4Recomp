@@ -253,6 +253,40 @@ static void TakeStageInRegionFromBuffer(std::string& msl) {
 // drops the [[ patch(...) ]] attribute and replaces the [[position_in_patch]] / [[patch_id]] entry
 // point arguments with the domain point at GCN_TESS_DOMAIN_BUFFER_SLOT that [[vertex_id]] selects,
 // read into locals of the same names at the top of the entry point.
+// Keeps every ballot where SPIR-V placed it, over exactly the lanes running it.
+// The translation reads EXEC as a ballot of a value that is true in every lane running the code
+// (a loop condition inside its loop, true after the loop's exit test). The Metal compiler treats
+// such a ballot as loop invariant and computes it before the loop, where the lanes that leave the
+// loop early still take part: a waterfall loop (s_ff1 of EXEC + v_readlane) keeps picking such a
+// lane, reads its value as 0 and never ends (The Order: 1886 lighting shaders hung the GPU).
+// - fragment shaders: the ballot is split into the helper lanes and the others. Whether a lane
+//   is a helper can change at a discard, so the compiler keeps both ballots in place, and their
+//   union holds the helper lanes, which GCN's whole quad mode runs in EXEC too. (A volatile copy
+//   of the value does not work here: helper lanes' stores are dropped, so they read it as false,
+//   are missing from the mask and spin in the waterfall loop until the loop budget ends it.)
+// - other stages have no helper lanes: the ballot reads a volatile copy of the value, which the
+//   compiler cannot read before the loop.
+static void KeepBallotsInPlace(std::string& msl, bool fragment) {
+    const std::string head = "inline uint4 spvSubgroupBallot(bool value)";
+    const size_t fn = msl.find(head);
+    if (fn == std::string::npos) {
+        return;
+    }
+    const std::string vote = "simd_vote vote = simd_ballot(value);";
+    const size_t at = msl.find(vote, fn);
+    const size_t end = msl.find("\n}\n", fn);
+    if (at == std::string::npos || end == std::string::npos || at > end) {
+        throw spirv_cross::CompilerError("unexpected spvSubgroupBallot helper");
+    }
+    msl.replace(at, vote.size(),
+                fragment ? "bool spvHelper = simd_is_helper_thread();\n"
+                           "    simd_vote vote = simd_vote(\n"
+                           "        (simd_vote::vote_t)simd_ballot(value && !spvHelper) |\n"
+                           "        (simd_vote::vote_t)simd_ballot(value && spvHelper));"
+                         : "volatile bool spvBallotValue = value;\n"
+                           "    simd_vote vote = simd_ballot(spvBallotValue);");
+}
+
 static bool MakeTessEvalPull(const std::string& patch_msl, std::string& out, std::string& err) {
     out = patch_msl;
     const size_t attr = out.find("[[ patch(");
@@ -497,6 +531,7 @@ bool ConvertOnce(const std::vector<uint32_t>& spirv, const gcn_msl_options& opt,
         msl.add_msl_resource_binding(ab);
     }
     out = msl.compile();
+    KeepBallotsInPlace(out, msl.get_execution_model() == spv::ExecutionModelFragment);
     if (role == StageRole::TessVertex) {
         TakeStageInRegionFromBuffer(out);
     }

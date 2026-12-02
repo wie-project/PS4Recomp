@@ -195,6 +195,12 @@ inline bool IsCreatableImage(const AmdGpu::Image& image) {
 
 // PS4Recomp: no table (ImageResource::table)
 constexpr u8 NoImageTable = 0xFF;
+// PS4Recomp: not a variant of a T# slot (ImageResource::variant)
+constexpr u8 NoImageVariant = 0xFF;
+// PS4Recomp: the most image bindings a T# slot gets (one per class of its image specializations,
+// ImageVariantClass), and the most specializations (ImageVariantKey) it tells apart
+constexpr u32 MaxImageVariants = 16;
+constexpr u32 MaxImageVariantKeys = 64;
 
 // PS4Recomp: the host's test whether a guest address is mapped (gcn_set_image_address_check).
 // A table entry whose T# starts at an unmapped address holds no T# a draw could read (the GPU
@@ -225,6 +231,13 @@ struct ImageResource {
     // program copies from a table the shader indexes at run time; NoImageTable otherwise
     u8 table = NoImageTable;
     u8 table_entry{};
+    // PS4Recomp: variant `variant` of the T# at flatbuf dword `variant_src` (a slot whose T# type
+    // changes between draws: LowerImageVariants). Its own flatbuf dwords hold that T# when its
+    // specialization is one of this variant's class (SrtOp::SelectImageVariant), else 0
+    // (unbound); variant_subkeys: those specializations (bit ImageVariantSubkey of each key).
+    u8 variant = NoImageVariant;
+    SharpLocation variant_src{};
+    u16 variant_subkeys{};
 
     constexpr AmdGpu::Image GetSharp(const auto& info) const {
         AmdGpu::Image image{};

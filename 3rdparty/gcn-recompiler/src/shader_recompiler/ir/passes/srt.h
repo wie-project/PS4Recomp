@@ -87,7 +87,29 @@ enum class SrtOp : u32 {
     // a, b, dst: the union of two index scans (CollectIndices' layout at flat[a] and flat[b]): the
     // indices of a, then those of b that a does not have. flat[dst] = ~0u if either scan is.
     MergeIndices,
+    // PS4Recomp: src, flags, sel, n, then n times (key, dst): the specializations of a T# slot
+    // whose specialization changes between draws (LowerImageVariants); keys of one class
+    // (ImageVariantClass) share their dst. The T# at flat[src..] is read as the image
+    // instructions read it (flags: SrtImageFlags). Every dst's dwords become 0 (unbound); then if
+    // the T# is valid and its ImageVariantKey is key v: flat[dst_v..] = its dwords and
+    // flat[sel] = v. A valid T# of none of the keys goes to the dst of a key of its class, else
+    // to that of the first key other than the FMask one (which has no image binding): the specialization there then differs from the shader's (ImageSpecialization::
+    // variant_miss, or another class), so the draw does not fit; flat[sel] = ~0u. An invalid T#
+    // leaves every dst 0 and flat[sel] = ~0u (reads 0).
+    SelectImageVariant,
+    // PS4Recomp: value ops (pop b, pop a): push 1 if a < b as unsigned / signed numbers, else 0
+    ULt,
+    SLt,
+    // PS4Recomp: dst, count, (pop guard): if guard is 0, flat[dst .. dst + count - 1] = 0. A T#
+    // slot that only instructions under a condition of flatbuf values read, cleared when the
+    // condition is false for the draw (GuardImageSlots): the hardware never reads it then.
+    ClearUnless,
 };
+
+// SelectImageVariant flags: how the image instructions read the T#.
+constexpr u32 SrtImageFlags(bool is_depth, bool is_array, bool is_r128, u32 post_op) {
+    return u32(is_depth) | u32(is_array) << 1 | u32(is_r128) << 2 | post_op << 3;
+}
 
 // CopyIndexedDwords[Masked] `idx` flag: an entry after the first. The index scans put index 0 first
 // and only there, so an index of 0 in such an entry is an unused one: flat[cmp] = ~0u, an offset no
@@ -163,6 +185,13 @@ inline bool SrtRead(SrtReadFn read, void* ctx, u64 addr, void* dst, u64 size) {
 // CopyIndexedDwords) inside its buffer's size.
 void ForEachSrtTableRead(std::span<const u32> program, const u32* flat,
                          const std::function<void(u64, u64)>& fn);
+
+// PS4Recomp: unbinds the T# slots with image variants (SrtOp::SelectImageVariant) whose valid T#
+// no variant took (flat[sel] == ~0u, the T# copied to a variant's dst so that the draw does not
+// fit): their dsts become 0, so the shader reads 0 there, as from an unbound image. Returns the
+// number of such slots. For a draw that runs on a permutation lacking that specialization while
+// the one with it compiles (gcn_shader_fit_unbinding_variant_misses).
+u32 UnbindImageVariantMisses(std::span<const u32> program, u32* flat);
 
 // Runs the walker. flat_dst must hold flattened_bufsize_dw dwords with the user data
 // already copied to the first NUM_USER_DATA_REGS dwords. Returns false if any read failed.

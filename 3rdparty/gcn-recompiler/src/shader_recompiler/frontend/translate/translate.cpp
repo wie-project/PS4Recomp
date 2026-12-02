@@ -172,7 +172,8 @@ void Translator::EmitPrologue(IR::Block* first_block) {
         dst_vreg =
             IterateBarycentrics(runtime_info, [this](u32 vreg, IR::Attribute attrib, u32 comp) {
                 if (profile.supports_amd_shader_explicit_vertex_parameter ||
-                    profile.supports_fragment_shader_barycentric) {
+                    profile.supports_fragment_shader_barycentric ||
+                    profile.supports_expanded_vertex_params) {
                     ir.SetVectorReg(IR::VectorReg(vreg), ir.GetAttribute(attrib, comp));
                 }
             });
@@ -1381,8 +1382,51 @@ void Translator::LogMissingOpcode(const GcnInst& inst) {
     info.translation_failed = true;
 }
 
+namespace {
+// A uniform "skip if no lane is left" branch into whole quad mode, as fragment shaders end an
+// alpha test:
+//     s_andn2_b64 s[n:n+1], s[n:n+1], vcc   ; SCC = (s[n:n+1] != 0)
+//     s_cbranch_scc0 end
+//     s_wqm_b64 exec, s[n:n+1]              ; first instruction of the fall-through block
+// On GCN no lane takes the branch while one lane is left, and the lanes that run on are all
+// lanes of the quads with a live lane: a killed lane next to a live one runs the block as a
+// helper (its loops, ballots and the derivatives of its neighbours included). The translation
+// branches per lane, so such a lane must fall through exactly when its quad has a bit set, not
+// when its own bit is set. Returns the S_WQM_B64 when the block ends this way.
+const GcnInst* WqmExecBranch(IR::Condition cond, std::span<const GcnInst> inst_list,
+                             const GcnInst* fall_through) {
+    if (cond != IR::Condition::Scc0 || !fall_through || inst_list.size() < 2) {
+        return nullptr;
+    }
+    const GcnInst& wqm = *fall_through;
+    if (wqm.opcode != Opcode::S_WQM_B64 || wqm.dst[0].field != OperandField::ExecLo ||
+        wqm.src[0].field != OperandField::ScalarGPR) {
+        return nullptr;
+    }
+    // the instruction that set SCC from the mask, right before the branch
+    const GcnInst& def = inst_list[inst_list.size() - 2];
+    switch (def.opcode) {
+    case Opcode::S_AND_B64:
+    case Opcode::S_ANDN2_B64:
+    case Opcode::S_OR_B64:
+    case Opcode::S_ORN2_B64:
+    case Opcode::S_XOR_B64:
+    case Opcode::S_NAND_B64:
+    case Opcode::S_NOR_B64:
+    case Opcode::S_XNOR_B64:
+        break;
+    default:
+        return nullptr;
+    }
+    if (def.dst[0].field != OperandField::ScalarGPR || def.dst[0].code != wqm.src[0].code) {
+        return nullptr;
+    }
+    return &wqm;
+}
+} // namespace
+
 void Translator::Translate(IR::Block* block, u32 start_pc, IR::Condition cond,
-                           std::span<const GcnInst> inst_list) {
+                           std::span<const GcnInst> inst_list, const GcnInst* fall_through) {
     if (inst_list.empty()) {
         return;
     }
@@ -1401,7 +1445,11 @@ void Translator::Translate(IR::Block* block, u32 start_pc, IR::Condition cond,
 
         TranslateInstruction(inst);
     }
-    if (cond != IR::Condition::True && cond != IR::Condition::False) {
+    if (const GcnInst* wqm = WqmExecBranch(cond, inst_list, fall_through)) {
+        // taken (Scc0) by the lanes of the quads without a live lane
+        const IR::U1 runs_on{ir.InverseBallot(WholeQuadMask(GetSrc64(wqm->src[0])))};
+        block->branch_cond = ir.ConditionRef(ir.LogicalNot(runs_on));
+    } else if (cond != IR::Condition::True && cond != IR::Condition::False) {
         block->branch_cond = ir.ConditionRef(ir.Condition(cond));
     }
 }

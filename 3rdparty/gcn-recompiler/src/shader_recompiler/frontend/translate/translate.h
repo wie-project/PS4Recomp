@@ -65,8 +65,10 @@ class Translator {
 public:
     explicit Translator(Info& info, const RuntimeInfo& runtime_info, const Profile& profile);
 
+    // fall_through: the first instruction of the block a conditional branch falls through to
+    // (nullptr if none); see WqmExecBranch in translate.cpp.
     void Translate(IR::Block* block, u32 pc, IR::Condition cond,
-                   std::span<const GcnInst> inst_list);
+                   std::span<const GcnInst> inst_list, const GcnInst* fall_through = nullptr);
     void TranslateInstruction(const GcnInst& inst);
 
     // Instruction categories
@@ -126,6 +128,7 @@ public:
     void S_MOV(const GcnInst& inst);
     void S_MOV_B64(const GcnInst& inst);
     void S_NOT_B64(const GcnInst& inst);
+    void S_WQM_B64(const GcnInst& inst);
     void S_BREV_B32(const GcnInst& inst);
     void S_BCNT1_I32_B32(const GcnInst& inst);
     void S_BCNT1_I32_B64(const GcnInst& inst);
@@ -373,6 +376,9 @@ public:
     void IMAGE_GET_LOD(const GcnInst& inst);
 
 private:
+    // The lanes of every quad (lanes 4k..4k+3) in which any lane of `mask` is set.
+    [[nodiscard]] IR::U64 WholeQuadMask(const IR::U64& mask);
+
     template <typename T = IR::U32>
     [[nodiscard]] T GetSrc(const InstOperand& operand);
     template <typename T = IR::U32, bool is_signed = false>

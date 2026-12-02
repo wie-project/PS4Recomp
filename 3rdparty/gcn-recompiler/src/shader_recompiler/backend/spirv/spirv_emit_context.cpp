@@ -316,6 +316,21 @@ void EmitContext::DefineBufferProperties() {
 }
 
 void EmitContext::DefineAmdPerVertexAttribs() {
+    if (profile.supports_expanded_vertex_params) {
+        // the three flat inputs of each per-vertex parameter (DefineInputs)
+        for (u32 i = 0; i < IR::NumParams; i++) {
+            auto& param = input_params[i];
+            if (!ValidId(vertex_param_inputs[i][0])) {
+                continue;
+            }
+            const Id type = F32[param.num_components];
+            for (u32 k = 0; k < 3; k++) {
+                param.id_array[k] = OpLoad(type, vertex_param_inputs[i][k]);
+            }
+            param.is_loaded = true;
+        }
+        return;
+    }
     if (!profile.supports_amd_shader_explicit_vertex_parameter) {
         return;
     }
@@ -421,6 +436,36 @@ void EmitContext::DefineInputs() {
             sample_mask_in = DefineVariable(TypeArray(U32[1], u32_one_value),
                                             spv::BuiltIn::SampleMask, spv::StorageClass::Input);
         }
+        if (profile.supports_expanded_vertex_params) {
+            // I and J of the expansion vertex shader: (0, 0), (1, 0), (0, 1) at the vertices,
+            // interpolated with the qualifier the GCN barycentrics asked for
+            static constexpr std::array<std::pair<IR::Attribute, BaryInput>, 7> kBary = {{
+                {IR::Attribute::BaryCoordSmooth, BaryInput::Smooth},
+                {IR::Attribute::BaryCoordPullModel, BaryInput::Smooth},
+                {IR::Attribute::BaryCoordSmoothCentroid, BaryInput::SmoothCentroid},
+                {IR::Attribute::BaryCoordSmoothSample, BaryInput::SmoothSample},
+                {IR::Attribute::BaryCoordNoPersp, BaryInput::NoPersp},
+                {IR::Attribute::BaryCoordNoPerspCentroid, BaryInput::NoPerspCentroid},
+                {IR::Attribute::BaryCoordNoPerspSample, BaryInput::NoPerspSample},
+            }};
+            for (const auto& [attr, q] : kBary) {
+                const u32 qi = static_cast<u32>(q);
+                if (!info.loads.GetAny(attr) || ValidId(bary_ij[qi])) {
+                    continue;
+                }
+                const Id id = Name(DefineInput(F32[2], BaryInputLocation + qi), fmt::format("fs_bary{}", qi));
+                if (q == BaryInput::NoPersp || q == BaryInput::NoPerspCentroid ||
+                    q == BaryInput::NoPerspSample) {
+                    Decorate(id, spv::Decoration::NoPerspective);
+                }
+                if (q == BaryInput::SmoothCentroid || q == BaryInput::NoPerspCentroid) {
+                    Decorate(id, spv::Decoration::Centroid);
+                } else if (q == BaryInput::SmoothSample || q == BaryInput::NoPerspSample) {
+                    Decorate(id, spv::Decoration::Sample);
+                }
+                bary_ij[qi] = id;
+            }
+        }
         if (info.loads.GetAny(IR::Attribute::BaryCoordSmooth)) {
             if (profile.supports_amd_shader_explicit_vertex_parameter) {
                 bary_coord_smooth = DefineVariable(F32[2], spv::BuiltIn::BaryCoordSmoothAMD,
@@ -498,8 +543,20 @@ void EmitContext::DefineInputs() {
             const u32 num_components = info.loads.NumComponents(param);
             const auto [primary, auxiliary] = info.fs_interpolation[i];
             const Id type = F32[num_components];
+            const auto bind_location = input.param_index + (has_clip_distance_inputs ? 1 : 0);
+            if (primary == Qualifier::PerVertex && profile.supports_expanded_vertex_params) {
+                // vertex k of the primitive at location bind_location + k * VertexParamStride
+                for (u32 k = 0; k < 3; k++) {
+                    const Id id = Name(DefineInput(type, bind_location + k * VertexParamStride),
+                                       fmt::format("fs_in_attr{}_v{}", i, k));
+                    Decorate(id, spv::Decoration::Flat);
+                    vertex_param_inputs[i][k] = id;
+                }
+                input_params[i] = GetAttributeInfo(AmdGpu::NumberFormat::Float, vertex_param_inputs[i][0],
+                                                   num_components, false, false, true);
+                continue;
+            }
             const Id attr_id = [&] {
-                const auto bind_location = input.param_index + (has_clip_distance_inputs ? 1 : 0);
                 if (primary == Qualifier::PerVertex &&
                     profile.supports_fragment_shader_barycentric) {
                     return Name(DefineInput(TypeArray(type, ConstU32(3U)), bind_location),
