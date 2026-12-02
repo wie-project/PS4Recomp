@@ -225,6 +225,8 @@ static int metal_screen_init_main(int width, int height, const char *title) {
         g_metalLayer.device = g_device;
         g_metalLayer.pixelFormat = MTLPixelFormatBGRA8Unorm;
         g_metalLayer.framebufferOnly = NO;
+        g_metalLayer.contentsGravity = kCAGravityResizeAspect;
+        g_metalLayer.backgroundColor = NSColor.blackColor.CGColor;
         // The frame holds sRGB values; the tag declares that, so macOS colour-matches the layer to
         // the panel (P3 on Mac displays). Untagged, the values go to the panel unmatched. The
         // on-screen effect is expected, not measured: window captures (screencapture) come out the
