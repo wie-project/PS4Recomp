@@ -24,21 +24,22 @@ A macOS Apple Silicon ahead-of-time (AOT) static recompiler that translates Play
 
 > PS4Recomp operates **exclusively on decrypted and extracted game folders** (`eboot.bin` and assets). For dumping/extracting PKG files on macOS using **[ps4-pkg-tools](https://github.com/xXJSONDeruloXx/ps4-pkg-tools)**
 
-| Title                                      | Title ID    | Engine / Type       | Status       | Notes                                                                                                                                 |
-| ------------------------------------------ | ----------- | ------------------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
-| **Yakuza 0**                               | `CUSA05070` | Kiwami Engine       | **Playable** | Starts, settings works, cutscenes and gameplay works in first mission                                                                 |
-| **Driveclub**                              | `CUSA00093` | Evolution Engine    | **Playable** | Cutscenes and gameplay works                                                                                                          |
-| **Gravity Rush Remastered**                | `CUSA01113` | SIE Japan Studio    | **Playable** | Boots, menus, cutscenes, gravity shift via DualSense gyro                                                                             |
-| **Uncharted: The Nathan Drake Collection** | `CUSA02343` | Naughty Dog Engine  | **Playable** | Tested in _Drake’s Fortune_ only: intro, cutscenes, gunplay, HUD and 2D overlays at 1080p; the other collection entries are untested. |
-| **The Last of Us Remastered**              | `CUSA00557` | Naughty Dog Engine  | **In-Game**  | Boots, renders 3D graphics and audio                                                                                                  |
-| **The Last Guardian**                      | `CUSA03627` | Ico Japan Studio    | **In-Game**  | Boots, renders 3D graphics                                                                                                            |
-| **Catherine: Full Body**                   | `CUSA14836` | Atlus Engine        | **In-Game**  | Starts. Has a graphic artifacts                                                                                                       |
-| **Bloodborne: Game of the Year Edition**   | `CUSA03173` | FromSoftware Engine | **In-Game**  | Starts, settings, cutscenes and character editor works. The gameplay starts. Has a graphic artifacts                                  |     |
-| **Hollow Knight: Silksong**                | `CUSA39420` | Unity 6             | **In-Game**  | 60 FPS on base M1                                                                                                                     |
-| **Hogwarts Legacy**                        | `CUSA12824` | Unreal Engine 4     | **In-Game**  | Starts. Has a graphic artifacts                                                                                                       |
-| **Wipeout Omega Collection**               | `CUSA07671` | Clever Beans / EPOS | **In-Game**  | Menus, sound and the first race. Other tracks untested                                                                                |
-| **inFamous First Light**               | `CUSA00575` | in-house 3D engine | **In-Game**  | Menus, sound and the first level. Other levels untested                                                                                |
-| **inFamous Second Son**               | `CUSA00004` | in-house 3D engine | **In-Game**  | Menus, sound and the first level. Other levels untested                                                                                |
+| Title | Title ID | Engine / Type | Status | Notes |
+| --- | --- | --- | --- | --- |
+| **Yakuza 0** | `CUSA05070` | Kiwami Engine | **Playable** | Starts, settings works, cutscenes and gameplay works in first mission |
+| **Driveclub** | `CUSA00093` | Evolution Engine | **Playable** | Cutscenes and gameplay works |
+| **Gravity Rush Remastered** | `CUSA01113` | SIE Japan Studio | **Playable** | Boots, menus, cutscenes, gravity shift via DualSense gyro |
+| **Uncharted: The Nathan Drake Collection** | `CUSA02343` | Naughty Dog Engine | **Playable** | Tested in _Drake’s Fortune_ only: intro, cutscenes, gunplay, HUD and 2D overlays at 1080p; the other collection entries are untested. |
+| **The Order: 1886** | `CUSA00785` | RAD Engine 4.0 | **Playable** | Menus, sound and the first level. Other levels untested |
+| **The Last of Us Remastered** | `CUSA00557` | Naughty Dog Engine | **In-Game** | Boots, renders 3D graphics and audio |
+| **The Last Guardian** | `CUSA03627` | Ico Japan Studio | **In-Game** | Boots, renders 3D graphics |
+| **Catherine: Full Body** | `CUSA14836` | Atlus Engine | **In-Game** | Starts. Has a graphic artifacts |
+| **Bloodborne: Game of the Year Edition** | `CUSA03173` | FromSoftware Engine | **In-Game** | Starts, settings, cutscenes and character editor works. The gameplay starts. Has a graphic artifacts |
+| **Hollow Knight: Silksong** | `CUSA39420` | Unity 6 | **In-Game** | 60 FPS on base M1 |
+| **Hogwarts Legacy** | `CUSA12824` | Unreal Engine 4 | **In-Game** | Starts. Has a graphic artifacts |
+| **Wipeout Omega Collection** | `CUSA07671` | Clever Beans / EPOS | **In-Game** | Menus, sound and the first race. Other tracks untested |
+| **inFamous First Light** | `CUSA00575` | in-house 3D engine | **In-Game** | Menus, sound and the first level. Other levels untested |
+| **inFamous Second Son** | `CUSA00004` | in-house 3D engine | **In-Game** | Menus, sound and the first level. Other levels untested |
 
 ---
 
