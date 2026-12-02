@@ -25,6 +25,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -247,6 +248,7 @@ void PrintTable(const gcn_shader* sh, const uint32_t ud[16], FakeMem& mem) {
 
 struct Result {
     int total = 0, compiled = 0, msl_ok = 0, metal_ok = 0;
+    int failed = 0; // checks beyond compiling failed (expected MSL text, cache round trip, ...)
 };
 
 // Persistent cache round trip: a deserialized shader (and a clone) must answer every query
@@ -330,8 +332,9 @@ std::string CheckRoundTrip(const gcn_shader* sh, const gcn_compile_desc& d, Fake
     return why;
 }
 
+// expect: text the MSL must contain (a translation detail the test is about).
 bool RunOne(const std::string& name, const gcn_compile_desc& desc, FakeMem& mem,
-            const Options& opt, Result& res) {
+            const Options& opt, Result& res, const std::vector<std::string>& expect = {}) {
     res.total++;
     char err[1024] = {};
     gcn_shader* sh = nullptr;
@@ -367,10 +370,19 @@ bool RunOne(const std::string& name, const gcn_compile_desc& desc, FakeMem& mem,
             }
         }
     }
+    for (const std::string& e : expect) {
+        if (!msl || !std::strstr(msl, e.c_str())) {
+            std::printf("  MSL lacks \"%s\"\n", e.c_str());
+            ok = false;
+        }
+    }
     const std::string cache_err = CheckRoundTrip(sh, d, mem);
     if (!cache_err.empty()) {
         std::printf("  cache round trip: %s\n", cache_err.c_str());
         ok = false;
+    }
+    if (!ok) {
+        res.failed++;
     }
     std::printf("[%s] %s: spirv=%zu words, msl=%s%s%s\n", ok ? "OK" : "FAIL", name.c_str(),
                 nwords, msl ? "yes" : "no", opt.metal ? (msl && merr.empty() ? ", metal=ok" : ", metal=FAIL") : "",
@@ -553,6 +565,328 @@ void SelfTest(const Options& opt, Result& res) {
         d.read_ctx = &mem;
         d.flags = flags;
         RunOne("selftest_ps_interp_sample", d, mem, opt, res);
+    }
+
+    // ---- Pixel shader: alpha kill into whole quad mode, as The Order: 1886 lights its pixels.
+    // A killed lane whose quad has a live lane must run on (as GCN's WQM helper), so the branch
+    // over the block tests the quad's bits (mask 0x1111... in the MSL), and the EXEC ballot is
+    // split into helper and other lanes (gcn_msl.cpp KeepBallotsInPlace).
+    {
+        FakeMem mem;
+        const uint64_t ps_addr = 0x380000;
+        //   s_mov_b64 s[2:3], exec
+        //   v_cmp_gt_f32 vcc, 0.5, v0
+        //   s_and_b64 vcc, vcc, exec
+        //   s_andn2_b64 s[2:3], s[2:3], vcc
+        //   s_cbranch_scc0 end
+        //   s_wqm_b64 exec, s[2:3]
+        //   s_mov_b64 exec, s[2:3]
+        //   exp mrt0, v0, v0, v0, v0 done vm
+        // end:
+        //   s_endpgm
+        const auto ps = WithFooter({0xBE82047E, 0x7C0800F0, 0x87EA7E6A, 0x8A826A02, 0xBF840004,
+                                    0xBEFE0A02, 0xBEFE0402, 0xF800180F, 0x00000000, 0xBF810000},
+                                   0x2468ACE013579BDFULL);
+        mem.Add32(ps_addr, ps);
+        gcn_runtime_info rt{};
+        rt.hw_stage = GCN_HW_PS;
+        rt.sw_stage = GCN_SW_FRAGMENT;
+        rt.num_allocated_vgprs = 4;
+        rt.num_user_data = 0;
+        rt.fs.en_flags = 0x2;   // PERSP_CENTER_ENA
+        rt.fs.addr_flags = 0x2;
+        rt.fs.num_samples = 1;
+        rt.fs.color_buffers[0] = {10 /*8_8_8_8*/, 0 /*unorm*/, 0, 9 /*ABGR_32*/, 0, {4, 5, 6, 7}};
+        gcn_compile_desc d{};
+        d.hw_stage = GCN_HW_PS;
+        d.sw_stage = GCN_SW_FRAGMENT;
+        d.code_addr = ps_addr;
+        d.runtime = &rt;
+        d.profile = &prof;
+        d.read_guest = FakeMem::Read;
+        d.read_ctx = &mem;
+        d.flags = flags;
+        RunOne("selftest_ps_alpha_kill_wqm", d, mem, opt, res,
+               {"1229782938247303441ul", "simd_ballot(value && spvHelper)"});
+    }
+
+    // ---- Pixel shader whose T# slot holds a 2D image in one draw and a cube in another (The
+    // Order: 1886's light slots): the second permutation, translated with the first as its pool,
+    // gets a variant per specialization (resource_patching_pass.cpp LowerImageVariants) and fits
+    // both draws and a draw without a T#, but not a 3D image (no variant has its type).
+    {
+        FakeMem mem;
+        const uint64_t ps_addr = 0x3C0000;
+        const auto ps = WithFooter({0xC8080000, 0xC8090001, 0xC80C0100, 0xC80D0101, 0xC8100200,
+                                    0xC8110201, 0xC8140300, 0xC8150301, 0xF0800F00, 0x00610602,
+                                    0xBF8C0000, 0xF800180F, 0x09080706, 0xBF810000},
+                                   0x1357924680ACE135ULL);
+        mem.Add32(ps_addr, ps);
+        gcn_runtime_info rt{};
+        rt.hw_stage = GCN_HW_PS;
+        rt.sw_stage = GCN_SW_FRAGMENT;
+        rt.num_allocated_vgprs = 12;
+        rt.num_user_data = 16;
+        rt.fs.en_flags = 0x2;
+        rt.fs.addr_flags = 0x2;
+        rt.fs.num_inputs = 1;
+        rt.fs.inputs[0].param_index = 0;
+        rt.fs.num_samples = 1;
+        rt.fs.color_buffers[0] = {10 /*8_8_8_8*/, 0 /*unorm*/, 0, 9 /*ABGR_32*/, 0, {4, 5, 6, 7}};
+        gcn_compile_desc d{};
+        d.hw_stage = GCN_HW_PS;
+        d.sw_stage = GCN_SW_FRAGMENT;
+        d.code_addr = ps_addr;
+        d.user_data[13] = 0x00FFF000;
+        d.user_data[14] = (1u << 20) | (1u << 22);
+        d.runtime = &rt;
+        d.profile = &prof;
+        d.read_guest = FakeMem::Read;
+        d.read_ctx = &mem;
+        d.flags = flags;
+        // 256x256 RGBA8 at 0x400000; dword 3 bits 28..31: the type (9 2D, 10 3D, 11 cube);
+        // dword 1 bits 20..25: the data format (10 8_8_8_8, 44 FMask8_S2_F1), 26..29 the number
+        // format (0 unorm, 9 sRGB)
+        const auto with_type = [&](uint32_t type, uint32_t data_format = 10, uint32_t num_format = 0) {
+            gcn_compile_desc x = d;
+            const uint32_t t[8] = {0x00004000, data_format << 20 | num_format << 26, 0x003FC0FF,
+                                   (type << 28) | 0x0FAC,
+                                   0x001FE000, 0,          0,          0};
+            std::memcpy(&x.user_data[4], type ? t : std::array<uint32_t, 8>{}.data(), 32);
+            return x;
+        };
+        const gcn_compile_desc d2d = with_type(9), dcube = with_type(11), d3d = with_type(10),
+                               dnone = with_type(0), dfmask = with_type(9, 44),
+                               dsrgb = with_type(9, 10, 9);
+        char err[1024] = {};
+        gcn_shader* first = nullptr;
+        if (gcn_compile(&d2d, &first, err, sizeof(err)) != GCN_OK) {
+            std::printf("[FAIL compile] selftest_ps_image_variants (2D draw): %s\n", err);
+            res.failed++;
+        } else {
+            gcn_compile_desc dv = dcube;
+            const gcn_shader* pool[1] = {first};
+            dv.pool = pool;
+            dv.pool_count = 1;
+            RunOne("selftest_ps_image_variants", dv, mem, opt, res,
+                   {"texture2d_array<float>", "texture2d<float>", "srt_flatbuf.data[16u] == 1u"});
+            gcn_shader* both = nullptr;
+            if (gcn_compile(&dv, &both, err, sizeof(err)) != GCN_OK) {
+                std::printf("[FAIL compile] selftest_ps_image_variants (cube draw): %s\n", err);
+                res.failed++;
+            } else {
+                const auto fits = [&](const gcn_shader* s, const gcn_compile_desc& x) {
+                    return gcn_shader_is_compatible(s, x.user_data, x.runtime, FakeMem::Read, &mem);
+                };
+                // The SRT program's choice (flatbuf dword 16, after the 16 user data dwords):
+                // variant 0 is the 2D one (the lower key), 1 the cube; a T# of no variant's type
+                // goes to variant 0 so that the draw does not fit, with no variant selected.
+                gcn_shader_info si;
+                gcn_shader_get_info(both, &si);
+                const auto selected = [&](const gcn_compile_desc& x, uint32_t& variant0_dw3) {
+                    std::vector<uint32_t> flat(si.flatbuf_size_dw);
+                    gcn_shader_build_flatbuf(both, x.user_data, FakeMem::Read, &mem, flat.data(),
+                                             flat.size());
+                    variant0_dw3 = flat.size() > 20 ? flat[20] : 0;
+                    return flat.size() > 16 ? flat[16] : 0xDEADu;
+                };
+                uint32_t dw3_2d = 0, dw3_cube = 0, dw3_none = 0, dw3_3d = 0;
+                const bool ok = !fits(first, dcube) && fits(both, d2d) && fits(both, dcube) &&
+                                fits(both, dnone) && !fits(both, d3d) &&
+                                selected(d2d, dw3_2d) == 0 && dw3_2d >> 28 == 9 &&
+                                selected(dcube, dw3_cube) == 1 && dw3_cube == 0 &&
+                                selected(dnone, dw3_none) == ~0u && dw3_none == 0 &&
+                                selected(d3d, dw3_3d) == ~0u && dw3_3d >> 28 == 10;
+                // A stale T# of BC2 data read as SnormNz (CUSA00785 aborted on it in the SRT
+                // program): an integer image (SnormNz reads as Sint), a class no variant has.
+                uint32_t dw3_bc2 = 0;
+                const gcn_compile_desc dbc2 = with_type(9, 36, 6);
+                const bool okbc2 = !fits(both, dbc2) && selected(dbc2, dw3_bc2) == ~0u && dw3_bc2 >> 28 == 9;
+                if (!okbc2) {
+                    std::printf("[FAIL] selftest_ps_image_variants: BC2 SnormNz fits %d, selects %u "
+                                "(expected 0, no variant)\n",
+                                fits(both, dbc2), selected(dbc2, dw3_bc2));
+                    res.failed++;
+                }
+                // Run on `both` with the slot unbound (gcn_shader_fit_unbinding_variant_misses): a
+                // 3D T# (no variant's class) and a 2D sRGB one (a sub-key not listed) fit with one
+                // slot unbound and both variant bindings (flatbuf dwords 17..32, after the choice
+                // at 16) zero; a 2D T# has no miss, so the call leaves it to
+                // gcn_shader_is_compatible (0).
+                const auto unbound_fit = [&](const gcn_compile_desc& x, bool& zeroed) {
+                    std::vector<uint32_t> flat(si.flatbuf_size_dw);
+                    gcn_shader_build_flatbuf(both, x.user_data, FakeMem::Read, &mem, flat.data(), flat.size());
+                    const uint32_t r = gcn_shader_fit_unbinding_variant_misses(
+                        both, x.user_data, flat.data(), flat.size(), x.runtime, FakeMem::Read, &mem);
+                    zeroed = flat.size() >= 33 && std::all_of(flat.begin() + 17, flat.begin() + 33,
+                                                              [](uint32_t w) { return w == 0; });
+                    return r;
+                };
+                bool z3d = false, zsrgb = false, z2d = false;
+                const uint32_t u3d = unbound_fit(d3d, z3d), usrgb = unbound_fit(dsrgb, zsrgb),
+                               u2d = unbound_fit(d2d, z2d);
+                if (u3d != 1 || !z3d || usrgb != 1 || !zsrgb || u2d != 0) {
+                    std::printf("[FAIL] selftest_ps_image_variants: unbound fit 3D %u (zeroed %d), sRGB %u "
+                                "(zeroed %d), 2D %u (expected 1 1 1 1 0)\n",
+                                u3d, z3d, usrgb, zsrgb, u2d);
+                    res.failed++;
+                }
+                if (!ok) {
+                    std::printf("[FAIL] selftest_ps_image_variants: 2D-only fits cube %d; variants "
+                                "fit 2D %d, cube %d, none %d, 3D %d (expected 0; 1, 1, 1, 0)\n",
+                                fits(first, dcube), fits(both, d2d), fits(both, dcube),
+                                fits(both, dnone), fits(both, d3d));
+                    res.failed++;
+                }
+                // A 2D sRGB image: a key of the 2D class (one image binding, the conversion a
+                // run-time choice), not listed in `both` (ImageSpecialization::variant_miss). Then an
+                // FMask surface: the FMask path's constant, a key of its own without a texture. Keys
+                // in order: 2D 0x9, cube 0xb, 2D sRGB 0x29, FMask 0x80.
+                const auto compile_with = [&](const gcn_compile_desc& x, std::vector<const gcn_shader*> pool_list,
+                                              const char* what) -> gcn_shader* {
+                    gcn_compile_desc y = x;
+                    y.pool = pool_list.data();
+                    y.pool_count = static_cast<uint32_t>(pool_list.size());
+                    gcn_shader* out = nullptr;
+                    if (gcn_compile(&y, &out, err, sizeof(err)) != GCN_OK) {
+                        std::printf("[FAIL compile] selftest_ps_image_variants (%s draw): %s\n", what, err);
+                        res.failed++;
+                        return nullptr;
+                    }
+                    return out;
+                };
+                const auto selected_in = [&](const gcn_shader* sh, const gcn_compile_desc& x) {
+                    gcn_shader_info xi;
+                    gcn_shader_get_info(sh, &xi);
+                    std::vector<uint32_t> flat(xi.flatbuf_size_dw);
+                    gcn_shader_build_flatbuf(sh, x.user_data, FakeMem::Read, &mem, flat.data(), flat.size());
+                    return flat.size() > 16 ? flat[16] : 0xDEADu;
+                };
+                const auto images_of = [](const gcn_shader* sh) {
+                    gcn_shader_info xi;
+                    gcn_shader_get_info(sh, &xi);
+                    return xi.num_images;
+                };
+                if (gcn_shader* withs = compile_with(dsrgb, {first, both}, "sRGB")) {
+                    if (gcn_shader* withf = compile_with(dfmask, {first, both, withs}, "FMask")) {
+                        const bool okf =
+                            !fits(both, dsrgb) && fits(withs, dsrgb) && fits(withs, d2d) &&
+                            fits(withs, dcube) && images_of(withs) == 2 && !fits(withs, dfmask) &&
+                            fits(withf, dfmask) && fits(withf, dsrgb) && fits(withf, d2d) &&
+                            fits(withf, dcube) && images_of(withf) == 2 && selected_in(withf, d2d) == 0 &&
+                            selected_in(withf, dcube) == 1 && selected_in(withf, dsrgb) == 2 &&
+                            selected_in(withf, dfmask) == 3;
+                        if (!okf) {
+                            std::printf("[FAIL] selftest_ps_image_variants (sRGB, FMask): fits: variants "
+                                        "sRGB %d; with sRGB sRGB %d 2D %d cube %d FMask %d; with FMask "
+                                        "FMask %d sRGB %d 2D %d cube %d; images %u %u; selected 2D %u "
+                                        "cube %u sRGB %u FMask %u (expected 0; 1 1 1 0; 1 1 1 1; 2 2; "
+                                        "0 1 2 3)\n",
+                                        fits(both, dsrgb), fits(withs, dsrgb), fits(withs, d2d),
+                                        fits(withs, dcube), fits(withs, dfmask), fits(withf, dfmask),
+                                        fits(withf, dsrgb), fits(withf, d2d), fits(withf, dcube),
+                                        images_of(withs), images_of(withf), selected_in(withf, d2d),
+                                        selected_in(withf, dcube), selected_in(withf, dsrgb),
+                                        selected_in(withf, dfmask));
+                            res.failed++;
+                        }
+                        gcn_shader_destroy(withf);
+                    }
+                    gcn_shader_destroy(withs);
+                }
+                gcn_shader_destroy(both);
+            }
+            gcn_shader_destroy(first);
+        }
+    }
+
+    // ---- Pixel shader sampling only if user data s0 != 0, as The Order: 1886 reads a light's T#s
+    // only if the light is on: the SRT program clears the T# slot when s0 is 0
+    // (resource_patching_pass.cpp GuardImageSlots), so the stale T# a draw leaves there (here a
+    // cube) neither fits nor breaks a permutation.
+    {
+        FakeMem mem;
+        const uint64_t ps_addr = 0x3E0000;
+        //   v_interp_p1/p2_f32 v2..v5 <- attr0.xyzw
+        //   s_cmp_eq_u32 s0, 0
+        //   s_cbranch_scc1 end
+        //   image_sample v[2:5], v[2:3], s[4:11], s[12:15] dmask:0xf
+        //   s_waitcnt 0
+        // end:
+        //   exp mrt0, v2, v3, v4, v5 done vm
+        //   s_endpgm
+        const auto ps = WithFooter({0xC8080000, 0xC8090001, 0xC80C0100, 0xC80D0101, 0xC8100200,
+                                    0xC8110201, 0xC8140300, 0xC8150301, 0xBF068000, 0xBF850003,
+                                    0xF0800F00, 0x00610202, 0xBF8C0000, 0xF800180F, 0x05040302,
+                                    0xBF810000},
+                                   0x0F1E2D3C4B5A6978ULL);
+        mem.Add32(ps_addr, ps);
+        gcn_runtime_info rt{};
+        rt.hw_stage = GCN_HW_PS;
+        rt.sw_stage = GCN_SW_FRAGMENT;
+        rt.num_allocated_vgprs = 8;
+        rt.num_user_data = 16;
+        rt.fs.en_flags = 0x2;
+        rt.fs.addr_flags = 0x2;
+        rt.fs.num_inputs = 1;
+        rt.fs.inputs[0].param_index = 0;
+        rt.fs.num_samples = 1;
+        rt.fs.color_buffers[0] = {10 /*8_8_8_8*/, 0 /*unorm*/, 0, 9 /*ABGR_32*/, 0, {4, 5, 6, 7}};
+        gcn_compile_desc d{};
+        d.hw_stage = GCN_HW_PS;
+        d.sw_stage = GCN_SW_FRAGMENT;
+        d.code_addr = ps_addr;
+        d.user_data[13] = 0x00FFF000;
+        d.user_data[14] = (1u << 20) | (1u << 22);
+        d.runtime = &rt;
+        d.profile = &prof;
+        d.read_guest = FakeMem::Read;
+        d.read_ctx = &mem;
+        d.flags = flags;
+        const auto draw = [&](uint32_t on, uint32_t type) {
+            gcn_compile_desc x = d;
+            const uint32_t t[8] = {0x00004000, 10u << 20, 0x003FC0FF, (type << 28) | 0x0FAC,
+                                   0x001FE000, 0,         0,          0};
+            x.user_data[0] = on;
+            std::memcpy(&x.user_data[4], t, 32);
+            return x;
+        };
+        const gcn_compile_desc on2d = draw(1, 9), oncube = draw(1, 11), off2d = draw(0, 9),
+                               offcube = draw(0, 11);
+        RunOne("selftest_ps_guarded_slot", off2d, mem, opt, res);
+        char err[1024] = {};
+        gcn_shader* off = nullptr;
+        if (gcn_compile(&off2d, &off, err, sizeof(err)) != GCN_OK) {
+            std::printf("[FAIL compile] selftest_ps_guarded_slot: %s\n", err);
+            res.failed++;
+        } else {
+            const auto fits = [&](const gcn_compile_desc& x) {
+                return gcn_shader_is_compatible(off, x.user_data, x.runtime, FakeMem::Read, &mem);
+            };
+            // the T# dwords (flatbuf 4..11) after the SRT program: cleared only for an off draw
+            const auto slot_of = [&](const gcn_compile_desc& x) {
+                gcn_shader_info si;
+                gcn_shader_get_info(off, &si);
+                std::vector<uint32_t> flat(si.flatbuf_size_dw);
+                gcn_shader_build_flatbuf(off, x.user_data, FakeMem::Read, &mem, flat.data(),
+                                         flat.size());
+                return flat.size() >= 12 ? std::vector<uint32_t>(flat.begin() + 4, flat.begin() + 12)
+                                         : std::vector<uint32_t>{};
+            };
+            const std::vector<uint32_t> zero(8, 0u);
+            const auto on_slot = slot_of(on2d);
+            const bool ok = fits(offcube) && !fits(oncube) && slot_of(off2d) == zero &&
+                            slot_of(offcube) == zero && on_slot.size() == 8 &&
+                            on_slot[3] >> 28 == 9;
+            if (!ok) {
+                std::printf("[FAIL] selftest_ps_guarded_slot: off fits off cube %d, on cube %d; "
+                            "slot cleared off 2D %d, off cube %d; on 2D type %u (expected 1 0 1 1 9)\n",
+                            fits(offcube), fits(oncube), slot_of(off2d) == zero,
+                            slot_of(offcube) == zero, on_slot.size() == 8 ? on_slot[3] >> 28 : 0u);
+                res.failed++;
+            }
+            gcn_shader_destroy(off);
+        }
     }
 
     // ---- Compute shader: buffer[v0] = v0 with V# in user data s[0:3].
@@ -779,7 +1113,7 @@ int main(int argc, char** argv) {
                 "Metal\n",
                 res.total, res.compiled, res.msl_ok, res.metal_ok);
     return (res.compiled == res.total && res.msl_ok == res.total &&
-            (!opt.metal || res.metal_ok == res.total))
+            (!opt.metal || res.metal_ok == res.total) && res.failed == 0)
                ? 0
                : 1;
 }

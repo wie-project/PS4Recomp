@@ -136,7 +136,26 @@ typedef struct gcn_profile {
     bool needs_sampler_lod_bias;                      /* false; true when the Metal sampler state
                                                          ignores lodBias: sample instructions add
                                                          the S# LOD_BIAS (and specialize on it) */
+    bool supports_expanded_vertex_params;             /* false; true: a PS reads the vertices of a
+                                                         parameter (v_interp_mov P0/P10/P20) and the
+                                                         I/J barycentric VGPRs from plain inputs that
+                                                         gcn_shader_vertex_params_msl's vertex shader
+                                                         writes (see GCN_VERTEX_PARAM_STRIDE) */
 } gcn_profile;
+
+/* supports_expanded_vertex_params: vertex k (0..2) of the primitive's per-vertex parameter at
+ * location L is the flat fragment input [[user(locn{L + k * GCN_VERTEX_PARAM_STRIDE})]]; the I and J
+ * barycentrics with qualifier q (GCN_BARY_*) are the float2 input at GCN_BARY_INPUT_LOCATION + q.
+ * gcn_shader_info.vertex_param_locations / barycentric_inputs list what a PS reads. */
+enum {
+    GCN_VERTEX_PARAM_STRIDE = 40,
+    GCN_BARY_INPUT_LOCATION = 120,
+};
+enum {
+    GCN_BARY_SMOOTH = 0, GCN_BARY_SMOOTH_CENTROID, GCN_BARY_SMOOTH_SAMPLE,
+    GCN_BARY_NOPERSP, GCN_BARY_NOPERSP_CENTROID, GCN_BARY_NOPERSP_SAMPLE,
+    GCN_BARY_COUNT
+};
 
 GCN_API void gcn_profile_default_metal(gcn_profile* out);
 
@@ -309,8 +328,10 @@ typedef struct gcn_compile_desc {
     /* The permutations of the program that exist already (may be NULL). The T# tables of the new
      * one get room for the entries any of them has, as far as the stage's image slots allow, and
      * a grown table some headroom: draws whose tables grow and shrink independently then share a
-     * few permutations instead of one per combination. The choice of entries never depends on
-     * them for a program without T# tables. */
+     * few permutations instead of one per combination. T# slots whose specialization differs
+     * between the permutations (and this draw) get a variant per specialization class they have
+     * seen, chosen by the T# at run time (image variants). Without tables or such slots the
+     * shader does not depend on them. */
     const gcn_shader* const* pool;
     uint32_t pool_count;
 } gcn_compile_desc;
@@ -404,6 +425,11 @@ typedef struct gcn_shader_info {
      *                                user SGPRs[tess_consts_ptr_base..+3] */
     int32_t tess_consts_dword_offset;
     uint32_t tess_consts_ptr_base;
+    /* PS with supports_expanded_vertex_params: bit L = the parameter at input location L is read
+     * per vertex; bit q (GCN_BARY_*) = the I/J barycentrics with that qualifier are read. Either
+     * nonzero: the draw needs gcn_shader_vertex_params_msl's vertex shader. */
+    uint64_t vertex_param_locations;
+    uint32_t barycentric_inputs;
 } gcn_shader_info;
 
 typedef gcn_shader GcnShader;
@@ -681,6 +707,18 @@ GCN_API int gcn_shader_find_compatible(const gcn_shader* const* list, uint32_t c
                                        const uint32_t user_data[16], const gcn_runtime_info* runtime,
                                        gcn_read_guest_fn read, void* ctx);
 
+/* PS4Recomp: whether `s` fits a draw once its T# slots with image variants whose (valid) T# no
+ * variant takes are unbound. `flatbuf` holds the draw's flattened user data built for `s`
+ * (gcn_shader_build_flatbuf); those slots' variant bindings are zeroed in it, so bound from it the
+ * shader reads 0 there, as from an unbound image. Returns the number of such slots if `s` fits then,
+ * else 0 (also when there are none: gcn_shader_is_compatible decides then; the flatbuf may have
+ * slots zeroed either way). A renderer runs a draw on such a permutation while the one translated
+ * for the draw still compiles, accepting zeros where the draw's own T# would be read. */
+GCN_API uint32_t gcn_shader_fit_unbinding_variant_misses(const gcn_shader* s, const uint32_t user_data[16],
+                                                         uint32_t* flatbuf, size_t flatbuf_dw,
+                                                         const gcn_runtime_info* runtime,
+                                                         gcn_read_guest_fn read, void* ctx);
+
 /* Same as gcn_shader_find_compatible() with the draw's flattened user data already built by
  * gcn_shader_build_flatbuf() for list[0], so the pointer chains are walked once per draw for both
  * the check and the binding. The flattened data is only valid for permutations with list[0]'s SRT
@@ -855,6 +893,19 @@ typedef struct gcn_rectlist_msl {
 GCN_API gcn_status gcn_shader_rectlist_msl(const gcn_shader* vs, const gcn_msl_options* opt,
                                            gcn_rectlist_msl* out, char* err, size_t err_size);
 GCN_API void gcn_rectlist_msl_free(gcn_rectlist_msl* m);
+
+/* Triangles whose PS reads parameters per vertex or the I/J barycentrics (gcn_shader_info
+ * vertex_param_locations / barycentric_inputs, supports_expanded_vertex_params): the same capture
+ * variant as gcn_shader_rectlist_msl, and an expansion vertex shader that draws 3 vertices per
+ * triangle (non-indexed; vertex 3t+k is corner k of triangle t, the captured vertex at slot 3t+k
+ * as for RectLists). Each vertex carries its own outputs, and for every location L in
+ * vertex_param_locations the parameter of the triangle's three vertices at L + k *
+ * GCN_VERTEX_PARAM_STRIDE (L itself holds vertex 0), and for every qualifier q in
+ * barycentric_inputs its I/J ((0,0), (1,0), (0,1) at the corners) at GCN_BARY_INPUT_LOCATION + q.
+ * Free with gcn_rectlist_msl_free(). */
+GCN_API gcn_status gcn_shader_vertex_params_msl(const gcn_shader* vs, const gcn_msl_options* opt,
+                                                uint64_t vertex_param_locations, uint32_t barycentric_inputs,
+                                                gcn_rectlist_msl* out, char* err, size_t err_size);
 
 /* ---- Tessellation & Geometry Shader MSL Compilation -------------------------------------- */
 

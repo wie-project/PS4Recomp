@@ -58,6 +58,13 @@ struct ImageSpecialization {
     // PS4Recomp: a 1D image read as 2D (Image::Is1DAs2D): its view type is Color2D(Array) like a
     // 2D image's, but its instructions' address VGPRs are 1D ones
     bool is_1d_as_2d = false;
+    // PS4Recomp: an FMask surface; a sample or read of it is the FMask path's constant (see
+    // PatchImageSharp), not a texture read
+    bool is_fmask = false;
+    // PS4Recomp: a variant of a T# slot (LowerImageVariants) holds a T# whose number conversion
+    // and sRGB-ness are none the shader selects at run time (ImageResource::variant_subkeys); a
+    // variant's specialization has neither field, they are run-time choices there
+    bool variant_miss = false;
     AmdGpu::CompMapping dst_select{};
     AmdGpu::NumberConversion num_conversion{};
     // FIXME any pipeline cache changes needed?
@@ -65,6 +72,56 @@ struct ImageSpecialization {
 
     bool operator==(const ImageSpecialization&) const = default;
 };
+
+// PS4Recomp: the specialization of the T# `sharp` read through `desc`, but for the binding count
+// (StageSpecialization sets it). The variant keys (ImageVariantKey) are made from it too.
+inline void FillImageSpecialization(ImageSpecialization& spec, const ImageResource& desc,
+                                    const AmdGpu::Image& sharp) {
+    spec.type = sharp.GetViewType(desc.is_array);
+    spec.is_1d_as_2d = sharp.Is1DAs2D();
+    spec.is_integer = AmdGpu::IsInteger(sharp.GetNumberFmt());
+    spec.is_storage = desc.is_written;
+    if (spec.is_storage) {
+        spec.dst_select = sharp.DstSelect();
+    } else {
+        spec.is_srgb = sharp.GetNumberFmt() == AmdGpu::NumberFormat::Srgb;
+        spec.is_fmask = AmdGpu::IsFmask(sharp.GetDataFmt());
+    }
+    spec.num_conversion = sharp.GetNumberConversion();
+    if (desc.variant != NoImageVariant) {
+        static_assert(u32(AmdGpu::NumberConversion::SrgbToNorm) < 8);
+        const u32 subkey = u32(spec.is_srgb) | u32(spec.num_conversion) << 1;
+        spec.variant_miss = !((desc.variant_subkeys >> subkey) & 1);
+        spec.is_srgb = false;
+        spec.num_conversion = {};
+    }
+}
+
+// PS4Recomp: the specialization of a valid T# a read-only image slot holds, as one number (the
+// variant keys of LowerImageVariants): equal keys, equal specializations (a read-only image has
+// one binding). An FMask surface has one key: its reads are a constant whatever its format. Never
+// 0 (a valid view type is at least Color1D = 8).
+constexpr u32 ImageVariantKeyFmask = 1u << 7; // ImageSpecialization::is_fmask in a variant key
+inline u32 ImageVariantKey(const ImageResource& desc, const AmdGpu::Image& sharp) {
+    ImageSpecialization s{};
+    FillImageSpecialization(s, desc, sharp);
+    static_assert(u32(AmdGpu::ImageType::Color2DMsaaArray) < 16);
+    if (s.is_fmask) {
+        return ImageVariantKeyFmask;
+    }
+    return u32(s.type) | u32(s.is_integer) << 4 | u32(s.is_srgb) << 5 | u32(s.is_1d_as_2d) << 6 |
+           u32(s.num_conversion) << 8;
+}
+// The parts of a key that are run-time choices in a variant (ImageSpecialization::variant_miss):
+// the keys of one class share an image binding and a texture read.
+constexpr u32 ImageVariantSubkeyBits = (1u << 5) | (7u << 8);
+constexpr u32 ImageVariantClass(u32 key) {
+    return key & ~ImageVariantSubkeyBits;
+}
+// sRGB-ness and number conversion as a bit index of ImageResource::variant_subkeys
+constexpr u32 ImageVariantSubkey(u32 key) {
+    return ((key >> 5) & 1) | ((key >> 8) & 7) << 1;
+}
 
 struct FMaskSpecialization {
     u32 width;
@@ -185,16 +242,7 @@ struct StageSpecialization {
                      });
         ForEachSharp(binding, images, info->images,
                      [&](auto& spec, const auto& desc, AmdGpu::Image sharp) {
-                         spec.type = sharp.GetViewType(desc.is_array);
-                         spec.is_1d_as_2d = sharp.Is1DAs2D();
-                         spec.is_integer = AmdGpu::IsInteger(sharp.GetNumberFmt());
-                         spec.is_storage = desc.is_written;
-                         if (spec.is_storage) {
-                             spec.dst_select = sharp.DstSelect();
-                         } else {
-                             spec.is_srgb = sharp.GetNumberFmt() == AmdGpu::NumberFormat::Srgb;
-                         }
-                         spec.num_conversion = sharp.GetNumberConversion();
+                         FillImageSpecialization(spec, desc, sharp);
                          spec.num_bindings = desc.NumBindings(*info);
                      });
         ForEachSharp(binding, fmasks, info->fmasks,

@@ -538,6 +538,12 @@ struct Shader {
     // Compute kernel compiling in the background (fn stays nil): the encoder waits for it at the
     // shader's first dispatch (ps4_gnm_kernel_compile.h)
     std::shared_ptr<ps4gnm_kernels::Job> kjob;
+    uint64_t key = 0;         // the program's key in S.shaders
+    // Compute pipeline built (encoder thread) or built in the background and waiting in
+    // S.cs_pipes_bg (CsVariantFallback); read on the CP thread.
+    std::atomic<bool> pso_ready{false};
+    bool bg_pso_started = false; // CP thread
+    std::atomic<bool> bg_pso_failed{false};
     uint64_t fail_key = 0;    // permutation key recorded in shader_fail if compilation fails
     std::vector<gcn_buffer_binding> bufs;
     std::vector<gcn_image_binding> imgs;
@@ -549,13 +555,17 @@ struct Shader {
     // RectList draw that uses this shader. They only carry fn / uid / msl_hash / code_addr.
     // compiling / failed (ps4gnm_rect::LibraryStatus): Metal libraries still compiling (their fn
     // is set before the count drops), and whether one failed.
+    // The same pair draws triangles for a PS that reads parameters per vertex (triangles: one per
+    // set of the PS's locations and barycentrics, in `tris`; nullptr there: it failed).
     struct RectList : ps4gnm_rect::LibraryStatus {
         Shader* capture = nullptr;
         Shader* expand = nullptr;
         uint32_t vertex_stride = 0, capture_slot = 0, params_slot = 0;
+        bool triangles = false;
     };
     RectList* rect = nullptr;
     bool rect_failed = false;
+    std::unordered_map<uint64_t, RectList*> tris;
 };
 
 struct PassKey {
@@ -806,6 +816,10 @@ struct State {
     // made by the first one) and their overflow count. Encoder thread.
     id<MTLComputePipelineState> rect_prep_pso = nil;
     id<MTLBuffer> rect_capture = nil, rect_overflow = nil;
+    // Indirect triangles whose PS reads parameters per vertex: tri_list_prep and the slots buffer
+    // they share (kTriSlotBytes, made by the first one); they capture into rect_capture.
+    id<MTLComputePipelineState> tri_prep_pso = nil;
+    id<MTLBuffer> tri_slots = nil;
     id<MTLComputePipelineState> mip_copy_pso = nil; // MipChainFor's copies inside a compute encoder
     id<MTLBuffer> quad_pattern = nil, quad_need = nil;
     uint32_t quad_pattern_quads = 0;
@@ -884,6 +898,8 @@ struct State {
     bool async_compile = true;
     std::unordered_map<std::string, id<MTLRenderPipelineState>> gfx_pipes;
     std::unordered_map<uint64_t, id<MTLComputePipelineState>> cs_pipes;
+    // compute pipelines built in the background for CsVariantFallback, by Shader::uid (async_mu)
+    std::unordered_map<uint64_t, id<MTLComputePipelineState>> cs_pipes_bg;
     // compute kernels compiled in the background (null: on the CP thread, PS4_GNM_SYNC_KERNELS=1)
     std::unique_ptr<ps4gnm_kernels::Compiler> kernels;
     // kernels of dispatches handed to the encoder in the current command stream run that were
@@ -1140,6 +1156,8 @@ struct HitchStats {
     // dispatch (both may wait for the same compile at the same time)
     double kernel_wait_ms = 0, kernel_enc_wait_ms = 0;
     uint32_t kernel_waits = 0;
+    double kernel_enc_max_ms = 0; // the longest encoder wait and its kernel
+    uint64_t kernel_enc_max_addr = 0;
     uint32_t shaders = 0, psos = 0, uploads = 0, gpu_uploads = 0, pending_draws = 0;
 };
 HitchStats g_hitch;
@@ -3535,6 +3553,7 @@ Shader* FinishShader(gcn_shader* sh, gcn_hw_stage hw, uint64_t code_addr, uint64
     s->hw = hw;
     s->code_addr = code_addr;
     s->uid = S.next_uid++;
+    s->key = key;
     gcn_shader_get_info(sh, &s->info);
     if (s->info.null_image_reads) {
         // translated now or loaded from the shader cache: the translator's own log line is not
@@ -3838,9 +3857,15 @@ Shader* GetShader(gcn_hw_stage hw, gcn_sw_stage sw, const gcn_runtime_info& rt, 
             return found;
         }
         static std::set<uint64_t>& explained = *new std::set<uint64_t>; // once per program and count
-        if ((n == 8 || n == 16 || n == 32 || n == 47) && explained.insert(key * 64 + n).second) {
+        // PS4_GNM_EXPLAIN=<shader address>: explain every miss of that program
+        static const uint64_t explain_addr = [] {
+            const char* e = getenv("PS4_GNM_EXPLAIN");
+            return e ? strtoull(e, nullptr, 0) : 0ull;
+        }();
+        if ((explain_addr && code_addr == explain_addr) ||
+            ((n == 8 || n == 16 || n == 32 || n == 47) && explained.insert(key * 64 + n).second)) {
             // Many permutations of one program: say why the first and the latest do not fit.
-            char why0[256], why1[256];
+            char why0[4096], why1[4096];
             gcn_shader_explain_mismatch(vec[base]->sh, ud, &rt, ReadGuest, S.ctx, why0, sizeof(why0));
             gcn_shader_explain_mismatch(vec[n - 1]->sh, ud, &rt, ReadGuest, S.ctx, why1, sizeof(why1));
             fprintf(stderr, "[gnm-draw] shader 0x%llx (hw %u) has %u permutations; no fit: base %u%s: %s; latest%s: %s\n",
@@ -4045,6 +4070,7 @@ Shader::RectList* RectListShaders(Shader* vs, bool* pending) {
     *pending = false;
     if (vs->rect_failed) return nullptr;
     if (!vs->rect) {
+        // (VertexParamShaders makes the triangle pairs the same way)
         gcn_rectlist_msl m{};
         char err[512] = {0};
         if (gcn_shader_rectlist_msl(vs->sh, &S.msl, &m, err, sizeof(err)) != GCN_OK) {
@@ -4069,6 +4095,47 @@ Shader::RectList* RectListShaders(Shader* vs, bool* pending) {
     if (r->failed.load(std::memory_order_relaxed)) {
         RLog("rect-fail", "VS 0x%llx: Metal rejected its RectList shaders", (unsigned long long)vs->code_addr);
         vs->rect_failed = true;
+        return nullptr;
+    }
+    return r;
+}
+
+// The capture and triangle expansion vertex shaders of `vs` for the pixel shader `ps`, which reads
+// parameters per vertex or the I/J barycentrics (gcn_shader_vertex_params_msl); made once per
+// VS and set of PS inputs, compiled like RectListShaders'. nullptr (logged once) if the shader
+// cannot be expanded; *pending while the libraries compile.
+Shader::RectList* VertexParamShaders(Shader* vs, const Shader* ps, bool* pending) {
+    *pending = false;
+    const uint64_t pv = ps->info.vertex_param_locations;
+    const uint32_t bary = ps->info.barycentric_inputs;
+    const uint64_t key = Fnv(&bary, sizeof(bary), pv);
+    auto [it, made] = vs->tris.try_emplace(key, nullptr);
+    if (made) {
+        gcn_rectlist_msl m{};
+        char err[512] = {0};
+        if (gcn_shader_vertex_params_msl(vs->sh, &S.msl, pv, bary, &m, err, sizeof(err)) != GCN_OK) {
+            RLog("pv-fail", "VS 0x%llx: no triangle expansion for PS 0x%llx: %s", (unsigned long long)vs->code_addr,
+                 (unsigned long long)ps->code_addr, err);
+            return nullptr;
+        }
+        auto* r = new Shader::RectList();
+        r->triangles = true;
+        r->vertex_stride = m.vertex_stride;
+        r->capture_slot = m.capture_buffer;
+        r->params_slot = m.params_buffer;
+        r->capture = StartRectListShader(r, vs->code_addr, m.capture_msl, false);
+        r->expand = StartRectListShader(r, vs->code_addr, m.expand_msl, true);
+        gcn_rectlist_msl_free(&m);
+        it->second = r;
+    }
+    Shader::RectList* r = it->second;
+    if (!r) return nullptr;
+    if (r->compiling.load(std::memory_order_acquire) > 0) {
+        *pending = true;
+        return nullptr;
+    }
+    if (r->failed.load(std::memory_order_relaxed)) {
+        RLog("pv-fail", "VS 0x%llx: Metal rejected its triangle expansion", (unsigned long long)vs->code_addr);
         return nullptr;
     }
     return r;
@@ -9029,13 +9096,15 @@ bool RectIndirectAvailable() {
     return S.rect_prep_pso && BackendHas(kGnmCapCompute) && !g_indirect_kernels_off.load(std::memory_order_relaxed);
 }
 
-// Indirect RectList draws whose captured vertices exceeded kRectCaptureBytes since the last call:
+// Indirect RectList and per-vertex parameter draws whose captured vertices exceeded kRectCaptureBytes
+// (or whose slots kTriSlotBytes) since the last call:
 // counted as skipped (they drew nothing), as the direct path skips them. Encoder thread.
 void TakeRectOverflows() {
     if (!S.rect_overflow) return;
     static uint32_t taken = 0; // encoder thread only
     for (const uint32_t n = *(const volatile uint32_t*)S.rect_overflow.contents; taken != n; ++taken) {
-        RLog("rect-size", "indirect RectList skipped: its captured vertices exceed %llu MiB",
+        RLog("rect-size", "indirect RectList or per-vertex draw skipped: its captured vertices exceed %llu MiB "
+             "(or its slots 16 MiB)",
              (unsigned long long)(kRectCaptureBytes >> 20));
         NoteSkip(SkipReason::RectSize);
     }
@@ -9092,6 +9161,85 @@ bool EncodeRectListIndirect(const DrawArgs& a, const Shader::RectList& rect, uin
     out->capture_slot = rect.capture_slot;
     out->params_slot = rect.params_slot;
     LogWork("rect-prep");
+    return true;
+}
+
+// The slots of one indirect per-vertex parameter draw at most (4 M, 1.4 M triangles).
+constexpr uint64_t kTriSlotBytes = 16ull << 20;
+// Indirect triangles whose PS reads parameters per vertex go to the GPU path when its kernel
+// exists. Any thread.
+bool TriIndirectAvailable() {
+    return S.tri_prep_pso && BackendHas(kGnmCapCompute) && !g_indirect_kernels_off.load(std::memory_order_relaxed);
+}
+
+// Encodes the preparation of the indirect draw `a` of triangles (`how`) whose PS reads parameters
+// per vertex (tri_list_prep, behind the work that wrote its record and indices) and fills *out:
+// the indirect form of the direct path's capture of the range its indices reach and expansion by
+// slots. The draws share the capture buffer of indirect RectLists and one slots buffer, ordered as
+// EncodeRectListIndirect describes (each preparation is a compute pass of its own). Draw checked
+// the record's and an indexed draw's index buffer's guest ranges. Ends the open render pass. False:
+// nothing encoded. Encoder thread.
+bool EncodeTriangleIndirect(const DrawArgs& a, const Shader::RectList& rect, ps4gnm_rect::Assembly how,
+                            uint32_t vertex_offset, uint32_t instance_offset, ps4gnm_rect::Buffers* out) {
+    id<MTLBuffer> rec = nil, src = nil, abuf = nil;
+    uint64_t rec_off = 0, src_off = 0;
+    size_t aoff = 0;
+    void* p;
+    if (!GuestBuffer(a.indirect_addr, a.indexed ? 20 : 16, GuestAccess::Read, &rec, &rec_off) || (rec_off & 3))
+        return false;
+    const uint64_t isz = a.index_type == 1 ? 4 : 2;
+    if (a.indexed && (!a.index_base || !GuestBuffer(a.index_base, (uint64_t)a.max_index * isz, GuestAccess::Read, &src,
+                                                    &src_off) || (src_off % isz)))
+        return false;
+    if (!S.rect_capture) {
+        S.rect_capture = [S.dev newBufferWithLength:kRectCaptureBytes options:MTLResourceStorageModePrivate];
+        S.rect_overflow = [S.dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
+        if (!S.rect_capture || !S.rect_overflow) {
+            S.rect_capture = S.rect_overflow = nil;
+            return false;
+        }
+        memset(S.rect_overflow.contents, 0, 4);
+        S.be->MakeResident(S.rect_capture, GnmResidencyClass::Builtin); // kept for the process lifetime
+        S.be->MakeResident(S.rect_overflow, GnmResidencyClass::Builtin);
+    }
+    if (!S.tri_slots) {
+        S.tri_slots = [S.dev newBufferWithLength:kTriSlotBytes options:MTLResourceStorageModePrivate];
+        if (!S.tri_slots) return false;
+        S.be->MakeResident(S.tri_slots, GnmResidencyClass::Builtin); // kept for the process lifetime
+    }
+    TakeRectOverflows();
+    if (!S.arena.Alloc(S.dev, sizeof(ps4gnm_rect::IndirectRecord), 16, &abuf, &aoff, &p)) return false;
+    const ps4gnm_rect::TriIndirectParams params = {
+        (a.base_vertex_ud >= 0 ? 1u : 0u) | (a.start_instance_ud >= 0 ? 2u : 0u) | (a.indexed ? 4u : 0u) |
+            (a.index_type == 1 ? 8u : 0u),
+        (uint32_t)how, vertex_offset, instance_offset, a.indexed ? a.max_index : 0u,
+        (uint32_t)(kTriSlotBytes / 4), (uint32_t)(kRectCaptureBytes / rect.vertex_stride), 0};
+    const NSUInteger threads = std::min<NSUInteger>(S.tri_prep_pso.maxTotalThreadsPerThreadgroup, 1024);
+    ComputeEncoder();
+    S.be->Barrier(kGnmStageDispatch, kGnmStageDispatch, kGnmScopeBuffers); // after the dispatches that wrote the record
+    S.be->SetComputePipeline(S.tri_prep_pso);
+    S.be->BindBuffer(GnmStage::Compute, 0, rec, rec_off);
+    S.be->BindBuffer(GnmStage::Compute, 1, a.indexed ? src : rec, a.indexed ? src_off : rec_off); // not read non-indexed
+    S.be->BindBuffer(GnmStage::Compute, 2, abuf, aoff);
+    S.be->BindBuffer(GnmStage::Compute, 3, S.tri_slots, 0);
+    S.be->BindBuffer(GnmStage::Compute, 4, S.rect_overflow, 0);
+    S.be->BindBytes(GnmStage::Compute, 5, &params, sizeof(params));
+    S.be->DispatchThreads(MTLSizeMake(threads, 1, 1), MTLSizeMake(threads, 1, 1)); // one threadgroup
+    g_cstate.Reset(S.be->EncoderSerial()); // state set behind the dispatches' back
+    S.be->EndEncoder();
+    S.pass = PassKey{};
+    for (auto& t : S.pass_hold) t = nil;
+    out->vertices = S.rect_capture;
+    out->vertices_off = 0;
+    out->params = abuf;
+    out->params_off = aoff + offsetof(ps4gnm_rect::IndirectRecord, params);
+    out->slots = S.tri_slots;
+    out->slots_off = 0;
+    out->args = abuf;
+    out->args_off = aoff;
+    out->capture_slot = rect.capture_slot;
+    out->params_slot = rect.params_slot;
+    LogWork("tri-prep");
     return true;
 }
 
@@ -10072,6 +10220,8 @@ bool Init(GuestContext* ctx) {
         S.be->MakeResident(S.dummy, GnmResidencyClass::Builtin);
         if (S.gds_buf != S.dummy) S.be->MakeResident(S.gds_buf, GnmResidencyClass::Builtin);
         gcn_profile_default_metal(&S.profile);
+        // per-vertex PS parameters through the triangle expansion (VertexParamShaders)
+        S.profile.supports_expanded_vertex_params = true;
         S.profile.needs_sampler_lod_bias = !SamplerAppliesLodBias(S.dev);
         if (S.profile.needs_sampler_lod_bias)
             fprintf(stderr, "[gnm-draw] the GPU ignores the sampler LOD bias: the shaders apply it\n");
@@ -10130,6 +10280,7 @@ bool Init(GuestContext* ctx) {
             S.detile_pso = util.detile;
             S.quad_prep_pso = util.quad_prep;
             S.rect_prep_pso = util.rect_prep;
+            S.tri_prep_pso = util.tri_prep;
             S.quad_indices_pso = util.quad_indices;
             S.args_patch_pso = util.args_patch;
             S.mip_copy_pso = util.mip_copy;
@@ -11064,6 +11215,8 @@ struct DrawRec {
     uint8_t stage_mode = 0; // 0: VsPs, 1: Tess (LsHsVsPs), 2: Gs (EsGsVsPs)
     Shader* vs = nullptr;
     Shader* ps = nullptr;
+    // the PS reads parameters per vertex: the VS's capture and triangle expansion (VertexParamShaders)
+    const Shader::RectList* tri = nullptr;
     Shader* ls_es = nullptr;
     Shader* hs_gs = nullptr;
     uint64_t vs_addr = 0, ps_addr = 0;
@@ -11572,6 +11725,35 @@ bool Draw(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
                 return true;
             }
         }
+        // A PS that reads parameters per vertex (v_interp_mov P0/P10/P20) or the I/J barycentrics
+        // gets them from the triangle expansion of the VS (ps4_gnm_rectlist.h): Metal before
+        // Apple10 GPUs has no access to the vertices of the primitive in a fragment shader.
+        r.tri = nullptr;
+        if (ps && (ps->info.vertex_param_locations || ps->info.barycentric_inputs)) {
+            const PrimitiveType p = rs.raster.prim;
+            if ((p != PrimitiveType::TriangleList && p != PrimitiveType::TriangleStrip &&
+                 p != PrimitiveType::QuadList) ||
+                (indirect && !TriIndirectAvailable())) {
+                // shortcut: other primitives have no triangle expansion yet
+                RLog("pv-skip", "%s skipped: PS 0x%llx reads parameters per vertex; no expansion of %s%s draws",
+                     args.name, (unsigned long long)ps_addr, indirect ? "indirect " : "", NameOf(p));
+                NoteSkip(SkipReason::VertexParams);
+                return true;
+            }
+            bool pending = false;
+            const Shader::RectList* tri = nullptr;
+            while (!(tri = VertexParamShaders(vs, ps, &pending)) && pending && !rs.depth.bound) usleep(500);
+            if (!tri) {
+                if (pending) {
+                    NoteDrawPendingCompile();
+                    g_hitch.pending_draws++;
+                } else {
+                    NoteSkip(SkipReason::VertexParams);
+                }
+                return true;
+            }
+            r.tri = tri;
+        }
 
         if (indirect) {
             // what the encoder's GuestBuffer calls need (CPU fallback otherwise)
@@ -11583,16 +11765,17 @@ bool Draw(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
             // non-indexed RectLists too (EncodeRectListIndirect)
             const bool rects = rs.raster.prim == PrimitiveType::RectList && !args.indexed;
             IndirectFallback why = IndirectFallback::Count;
-            if (rs.raster.needs_emulation && !(quads && QuadIndirectAvailable()) && !(rects && RectIndirectAvailable()))
+            if (rs.raster.needs_emulation && !(quads && QuadIndirectAvailable()) && !(rects && RectIndirectAvailable()) &&
+                !r.tri)
                 why = IndirectFallback::Emulation;
             else if (!GuestRangeOk(args.indirect_addr, args.indexed ? 20 : 16) || (args.indirect_addr & 3))
                 why = IndirectFallback::Range;
             else if (args.indexed && (!args.index_base || !GuestRangeOk(args.index_base, (uint64_t)args.max_index * isz) ||
                                       (args.index_base & 3)))
                 why = IndirectFallback::Range;
-            else if (quads && args.indexed && QuadListIndexBytes(args.max_index) > kQuadIndirectMaxBytes)
+            else if (quads && !r.tri && args.indexed && QuadListIndexBytes(args.max_index) > kQuadIndirectMaxBytes)
                 why = IndirectFallback::QuadSize;
-            else if (quads && args.indexed) {
+            else if (quads && !r.tri && args.indexed) { // r.tri: EncodeTriangleIndirect, no quad pool
                 // the command buffer's pools (kQuadSeqMaxBytes); CP thread only adds
                 const uint64_t worst = (QuadListIndexBytes(args.max_index) + 15) & ~15ull;
                 if (g_quad_cp_demand.load(std::memory_order_relaxed) + worst > kQuadSeqMaxBytes)
@@ -13707,9 +13890,11 @@ void DrawEncode(DrawRec& r) {
         // ---- pipeline
         const bool a2c = (regs[0xA2DC] & 1) != 0; // DB_ALPHA_TO_MASK
         // RectList (ps4_gnm_rectlist.h): the VS's capture variant with the draw's vertex inputs
-        // and no rasterization, then the expansion VS with the PS and the draw's state.
+        // and no rasterization, then the expansion VS with the PS and the draw's state. The same
+        // for triangles whose PS reads parameters per vertex (r.tri, Draw).
         const Shader::RectList* rect =
-            rs.raster.prim == PrimitiveType::RectList && !(indirect && args.indexed) ? vs->rect : nullptr;
+            r.tri ? r.tri
+                  : rs.raster.prim == PrimitiveType::RectList && !(indirect && args.indexed) ? vs->rect : nullptr;
         id<MTLRenderPipelineState> rect_capture = nil;
         if (rect) {
             RenderState crs = rs;
@@ -13788,7 +13973,11 @@ void DrawEncode(DrawRec& r) {
         uint64_t arg_off = 0;
         ps4gnm_rect::Buffers rect_bufs{};
         if (indirect && rect) {
-            if (!EncodeRectListIndirect(args, *rect, vertex_offset, instance_offset, &rect_bufs)) {
+            const ps4gnm_rect::Assembly how = rs.raster.prim == PrimitiveType::TriangleStrip ? ps4gnm_rect::Assembly::Strip
+                                              : rs.raster.prim == PrimitiveType::QuadList  ? ps4gnm_rect::Assembly::Quads
+                                                                                           : ps4gnm_rect::Assembly::List;
+            if (!(rect->triangles ? EncodeTriangleIndirect(args, *rect, how, vertex_offset, instance_offset, &rect_bufs)
+                                  : EncodeRectListIndirect(args, *rect, vertex_offset, instance_offset, &rect_bufs))) {
                 NoteSkip(SkipReason::IndirectArgs);
                 return;
             }
@@ -13864,7 +14053,52 @@ void DrawEncode(DrawRec& r) {
         }
         const uint32_t inst = std::max(1u, args.num_instances);
         uint32_t rect_vertices = 0; // the vertices of the complete rectangles
-        if (rect && !indirect) {
+        uint32_t tri_first = 0, tri_slots = 0; // triangles: the captured vertex range's start, the expansion's vertices
+        if (rect && rect->triangles && !indirect) { // indirect: EncodeTriangleIndirect
+            const uint8_t* src = nullptr;
+            if (indexed) {
+                const uint64_t isz = args.index_type == 1 ? 4 : 2;
+                src = S.ctx->mem_base + args.index_base + (uint64_t)args.index_offset * isz; // checked above
+            }
+            const ps4gnm_rect::Assembly how = rs.raster.prim == PrimitiveType::TriangleStrip ? ps4gnm_rect::Assembly::Strip
+                                              : rs.raster.prim == PrimitiveType::QuadList  ? ps4gnm_rect::Assembly::Quads
+                                                                                           : ps4gnm_rect::Assembly::List;
+            const uint64_t max_slots = ps4gnm_rect::MaxTriangleSlots(args.count, how);
+            void* sp;
+            void* pp;
+            void* vp_;
+            size_t soff, poff, voff;
+            if (!S.arena.Alloc(S.dev, (size_t)max_slots * 4 + 4, 16, &rect_bufs.slots, &soff, &sp) ||
+                !S.arena.Alloc(S.dev, 8, 16, &rect_bufs.params, &poff, &pp)) {
+                NoteSkip(SkipReason::Arena);
+                return;
+            }
+            uint32_t range = 0;
+            tri_slots = ps4gnm_rect::BuildTriangleSlots(src, args.index_type == 1, args.count, how, (uint32_t*)sp,
+                                                        &tri_first, &range);
+            if (!tri_slots) return; // no complete triangle: nothing to draw
+            ((uint32_t*)pp)[0] = range; // captured vertices per instance
+            ((uint32_t*)pp)[1] = 0;     // the expansion reads the slots
+            const uint64_t bytes = (uint64_t)range * inst * rect->vertex_stride;
+            if (bytes > kRectCaptureBytes) {
+                RLog("pv-size", "%s: %u vertices x %u instances need %llu bytes of capture; skipped", args.name, range,
+                     inst, (unsigned long long)bytes);
+                NoteSkip(SkipReason::RectSize);
+                return;
+            }
+            if (!S.arena.Alloc(S.dev, (size_t)bytes, 16, &rect_bufs.vertices, &voff, &vp_)) {
+                RLog("pv-arena", "%s: no arena memory for the %llu bytes of a triangle capture; skipped", args.name,
+                     (unsigned long long)bytes);
+                NoteSkip(SkipReason::Arena);
+                return;
+            }
+            rect_bufs.slots_off = soff;
+            rect_bufs.params_off = poff;
+            rect_bufs.vertices_off = voff;
+            rect_bufs.capture_slot = rect->capture_slot;
+            rect_bufs.params_slot = rect->params_slot;
+            rect_vertices = range;
+        } else if (rect && !indirect) {
             // capture index of every vertex, and room for every captured vertex
             // The VGT assembles a rectangle from every 3 vertices and drops an incomplete last one
             // (Driveclub draws its fullscreen rectangle with 4).
@@ -14083,6 +14317,11 @@ void DrawEncode(DrawRec& r) {
             g.index_offset = ib_off;
             g.index_type = itype;
             g.index_length = ib_len;
+            if (rect->triangles) { // the captured range, non-indexed (ps4_gnm_rectlist.h)
+                g.vertex_start = vertex_offset + tri_first;
+                g.index_buffer = nil;
+                g.expand_count = tri_slots;
+            }
             ps4gnm_rect::Encode(*S.be, rect_capture, pso, g, rect_bufs);
             if (es) { // Encode bound these vertex buffers itself; the pipeline it leaves is pso
                 for (uint32_t k : {0u, 1u, 2u, rect_bufs.capture_slot, rect_bufs.params_slot})
@@ -14954,6 +15193,98 @@ void GmPlan(DispatchRec& r) {
 }
 } // namespace
 
+namespace {
+// A compute pipeline CsVariantFallback had built in the background (encoder thread), nil if none.
+id<MTLComputePipelineState> TakeBgComputePso(uint64_t uid) {
+    std::lock_guard<std::mutex> lk(S.async_mu);
+    auto it = S.cs_pipes_bg.find(uid);
+    if (it == S.cs_pipes_bg.end()) return nil;
+    id<MTLComputePipelineState> pso = it->second;
+    S.cs_pipes_bg.erase(it);
+    return pso;
+}
+
+// Builds a kernel's compute pipeline off the encoder thread once its library compiled, as
+// DispatchEncode would (same descriptor, archive and library store), and marks it ready.
+void StartComputePsoAsync(Shader* cs, uint64_t wg) {
+    if (cs->bg_pso_started) return;
+    cs->bg_pso_started = true;
+    const std::shared_ptr<ps4gnm_kernels::Job> kjob = cs->kjob;
+    const uint64_t uid = cs->uid, msl_hash = cs->msl_hash;
+    const bool store = cs->lib_stage == ps4gnm_lib_store::kKernel;
+    const ps4gnm_lib_store::Key lib_key = cs->lib_key;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        id<MTLFunction> fn = kjob->Wait();
+        if (!fn) { // the encoder reports it when the dispatch that needs it comes
+            cs->bg_pso_failed.store(true, std::memory_order_release);
+            return;
+        }
+        MTLComputePipelineDescriptor* cpd = [MTLComputePipelineDescriptor new];
+        cpd.computeFunction = fn;
+        if (wg > 0 && wg <= 1024) cpd.maxTotalThreadsPerThreadgroup = (NSUInteger)wg;
+        cpd.label = [NSString stringWithFormat:@"cs %016llx", (unsigned long long)msl_hash];
+        const uint64_t ck[2] = {msl_hash, wg};
+        const uint64_t cstable = Fnv(ck, sizeof(ck), 0x5ca1ab1e5ca1ab1eull);
+        ps4gnm_pso_archive::Attach(cpd);
+        [S.dev newComputePipelineStateWithDescriptor:cpd
+                                             options:MTLPipelineOptionNone
+                                   completionHandler:^(id<MTLComputePipelineState> pso,
+                                                       MTLComputePipelineReflection*, NSError*) {
+                                       if (!pso) {
+                                           cs->bg_pso_failed.store(true, std::memory_order_release);
+                                           return;
+                                       }
+                                       if (!ps4gnm_pso_archive::Contains(cstable)) ps4gnm_pso_archive::Add(cstable, cpd);
+                                       if (store && !ps4gnm_lib_store::Has(lib_key))
+                                           ps4gnm_lib_store::StoreCompute(lib_key, cpd);
+                                       {
+                                           std::lock_guard<std::mutex> lk(S.async_mu);
+                                           S.cs_pipes_bg[uid] = pso;
+                                       }
+                                       cs->pso_ready.store(true, std::memory_order_release);
+                                   }];
+    });
+}
+
+// A dispatch whose permutation `cs` was translated for T#s that no built permutation of its
+// program has a variant for (resource_patching_pass.cpp LowerImageVariants: stale per-light T#s
+// in The Order: 1886's lighting kernel; each new permutation's Metal pipeline took 1.5-13 s on
+// the encoder) runs on a built permutation with those image slots unbound while cs's pipeline
+// builds in the background: it reads zeros there instead of the draw's T#. Which slots the
+// hardware reads depends on GPU data, so a slot the dispatch does read samples 0 for those
+// dispatches. Returns that permutation, with its flattened user data in S.flat_scratch[2] and
+// S.flat_reads[2]; nullptr: cs runs (the encoder waits for its pipeline, as before).
+Shader* CsVariantFallback(Shader* cs, const gcn_runtime_info& rt, const uint32_t ud[16]) {
+    if (!S.async_compile || !cs->kjob || cs->pso_ready.load(std::memory_order_acquire) ||
+        cs->bg_pso_failed.load(std::memory_order_acquire))
+        return nullptr;
+    auto it = S.shaders.find(cs->key);
+    if (it == S.shaders.end()) return nullptr;
+    static std::vector<uint32_t>& flat = *new std::vector<uint32_t>;
+    static std::vector<std::array<uint64_t, 2>>& reads = *new std::vector<std::array<uint64_t, 2>>;
+    for (Shader* p : it->second) {
+        if (p == cs || !p->pso_ready.load(std::memory_order_acquire)) continue;
+        BuildFlat(p, ud, &flat, &reads);
+        const uint32_t unbound = GmCpGuarded([&](gcn_read_guest_fn read) {
+            return gcn_shader_fit_unbinding_variant_misses(p->sh, ud, flat.data(), flat.size(), &rt, read, S.ctx);
+        });
+        if (!unbound) continue;
+        const uint64_t wg = (uint64_t)std::max(1u, rt.cs.workgroup_size[0]) * std::max(1u, rt.cs.workgroup_size[1]) *
+                            std::max(1u, rt.cs.workgroup_size[2]);
+        StartComputePsoAsync(cs, wg);
+        char key[64];
+        snprintf(key, sizeof(key), "cs-variant-fallback-%llx", (unsigned long long)cs->code_addr);
+        RLog(key, "CS 0x%llx: dispatch runs on a built permutation with %u image slot(s) unbound while the "
+             "permutation for its T#s compiles", (unsigned long long)cs->code_addr, unbound);
+        S.flat_scratch[2].swap(flat);
+        S.flat_reads[2].swap(reads);
+        S.flat_from[2] = nullptr;
+        return p;
+    }
+    return nullptr;
+}
+} // namespace
+
 void Dispatch(GuestContext* ctx, const uint32_t* regs, uint32_t dim_x, uint32_t dim_y, uint32_t dim_z,
               uint64_t indirect_addr, const char* queue, int queue_kind) {
     if (!Init(ctx) || S.hung) return;
@@ -14982,7 +15313,8 @@ void Dispatch(GuestContext* ctx, const uint32_t* regs, uint32_t dim_x, uint32_t 
             RLog("skip-cs", "%s dispatch skipped: CS 0x%llx unavailable", queue, (unsigned long long)addr);
             return;
         }
-        StageFlat(2, cs, ud);
+        if (Shader* fb = CsVariantFallback(cs, rt, ud)) cs = fb;
+        else StageFlat(2, cs, ud);
         if (cap::g_pass) cap::NoteStage("cs", cs, ud);
         r.flat = S.flat_scratch[2];
         r.reads = S.flat_reads[2];
@@ -15085,6 +15417,8 @@ void DispatchEncode(DispatchRec*& rp) {
         auto it = S.cs_pipes.find(cs->uid);
         if (it != S.cs_pipes.end()) {
             pso = it->second;
+        } else if (cs->pso_ready.load(std::memory_order_acquire) && (pso = TakeBgComputePso(cs->uid))) {
+            S.cs_pipes[cs->uid] = pso; // built in the background (CsVariantFallback)
         } else {
             NSError* e = nil;
             // Ask the Metal compiler to fit the full GCN workgroup (up to 1024 threads); without
@@ -15099,6 +15433,10 @@ void DispatchEncode(DispatchRec*& rp) {
                 if (waited > 0) {
                     g_compile.kernel_wait.Add(waited);
                     g_hitch.kernel_enc_wait_ms += waited;
+                    if (waited > g_hitch.kernel_enc_max_ms) {
+                        g_hitch.kernel_enc_max_ms = waited;
+                        g_hitch.kernel_enc_max_addr = addr;
+                    }
                 } else {
                     g_compile.kernel_ready++;
                 }
@@ -15139,6 +15477,7 @@ void DispatchEncode(DispatchRec*& rp) {
                 RLog("cpso-fail", "compute pipeline 0x%llx failed: %s", (unsigned long long)addr,
                      e.localizedDescription.UTF8String);
             S.cs_pipes[cs->uid] = pso;
+            if (pso) cs->pso_ready.store(true, std::memory_order_release);
         }
         if (!pso) {
             NoteSkip(SkipReason::CsPipeline);
@@ -15932,10 +16271,11 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
                 if (dt > (long_ms > 0 && long_ms < 50.0 ? long_ms : 50.0))
                     fprintf(stderr, "[gnm-draw] hitch: frame %.1f ms; shaders %u (%.1f ms: gcn %.1f, metal %.1f, lookup %.1f, fn %.1f), pipelines %u (%.1f ms), "
                                     "texture uploads %u (%.1f ms), gpu uploads %u, gpu waits %.1f ms, draws waiting for shaders %u, "
-                                    "kernel waits %u (%.1f ms CP, %.1f ms encoder); io %.1f, vm %.1f, mtlbuf %.1f, texlock %.1f, shader_fs %.1f ms\n",
+                                    "kernel waits %u (%.1f ms CP, %.1f ms encoder, longest %.1f ms 0x%llx); io %.1f, vm %.1f, mtlbuf %.1f, texlock %.1f, shader_fs %.1f ms\n",
                             dt, g_hitch.shaders, g_hitch.shader_ms, g_hitch.gcn_ms, g_hitch.mtl_ms, g_hitch.lookup_ms, g_hitch.fn_ms, g_hitch.psos, g_hitch.pso_ms, g_hitch.uploads,
                             g_hitch.upload_ms, g_hitch.gpu_uploads, g_hitch.wait_ms, g_hitch.pending_draws, g_hitch.kernel_waits,
-                            g_hitch.kernel_wait_ms, g_hitch.kernel_enc_wait_ms, host_ms[PS4_HITCH_IO], host_ms[PS4_HITCH_VM],
+                            g_hitch.kernel_wait_ms, g_hitch.kernel_enc_wait_ms, g_hitch.kernel_enc_max_ms,
+                            (unsigned long long)g_hitch.kernel_enc_max_addr, host_ms[PS4_HITCH_IO], host_ms[PS4_HITCH_VM],
                             host_ms[PS4_HITCH_MTLBUF], host_ms[PS4_HITCH_TEXLOCK], host_ms[PS4_HITCH_SHADER_FS]);
             } else {
                 for (int k = 0; k < PS4_HITCH_KINDS; ++k) ps4_hitch_take_ns(k);

@@ -251,6 +251,7 @@ uint64_t SkippedCount();
     X(ShaderStages, "shader-stages")       /* LS/HS/ES/GS enabled (VGT_SHADER_STAGES_EN) */      \
     X(VsUnavailable, "vs-unavailable")     /* VS translation or library failed */                \
     X(RectVariant, "rect-variant")         /* VS without a RectList variant */                   \
+    X(VertexParams, "vertex-params")       /* PS reads per-vertex parameters: draw not expandable */ \
     X(PsUnavailable, "ps-unavailable")     /* PS translation or library failed */                \
     X(VertexFormat, "vertex-format")       /* attribute without a Metal vertex format or slot */ \
     X(VertexAlign, "vertex-align")         /* attribute stride or address not a multiple of 4 */ \

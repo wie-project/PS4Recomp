@@ -8,18 +8,22 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <stdexcept>
+#include <unordered_map>
 #include <vector>
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/specialization.h"
 #include "shader_recompiler/ir/basic_block.h"
+#include "shader_recompiler/ir/dominance.h"
 #include "shader_recompiler/ir/ir_emitter.h"
 #include "shader_recompiler/ir/opcodes.h"
 #include "shader_recompiler/ir/operand_helper.h"
 #include "shader_recompiler/ir/passes/ir_passes.h"
 #include "shader_recompiler/ir/passes/resource_pass.h"
 #include "shader_recompiler/ir/passes/srt.h"
+#include "shader_recompiler/frontend/control_flow_graph.h"
 #include "shader_recompiler/ir/reinterpret.h"
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/resource.h"
@@ -2393,9 +2397,42 @@ IR::Value HalfBitsVec4(IR::IREmitter& ir, const IR::Value& texel) {
     return ir.CompositeConstruct(halves[0], halves[1], halves[2], halves[3]);
 }
 
+// PS4Recomp: how a variant of an image slot whose class holds several keys (LowerImageVariants)
+// converts what it reads when `cond` (its key is the selected one): the key's number conversion
+// and sRGB-ness, run-time choices of one shader there.
+struct VariantPostOp {
+    AmdGpu::NumberConversion conversion;
+    bool srgb;
+    IR::U1 cond;
+};
+
+// The texel converted as the selected key of `ops` converts it (a sampler's force_degamma
+// linearizes a non-sRGB image, like PatchImageSampleArgs does for one T#).
+IR::Value ConvertVariantRead(IR::IREmitter& ir, const IR::Value& texel,
+                             std::span<const VariantPostOp> ops, bool force_degamma) {
+    IR::Value out;
+    for (size_t i = 0; i < ops.size(); ++i) {
+        IR::Value c = ApplyReadNumberConversionVec4(ir, texel, ops[i].conversion);
+        if (force_degamma && !ops[i].srgb) {
+            c = ApplyForceDegamma(ir, texel);
+        }
+        if (i == 0) {
+            out = c;
+            continue;
+        }
+        std::array<IR::Value, 4> comps;
+        for (u32 k = 0; k < 4; ++k) {
+            comps[k] = ir.Select(ops[i].cond, IR::F32{ir.CompositeExtract(c, k)},
+                                 IR::F32{ir.CompositeExtract(out, k)});
+        }
+        out = ir.CompositeConstruct(comps[0], comps[1], comps[2], comps[3]);
+    }
+    return out;
+}
+
 void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image_res,
                           const AmdGpu::Image& image, const Profile& profile, u64 ta_bc_base,
-                          IR::U1 cond = {}) {
+                          IR::U1 cond = {}, std::span<const VariantPostOp> post_ops = {}) {
     const auto handle = inst.Arg(0);
     const auto& sampler_res = info.samplers[(handle.U32() >> 16) & 0xFFFF];
     const auto sampler = sampler_res.GetSharp(info);
@@ -2638,6 +2675,9 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
     if (sampler.force_degamma && image.GetNumberFmt() != AmdGpu::NumberFormat::Srgb) {
         converted = ApplyForceDegamma(ir, texel);
     }
+    if (!post_ops.empty()) {
+        converted = ConvertVariantRead(ir, texel, post_ops, sampler.force_degamma);
+    }
     // PS4Recomp: the border color of the table, see CustomBorder
     if (const CustomBorder border{sampler, ta_bc_base};
         border.axes && !is_msaa && !inst_info.is_depth && !AmdGpu::IsInteger(image.GetNumberFmt()) &&
@@ -2664,7 +2704,7 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
 }
 
 void PatchImageArgs(IR::Inst& inst, Info& info, const Profile& profile, u64 ta_bc_base,
-                    IR::U1 cond = {}) {
+                    IR::U1 cond = {}, std::span<const VariantPostOp> post_ops = {}) {
     const auto image_handle = inst.Arg(0);
     const auto binding_index = image_handle.U32() & 0xFFFF;
     const auto& image_res = info.images[binding_index];
@@ -2691,7 +2731,7 @@ void PatchImageArgs(IR::Inst& inst, Info& info, const Profile& profile, u64 ta_b
 
     // Sample instructions must be handled separately using address register data.
     if (inst.GetOpcode() == IR::Opcode::ImageSampleRaw) {
-        return PatchImageSampleArgs(inst, info, image_res, image, profile, ta_bc_base, cond);
+        return PatchImageSampleArgs(inst, info, image_res, image, profile, ta_bc_base, cond, post_ops);
     }
 
     IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
@@ -2767,7 +2807,9 @@ void PatchImageArgs(IR::Inst& inst, Info& info, const Profile& profile, u64 ta_b
             // Storage image requires shader swizzle.
             texel = ApplySwizzle(ir, texel, image.DstSelect());
         }
-        auto converted = ApplyReadNumberConversionVec4(ir, texel, image.GetNumberConversion());
+        auto converted = post_ops.empty()
+                             ? ApplyReadNumberConversionVec4(ir, texel, image.GetNumberConversion())
+                             : ConvertVariantRead(ir, texel, post_ops, false);
         if (inst_info.is_d16 && !AmdGpu::IsInteger(image.GetNumberFmt())) {
             converted = HalfBitsVec4(ir, converted);
         }
@@ -2790,9 +2832,669 @@ void PatchImageArgs(IR::Inst& inst, Info& info, const Profile& profile, u64 ta_b
     }
 }
 
+// PS4Recomp: image slots whose T# changes its specialization between draws. The Order: 1886's
+// tile lighting (CS 0x64689600) and its lit vertex shaders read a T# slot pair per light from a
+// descriptor area the game fills for the lights a draw has; the slots of the other lights keep
+// the T#s of earlier uses (2D, 3D, cube and 2D MSAA images, some of them integer). Nearly every
+// draw had another combination of slot types, each made a permutation, and past the renderer's
+// cap of 48 the draws were skipped. The hardware reads the T# when an instruction runs; here such
+// a slot gets one variant per specialization the program's permutations have seen in slots of
+// its kind (SrtImageFlags): an image binding of its own that the SRT program fills only when the
+// draw's T# has that specialization (SrtOp::SelectImageVariant), and a copy of each instruction
+// reading the slot, of which the shader keeps the result of the variant the draw selected.
+namespace {
+
+struct VariantKeySharp {
+    u32 key;
+    std::array<u32, 8> sharp;
+};
+
+struct VariantSlot {
+    bool invalid_seen = false; // a permutation or the draw has no valid T# in it
+    bool was_variant = false;  // a permutation has variants of it
+    std::vector<VariantKeySharp> keys; // the valid specializations seen, in the order seen
+    bool group = false;
+    u32 sel_dw = 0;
+    std::vector<u32> dsts; // flatbuf dword 0 of each class of variants (LowerImageVariants)
+};
+
+struct ImageVariants {
+    std::map<std::pair<u32, u32>, VariantSlot> slots; // (src, flags)
+    std::vector<std::pair<u32, u32>> site_slot;       // per resource; first == ~0u: none
+    std::map<u32, std::vector<VariantKeySharp>> variants; // flags -> the variants of such slots
+};
+
+ImageResource VariantSlotDesc(u32 src, u32 flags) {
+    ImageResource desc{
+        .is_depth = bool(flags & 1),
+        .is_array = bool((flags >> 1) & 1),
+        .is_r128 = bool((flags >> 2) & 1),
+        .post_op = static_cast<SharpFetchPostOp>(flags >> 3),
+    };
+    desc.sharp_fetch.summary = SharpFetch<AmdGpu::Image>::Summary::SingleLoad;
+    desc.sharp_fetch.offsets[0] = static_cast<SharpLocation>(src);
+    return desc;
+}
+
+// The variant key (ImageVariantKey) of T# dwords read as `flags` says, as the SRT program
+// computes it; 0: no valid T#.
+u32 VariantKeyOf(const std::array<u32, 8>& sharp, u32 flags) {
+    const ImageResource desc = VariantSlotDesc(0, flags);
+    const struct {
+        std::span<const u32> flattened_ud_buf;
+    } view{sharp};
+    const AmdGpu::Image image = desc.GetSharp(view);
+    return image ? ImageVariantKey(desc, image) : 0;
+}
+
+void AddVariantKey(std::vector<VariantKeySharp>& keys, u32 key, const std::array<u32, 8>& sharp) {
+    if (std::ranges::none_of(keys, [key](const VariantKeySharp& k) { return k.key == key; })) {
+        keys.push_back({key, sharp});
+    }
+}
+
+void AppendSrtOpList(Info& info, std::span<const u32> ops, u32 new_flat_dwords);
+
+// PS4Recomp: T# slots read only under conditions the CPU can evaluate. The Order: 1886's tile
+// lighting kernel reads light k's T# slots only if k < flat[659] (its light count) and bit k of
+// flat[657] is set; the slots of the other lights hold stale T#s of earlier uses. The hardware
+// never reads a T# whose instructions do not run, so such a slot is cleared (unbound) for a draw
+// whose conditions are false (SrtOp::ClearUnless): its stale specialization neither makes
+// permutations nor variants. Sound because every condition used is a function of flatbuf values
+// alone, the same values the shader reads, and every IR value read from the slot's dwords ends
+// in one of the image instructions under them.
+
+// The flatbuf dword an IR value reads (a flattened ReadConst or a user data SGPR), if any.
+std::optional<u32> FlatDwordOf(const IR::Value& v) {
+    const IR::Inst* inst = v.TryInst();
+    if (!inst) {
+        return std::nullopt;
+    }
+    if (inst->GetOpcode() == IR::Opcode::ReadConst && inst->Flags<u32>() != 0) {
+        return inst->Flags<u32>();
+    }
+    if (inst->GetOpcode() == IR::Opcode::GetUserData) {
+        return static_cast<u32>(inst->Arg(0).ScalarReg());
+    }
+    return std::nullopt;
+}
+
+// SRT value ops pushing `v` (a U1 as 0 or 1); false if it is not a function of flatbuf values.
+bool CompileSrtValue(const IR::Value& v, std::vector<u32>& ops, u32 depth) {
+    constexpr size_t MaxOps = 256;
+    if (depth > 24 || ops.size() > MaxOps) {
+        return false;
+    }
+    const auto op = [&](SrtOp o) { ops.push_back(static_cast<u32>(o)); };
+    const auto imm = [&](u32 x) {
+        op(SrtOp::Imm);
+        ops.push_back(x);
+    };
+    if (v.IsImmediate()) {
+        if (v.Type() == IR::Type::U1) {
+            imm(v.U1() ? 1 : 0);
+            return true;
+        }
+        if (v.Type() == IR::Type::U32) {
+            imm(v.U32());
+            return true;
+        }
+        return false;
+    }
+    if (const auto dw = FlatDwordOf(v)) {
+        op(SrtOp::LoadFlat);
+        ops.push_back(*dw);
+        return true;
+    }
+    const IR::Inst& inst = *v.Inst();
+    const auto arg = [&](u32 i) { return CompileSrtValue(inst.Arg(i), ops, depth + 1); };
+    const auto binary = [&](SrtOp o, bool swap = false) {
+        if (!arg(swap ? 1 : 0) || !arg(swap ? 0 : 1)) {
+            return false;
+        }
+        op(o);
+        return true;
+    };
+    const auto negated = [&](bool ok) {
+        if (ok) {
+            imm(1);
+            op(SrtOp::Xor);
+        }
+        return ok;
+    };
+    switch (inst.GetOpcode()) {
+    case IR::Opcode::ConditionRef:
+        return arg(0);
+    case IR::Opcode::BitwiseAnd32:
+    case IR::Opcode::LogicalAnd:
+        return binary(SrtOp::And);
+    case IR::Opcode::BitwiseOr32:
+    case IR::Opcode::LogicalOr:
+        return binary(SrtOp::Or);
+    case IR::Opcode::BitwiseXor32:
+    case IR::Opcode::LogicalXor:
+        return binary(SrtOp::Xor);
+    case IR::Opcode::IAdd32:
+        return binary(SrtOp::Add);
+    case IR::Opcode::ISub32:
+        return binary(SrtOp::Sub);
+    case IR::Opcode::IMul32:
+        return binary(SrtOp::Mul);
+    case IR::Opcode::ShiftLeftLogical32:
+        return binary(SrtOp::Shl);
+    case IR::Opcode::ShiftRightLogical32:
+        return binary(SrtOp::Shr);
+    case IR::Opcode::BitwiseNot32:
+        if (!arg(0)) {
+            return false;
+        }
+        op(SrtOp::Not);
+        return true;
+    case IR::Opcode::LogicalNot:
+        return negated(arg(0));
+    case IR::Opcode::BitFieldUExtract:
+        if (!arg(0) || !arg(1) || !arg(2)) {
+            return false;
+        }
+        op(SrtOp::BfeU);
+        return true;
+    case IR::Opcode::INotEqual32:
+    case IR::Opcode::IEqual32: {
+        // a != b: min(a ^ b, 1)
+        if (!binary(SrtOp::Xor)) {
+            return false;
+        }
+        imm(1);
+        op(SrtOp::UMin);
+        return inst.GetOpcode() == IR::Opcode::INotEqual32 || negated(true);
+    }
+    case IR::Opcode::ULessThan32:
+        return binary(SrtOp::ULt);
+    case IR::Opcode::UGreaterThan32:
+        return binary(SrtOp::ULt, true);
+    case IR::Opcode::UGreaterThanEqual32:
+        return negated(binary(SrtOp::ULt));
+    case IR::Opcode::ULessThanEqual32:
+        return negated(binary(SrtOp::ULt, true));
+    case IR::Opcode::SLessThan32:
+        return binary(SrtOp::SLt);
+    case IR::Opcode::SGreaterThan32:
+        return binary(SrtOp::SLt, true);
+    case IR::Opcode::SGreaterThanEqual32:
+        return negated(binary(SrtOp::SLt));
+    case IR::Opcode::SLessThanEqual32:
+        return negated(binary(SrtOp::SLt, true));
+    case IR::Opcode::SelectU1:
+        // (c & a) | (!c & b)
+        if (!arg(0) || !arg(1)) {
+            return false;
+        }
+        op(SrtOp::And);
+        if (!negated(arg(0)) || !arg(2)) {
+            return false;
+        }
+        op(SrtOp::And);
+        op(SrtOp::Or);
+        return true;
+    default:
+        return false;
+    }
+}
+
+// The conjuncts of a branch condition: a block reached only when it is true runs only if each is.
+void Conjuncts(const IR::Value& v, std::vector<IR::Value>& out, u32 depth) {
+    const IR::Inst* inst = v.TryInst();
+    if (inst && depth < 24) {
+        switch (inst->GetOpcode()) {
+        case IR::Opcode::ConditionRef:
+            return Conjuncts(inst->Arg(0), out, depth + 1);
+        case IR::Opcode::LogicalAnd:
+            Conjuncts(inst->Arg(0), out, depth + 1);
+            return Conjuncts(inst->Arg(1), out, depth + 1);
+        case IR::Opcode::SelectU1: // c ? a : false
+            if (inst->Arg(2).IsImmediate() && !inst->Arg(2).U1()) {
+                Conjuncts(inst->Arg(0), out, depth + 1);
+                return Conjuncts(inst->Arg(1), out, depth + 1);
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    out.push_back(v);
+}
+
+// Whether every value read from flatbuf dword `inst` ends in an image instruction of `sites`
+// (through the T# composites and the image handle); register writes left by the SSA rewrite do
+// not read it.
+bool OnlyFeedsSites(const IR::Inst& inst, const std::vector<const IR::Inst*>& sites, u32 depth) {
+    if (depth > 8) {
+        return false;
+    }
+    for (const IR::Use& use : inst.Uses()) {
+        const IR::Inst& user = *use.user;
+        switch (user.GetOpcode()) {
+        case IR::Opcode::SetScalarRegister:
+        case IR::Opcode::SetVectorRegister:
+            continue;
+        case IR::Opcode::CompositeConstructU32x2:
+        case IR::Opcode::CompositeConstructU32x3:
+        case IR::Opcode::CompositeConstructU32x4:
+        case IR::Opcode::ImageHandle:
+            if (!OnlyFeedsSites(user, sites, depth + 1)) {
+                return false;
+            }
+            continue;
+        default:
+            if (std::ranges::find(sites, &user) == sites.end()) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Appends SrtOp::ClearUnless for every T# slot read only under conditions of flatbuf values
+// (see above); true if it appended any.
+bool GuardImageSlots(const ResourceDiscoveryList& resources, Info& info,
+                     const IR::BlockList& post_order) {
+    // The control flow is not structured yet. A block runs only if each of its dominators ran;
+    // a dominator whose one predecessor ends in a conditional branch is entered only along one
+    // edge of it, so the branch condition (or its negation) held.
+    IR::ComputeDominators(post_order);
+    const auto conds_of = [](IR::Block* block, std::vector<IR::Value>& conjuncts) {
+        for (IR::Block* d = block;; d = d->immediate_dominator) {
+            if (d->imm_predecessors.size() == 1) {
+                const IR::Block* p = d->imm_predecessors[0];
+                if (p->imm_successors.size() == 2 && !p->branch_cond.IsEmpty() && p->cfg_block &&
+                    p->cfg_block->branch_true && p->cfg_block->branch_false &&
+                    p->cfg_block->branch_true != p->cfg_block->branch_false) {
+                    const bool on_true = p->cfg_block->branch_true->ir_block == d;
+                    if (on_true) {
+                        Conjuncts(p->branch_cond, conjuncts, 0);
+                    } else {
+                        conjuncts.push_back(IR::Value{}); // marker: the negation follows
+                        conjuncts.push_back(p->branch_cond);
+                    }
+                }
+            }
+            if (!d->immediate_dominator || d->immediate_dominator == d) {
+                break;
+            }
+        }
+    };
+    // which resources read each flatbuf dword
+    const u32 base_flat = info.srt_info.flattened_bufsize_dw;
+    std::unordered_map<u32, std::vector<size_t>> readers;
+    for (size_t i = 0; i < resources.size(); ++i) {
+        for (const auto& sharp : resources[i].sharps) {
+            for (u32 j = 0; j < sharp.num_dwords; ++j) {
+                if (const auto dw = FlatDwordOf(sharp.dwords[j])) {
+                    readers[*dw].push_back(i);
+                }
+            }
+        }
+    }
+    // the image instructions of each slot (by its first dword) and its size
+    std::map<u32, std::pair<u32, std::vector<const IR::Inst*>>> slots;
+    for (size_t i = 0; i < resources.size(); ++i) {
+        const IR::Inst& inst = *resources[i].user;
+        if (!IsImageInstruction(inst)) {
+            continue;
+        }
+        const auto fetch = ConstructSharpFetch<AmdGpu::Image>(resources[i].sharps[0]);
+        if (fetch.summary != SharpFetch<AmdGpu::Image>::Summary::SingleLoad) {
+            continue;
+        }
+        const u32 src = fetch.offsets[0];
+        const u32 nd = inst.Flags<IR::TextureInstInfo>().is_r128 ? 4u : 8u;
+        if (src + nd > base_flat) {
+            continue;
+        }
+        auto& slot = slots[src];
+        slot.first = std::max(slot.first, nd);
+        slot.second.push_back(&inst);
+    }
+    // the instructions reading each flatbuf dword
+    std::unordered_map<u32, std::vector<const IR::Inst*>> flat_reads;
+    for (const IR::Block* block : post_order) {
+        for (const IR::Inst& inst : *block) {
+            if (const auto dw = FlatDwordOf(IR::Value{const_cast<IR::Inst*>(&inst)})) {
+                flat_reads[*dw].push_back(&inst);
+            }
+        }
+    }
+    std::vector<u32> ops;
+    for (const auto& [src, slot] : slots) {
+        const auto& [nd, sites] = slot;
+        // no other resource reads the slot's dwords
+        bool alone = true;
+        for (u32 d = src; d < src + nd && alone; ++d) {
+            if (const auto it = readers.find(d); it != readers.end()) {
+                alone = std::ranges::all_of(it->second, [&](size_t r) {
+                    return std::ranges::find(sites, resources[r].user) != sites.end();
+                });
+            }
+        }
+        // nothing but those image instructions uses the values read from them
+        for (u32 d = src; d < src + nd && alone; ++d) {
+            if (const auto it = flat_reads.find(d); it != flat_reads.end()) {
+                alone = std::ranges::all_of(it->second, [&](const IR::Inst* inst) {
+                    return OnlyFeedsSites(*inst, sites, 0);
+                });
+            }
+        }
+        if (!alone) {
+            continue;
+        }
+        // the OR over the sites of the AND of each site's conditions that the CPU can evaluate
+        std::vector<std::vector<u32>> site_guards;
+        for (const IR::Inst* site : sites) {
+            std::vector<IR::Value> conjuncts;
+            conds_of(site->GetParent(), conjuncts);
+            std::vector<u32> guard;
+            u32 terms = 0;
+            for (size_t k = 0; k < conjuncts.size(); ++k) {
+                std::vector<u32> term;
+                const bool negate = conjuncts[k].IsEmpty();
+                if (negate) {
+                    ++k;
+                }
+                if (!CompileSrtValue(conjuncts[k], term, 0)) {
+                    continue;
+                }
+                if (negate) {
+                    term.insert(term.end(), {static_cast<u32>(SrtOp::Imm), 1u,
+                                             static_cast<u32>(SrtOp::Xor)});
+                }
+                guard.insert(guard.end(), term.begin(), term.end());
+                if (terms++ != 0) {
+                    guard.push_back(static_cast<u32>(SrtOp::And));
+                }
+            }
+            if (terms == 0) {
+                site_guards.clear();
+                break; // a site that may run in every draw
+            }
+            if (std::ranges::find(site_guards, guard) == site_guards.end()) {
+                site_guards.push_back(std::move(guard));
+            }
+        }
+        if (site_guards.empty()) {
+            continue;
+        }
+        for (size_t k = 0; k < site_guards.size(); ++k) {
+            ops.insert(ops.end(), site_guards[k].begin(), site_guards[k].end());
+            if (k != 0) {
+                ops.push_back(static_cast<u32>(SrtOp::Or));
+            }
+        }
+        ops.insert(ops.end(), {static_cast<u32>(SrtOp::ClearUnless), src, nd});
+    }
+    if (ops.empty()) {
+        return false;
+    }
+    LOG_INFO(Render_Recompiler, "{} of {} T# slots read only under flatbuf conditions",
+             std::ranges::count(ops, static_cast<u32>(SrtOp::ClearUnless)), slots.size());
+    AppendSrtOpList(info, ops, 0);
+    return true;
+}
+
+// Which slots get variants: the sample and read sites of T#s the flatten pass's SRT program puts
+// at a fixed flatbuf place, read only by samples and reads, of which the permutations in the pool
+// (t_image_variant_pool, those made from the same SRT program) and this draw have seen more than
+// one specialization, or one and also no valid T#, or that have variants in a permutation already,
+// and all other such slots read with the same flags. Without a pool (the first permutation of a
+// program) no slot gets variants.
+void PlanImageVariants(const ResourceDiscoveryList& resources, const Info& info, ImageVariants& out) {
+    out.site_slot.assign(resources.size(), {~0u, 0u});
+    const auto* pool = t_image_variant_pool;
+    if (!pool || pool->empty()) {
+        return;
+    }
+    const u32 base_flat = info.srt_info.flattened_bufsize_dw;
+    std::vector<u32> ineligible;
+    for (size_t i = 0; i < resources.size(); ++i) {
+        IR::Inst& inst = *resources[i].user;
+        if (!IsImageInstruction(inst)) {
+            continue;
+        }
+        const auto fetch = ConstructSharpFetch<AmdGpu::Image>(resources[i].sharps[0]);
+        if (fetch.summary != SharpFetch<AmdGpu::Image>::Summary::SingleLoad) {
+            continue;
+        }
+        const auto inst_info = inst.Flags<IR::TextureInstInfo>();
+        const u32 src = fetch.offsets[0];
+        if (src + (inst_info.is_r128 ? 4u : 8u) > base_flat) {
+            continue;
+        }
+        const IR::Opcode op = inst.GetOpcode();
+        if (op != IR::Opcode::ImageSampleRaw && op != IR::Opcode::ImageRead) {
+            ineligible.push_back(src); // a write, atomic or query reads it as one image
+            continue;
+        }
+        const u32 flags = SrtImageFlags(inst_info.is_depth, inst_info.is_array, inst_info.is_r128,
+                                        u32(resources[i].sharps[0].post_op));
+        out.site_slot[i] = {src, flags};
+        out.slots[{src, flags}];
+    }
+    std::erase_if(out.slots, [&](const auto& s) {
+        return std::ranges::find(ineligible, s.first.first) != ineligible.end();
+    });
+    if (out.slots.empty()) {
+        return;
+    }
+    const auto& program = info.srt_info.program;
+    const std::span<const u32> base_program(program.data(), program.empty() ? 0 : program.size() - 1);
+    const auto see = [&](VariantSlot& slot, const std::array<u32, 8>& sharp, u32 flags) {
+        const u32 key = VariantKeyOf(sharp, flags);
+        if (key == 0) {
+            slot.invalid_seen = true;
+        } else {
+            AddVariantKey(slot.keys, key, sharp);
+        }
+    };
+    for (auto& [at, slot] : out.slots) {
+        std::array<u32, 8> draw{};
+        const u32 nd = (at.second >> 2) & 1 ? 4 : 8;
+        std::copy_n(info.flattened_ud_buf.begin() + at.first, nd, draw.begin());
+        see(slot, draw, at.second);
+        for (const ImageVariantPool& p : *pool) {
+            if (p.base_flat_dw != base_flat || !std::ranges::equal(p.base_program, base_program)) {
+                continue;
+            }
+            for (const ImageVariantSeen& s : p.seen) {
+                if (s.src == at.first && s.flags == at.second) {
+                    see(slot, s.sharp, s.flags);
+                    slot.was_variant |= s.variant;
+                }
+            }
+        }
+        if (slot.was_variant || slot.keys.size() >= 2 || (slot.keys.size() == 1 && slot.invalid_seen)) {
+            out.variants[at.second];
+        }
+    }
+    // Slots of one kind are alike (the per-light slots of one descriptor area): once one of them
+    // changes, all get variants, so the program converges in one permutation per specialization
+    // instead of one per slot and specialization.
+    for (auto& [at, slot] : out.slots) {
+        if (!out.variants.contains(at.second)) {
+            continue;
+        }
+        slot.group = true;
+        auto& variants = out.variants[at.second];
+        for (const VariantKeySharp& k : slot.keys) {
+            AddVariantKey(variants, k.key, k.sharp);
+        }
+    }
+    std::erase_if(out.variants, [](const auto& v) { return v.second.empty(); });
+    for (auto& [flags, variants] : out.variants) {
+        std::ranges::sort(variants, {}, &VariantKeySharp::key);
+    }
+}
+
+// Appends ops of any length to the SRT program (before its End); see AppendSrtOps.
+void AppendSrtOpList(Info& info, std::span<const u32> ops, u32 new_flat_dwords) {
+    auto& program = info.srt_info.program;
+    if (!program.empty()) {
+        ASSERT(program.back() == static_cast<u32>(SrtOp::End));
+        program.pop_back();
+    }
+    program.insert(program.end(), ops.begin(), ops.end());
+    program.push_back(static_cast<u32>(SrtOp::End));
+    info.srt_info.flattened_bufsize_dw += new_flat_dwords;
+}
+
+// The image instruction of resource `site` becomes one copy per class of its slot's variants
+// (ImageVariantClass: one image binding each, none for the FMask class, whose reads are the
+// FMask constant), each guarded by its class holding the selected key and patched later with
+// `clones`; a class of several keys converts what it reads as the selected one does
+// (`post_ops`). False if the variants do not fit the stage's image slots: the caller binds the
+// slot as one image.
+bool LowerImageVariants(const ResourceDiscovery& resource, std::pair<u32, u32> at, Info& info,
+                        Descriptors& descriptors, ImageVariants& variants,
+                        std::vector<std::pair<IR::Inst*, IR::U1>>& clones,
+                        std::unordered_map<const IR::Inst*, std::vector<VariantPostOp>>& post_ops) {
+    VariantSlot& slot = variants.slots.at(at);
+    const std::vector<VariantKeySharp>& list = variants.variants.at(at.second);
+    const u32 n = static_cast<u32>(list.size());
+    std::vector<u32> class_of(n);
+    std::vector<u32> class_first; // the first key of each class
+    for (u32 v = 0; v < n; ++v) {
+        const u32 cls = ImageVariantClass(list[v].key);
+        const auto it = std::ranges::find_if(
+            class_first, [&](u32 f) { return ImageVariantClass(list[f].key) == cls; });
+        class_of[v] = static_cast<u32>(it - class_first.begin());
+        if (it == class_first.end()) {
+            class_first.push_back(v);
+        }
+    }
+    const u32 nc = static_cast<u32>(class_first.size());
+    if (n > MaxImageVariantKeys || nc > MaxImageVariants ||
+        std::ranges::all_of(list, [](const VariantKeySharp& k) { return k.key == ImageVariantKeyFmask; })) {
+        std::string keys;
+        for (const VariantKeySharp& k : list) {
+            keys += fmt::format(" {:#x}", k.key);
+        }
+        LOG_ERROR(Render_Recompiler, "T# slot at flatbuf dword {}: {} image specializations (keys{}) "
+                  "in {} classes, more than {} or {}, or FMask only; bound as one image", at.first,
+                  n, keys, nc, MaxImageVariantKeys, MaxImageVariants);
+        return false;
+    }
+    IR::Inst& inst = *resource.user;
+    const auto inst_info = inst.Flags<IR::TextureInstInfo>();
+    if (slot.dsts.empty()) {
+        if (info.images.size() + nc > NUM_IMAGES ||
+            info.srt_info.flattened_bufsize_dw + 1 + 8 * nc >= UNKNOWN_LOCATION) {
+            LOG_ERROR(Render_Recompiler, "T# slot at flatbuf dword {}: no room for {} variants; "
+                      "bound as one image", at.first, nc);
+            return false;
+        }
+        slot.sel_dw = info.srt_info.flattened_bufsize_dw;
+        for (u32 c = 0; c < nc; ++c) {
+            slot.dsts.push_back(slot.sel_dw + 1 + 8 * c);
+        }
+        std::vector<u32> ops{static_cast<u32>(SrtOp::SelectImageVariant), at.first, at.second,
+                             slot.sel_dw, n};
+        for (u32 v = 0; v < n; ++v) {
+            ops.push_back(list[v].key);
+            ops.push_back(slot.dsts[class_of[v]]);
+            info.variant_keys_seen.push_back({at.first, at.second, list[v].sharp, 1});
+        }
+        AppendSrtOpList(info, ops, 1 + 8 * nc);
+        info.RefreshFlatBuf();
+    }
+    const bool is_sample = inst.GetOpcode() == IR::Opcode::ImageSampleRaw;
+    u32 sampler_binding = 0;
+    if (is_sample) {
+        const auto& lod_prod = resource.sharps[1].post_op_data.lod_prod;
+        sampler_binding = descriptors.Add(SamplerResource{
+            .sharp_fetch = ConstructSharpFetch<AmdGpu::Sampler>(resource.sharps[1]),
+            .post_op = resource.sharps[1].post_op,
+            .post_op_tsharp_dw3_off =
+                lod_prod.IsEmpty() ? UNKNOWN_LOCATION : SharpLocationFromSource(lod_prod.Inst()),
+            .is_depth = bool(inst_info.is_depth),
+        });
+    }
+    IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
+    IR::U32 selected = ir.ReadConst(ir.CompositeConstruct(ir.Imm32(0u), ir.Imm32(0u)), ir.Imm32(0u));
+    selected.Inst()->SetFlags<u16>(static_cast<u16>(slot.sel_dw));
+    std::vector<IR::U1> is_key;
+    is_key.reserve(n);
+    for (u32 v = 0; v < n; ++v) {
+        is_key.push_back(ir.IEqual(selected, ir.Imm32(v)));
+    }
+    const IR::F32 zero = ir.Imm32(0.0f);
+    std::array<IR::F32, 4> result{zero, zero, zero, zero};
+    for (u32 c = 0; c < nc; ++c) {
+        const VariantKeySharp& first = list[class_first[c]];
+        IR::U1 hit = ir.Imm1(false);
+        u16 subkeys = 0;
+        for (u32 v = 0; v < n; ++v) {
+            if (class_of[v] == c) {
+                hit = ir.LogicalOr(hit, is_key[v]);
+                subkeys |= u16(1u << ImageVariantSubkey(list[v].key));
+            }
+        }
+        if (first.key == ImageVariantKeyFmask) {
+            // the FMask path of PatchImageSharp: the identity FMask, no texture
+            result[0] = IR::F32{ir.Select(hit, ir.BitCast<IR::F32>(ir.Imm32(0x76543210u)), result[0])};
+            result[1] = IR::F32{ir.Select(hit, ir.BitCast<IR::F32>(ir.Imm32(0xfedcba98u)), result[1])};
+            continue;
+        }
+        ImageResource image = VariantSlotDesc(slot.dsts[c], at.second);
+        image.variant = static_cast<u8>(c);
+        image.variant_src = static_cast<SharpLocation>(at.first);
+        image.variant_subkeys = subkeys;
+        const u32 image_binding = descriptors.Add(image);
+        if (info.image_sharps.size() <= image_binding) {
+            info.image_sharps.resize(image_binding + 1);
+        }
+        info.image_sharps[image_binding] = first.sharp;
+        IR::Inst* clone = &*inst.GetParent()->PrependNewInst(
+            IR::Block::InstructionList::s_iterator_to(inst), inst);
+        clone->SetArg(0, ir.Imm32(is_sample ? (image_binding | sampler_binding << 16) : image_binding));
+        clones.emplace_back(clone, hit);
+        if (std::popcount(subkeys) > 1) {
+            auto& ops = post_ops[clone];
+            for (u32 v = 0; v < n; ++v) {
+                if (class_of[v] == c) {
+                    const u32 key = list[v].key;
+                    ops.push_back({static_cast<AmdGpu::NumberConversion>((key >> 8) & 7),
+                                   bool((key >> 5) & 1), is_key[v]});
+                }
+            }
+        }
+        for (u32 k = 0; k < 4; ++k) {
+            result[k] = IR::F32{ir.Select(hit, ir.CompositeExtract(IR::Value{clone}, k), result[k])};
+        }
+    }
+    inst.ReplaceUsesWith(ir.CompositeConstruct(result[0], result[1], result[2], result[3]));
+    return true;
+}
+
+} // namespace
+
 void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resources,
-                          const Profile& profile,
-                          u64 ta_bc_base) {
+                          const Profile& profile, u64 ta_bc_base,
+                          const IR::BlockList& post_order) {
+    // PS4Recomp: slots read only under conditions of flatbuf values, cleared when those are false
+    if (GuardImageSlots(resources, info, post_order)) {
+        info.RefreshFlatBuf();
+    }
+    // PS4Recomp: the SRT program as the flatten pass made it, with those guards (LowerImageVariants
+    // identifies slots in it across the permutations of the program)
+    info.srt_base_size = static_cast<u32>(info.srt_info.program.size());
+    info.srt_base_flat_dw = info.srt_info.flattened_bufsize_dw;
+    ImageVariants image_variants;
+    PlanImageVariants(resources, info, image_variants);
+    const auto variant_slot = [&](size_t i) -> std::optional<std::pair<u32, u32>> {
+        const auto at = image_variants.site_slot[i];
+        if (at.first == ~0u || !image_variants.slots.contains(at) || !image_variants.slots.at(at).group) {
+            return std::nullopt;
+        }
+        return at;
+    };
     // Iterate over discovered resources and patch them after finding the sharp.
     // Pass 1: Track resource sharps
     Descriptors descriptors{info};
@@ -2814,6 +3516,9 @@ void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resou
             }
             PatchBufferSharp(usage, info, descriptors, profile);
         } else if (IsImageInstruction(inst)) {
+            if (variant_slot(i)) {
+                continue; // LowerImageVariants, below
+            }
             if (!PatchImageSharp(usage, info, descriptors, profile, true)) {
                 deferred.push_back(i);
             }
@@ -2857,6 +3562,20 @@ void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resou
             PatchImageSharp(resources[i], info, descriptors, profile);
         }
     }
+    // PS4Recomp: slots whose T# specialization changes between draws
+    bool has_variants = false;
+    std::unordered_map<const IR::Inst*, std::vector<VariantPostOp>> variant_post_ops;
+    for (size_t i = 0; i < resources.size(); ++i) {
+        if (const auto at = variant_slot(i)) {
+            if (LowerImageVariants(resources[i], *at, info, descriptors, image_variants, table_clones,
+                                   variant_post_ops)) {
+                lowered[i] = true;
+                has_variants = true;
+            } else {
+                PatchImageSharp(resources[i], info, descriptors, profile);
+            }
+        }
+    }
 
     // Pass 2: Patch instruction args
     for (size_t i = 0; i < resources.size(); ++i) {
@@ -2876,8 +3595,13 @@ void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resou
     if (!info.image_tables.empty()) {
         info.PadTableEntries();
     }
+    if (has_variants) {
+        info.FillImageVariants();
+    }
     for (const auto& [clone, cond] : table_clones) {
-        PatchImageArgs(*clone, info, profile, ta_bc_base, cond);
+        const auto ops = variant_post_ops.find(clone);
+        PatchImageArgs(*clone, info, profile, ta_bc_base, cond,
+                       ops == variant_post_ops.end() ? std::span<const VariantPostOp>{} : ops->second);
     }
 }
 

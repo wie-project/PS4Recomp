@@ -37,6 +37,75 @@ inline uint32_t BuildSlots(const void* indices, bool i32, uint32_t count, uint32
     return n;
 }
 
+// Triangles whose pixel shader reads parameters per vertex (gcn_shader_vertex_params_msl) take the
+// same two draws: the capture runs the vertex shader once per vertex of the range the draw's
+// indices reach (non-indexed, from the lowest index), and the expansion draws 3 vertices per
+// triangle, reading the captured vertices at slots (index - lowest index).
+//
+// How the vertices of a draw make triangles.
+enum class Assembly { List, Strip, Quads };
+
+// The most slots BuildTriangleSlots writes for `count` vertices.
+inline uint64_t MaxTriangleSlots(uint32_t count, Assembly how) {
+    return how == Assembly::Strip ? (uint64_t)(count > 2 ? count : 2) * 3
+           : how == Assembly::Quads ? (uint64_t)(count / 4) * 6
+                                    : count;
+}
+
+// Slots of a TriangleList, TriangleStrip or QuadList of `count` vertices (the index buffer values
+// of an indexed draw, 0..count-1 otherwise): 3 per complete triangle, in the order the vertices
+// make it. A strip's odd triangle n is (n, n+2, n+1), the winding of its even neighbours with n
+// first as in D3D and Vulkan; an index of all ones restarts the strip of an indexed draw (Metal
+// restarts strips there too). A quad's 4 vertices make the triangles 0 1 2 and 0 2 3, as the
+// renderer's other QuadList draws (BuildQuadListIndices); an incomplete last quad is dropped.
+// Returns the number of slots written; *first is the lowest index and *range the number of
+// vertices from it the slots reach (0 when there is no triangle).
+inline uint32_t BuildTriangleSlots(const void* indices, bool i32, uint32_t count, Assembly how, uint32_t* slots,
+                                   uint32_t* first, uint32_t* range) {
+    const uint32_t restart = i32 ? 0xffffffffu : 0xffffu;
+    auto at = [&](uint32_t i) {
+        return !indices ? i : i32 ? static_cast<const uint32_t*>(indices)[i] : static_cast<const uint16_t*>(indices)[i];
+    };
+    uint32_t n = 0;
+    if (how == Assembly::List) {
+        for (uint32_t i = 0; i < count - count % 3; ++i) slots[n++] = at(i); // an incomplete last one is dropped
+    } else if (how == Assembly::Quads) {
+        for (uint32_t q = 0; q + 4 <= count; q += 4) {
+            const uint32_t a = at(q), b = at(q + 1), c = at(q + 2), d = at(q + 3);
+            slots[n++] = a;
+            slots[n++] = b;
+            slots[n++] = c;
+            slots[n++] = a;
+            slots[n++] = c;
+            slots[n++] = d;
+        }
+    } else {
+        // start of the current strip and the triangle's number in it
+        for (uint32_t i = 0, start = 0; i < count; ++i) {
+            if (indices && at(i) == restart) {
+                start = i + 1;
+                continue;
+            }
+            if (i < start + 2) continue;
+            const uint32_t t = i - 2 - start;
+            const uint32_t a = at(i - 2), b = at(i - 1), c = at(i);
+            slots[n++] = a;
+            slots[n++] = t & 1 ? c : b;
+            slots[n++] = t & 1 ? b : c;
+        }
+    }
+    uint32_t lo = 0xffffffffu, hi = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        lo = slots[i] < lo ? slots[i] : lo;
+        hi = slots[i] > hi ? slots[i] : hi;
+    }
+    if (!n) lo = hi = 0;
+    for (uint32_t i = 0; i < n; ++i) slots[i] -= lo;
+    *first = lo;
+    *range = n ? hi - lo + 1 : 0;
+    return n;
+}
+
 // The guest draw as Metal parameters.
 struct Geometry {
     uint32_t count = 0;         // vertices (indices of an indexed draw), 3 per rectangle
@@ -48,6 +117,7 @@ struct Geometry {
     NSUInteger index_offset = 0;
     uint64_t index_length = 0; // bytes readable at index_offset (Metal 4 needs it)
     MTLIndexType index_type = MTLIndexTypeUInt16;
+    uint32_t expand_count = 0; // vertices of the expansion draw (0: 6 per rectangle of `count`)
 };
 
 // What rect_list_prep (ps4_gnm_util_passes) writes for an indirect draw.
@@ -60,6 +130,17 @@ struct IndirectParams {
     uint32_t flags; // 1: start vertex from the record, 2: start instance from it
     uint32_t vertex_start, base_instance; // otherwise
     uint32_t max_vertices;                // the capture buffer's room
+};
+
+// What tri_list_prep (ps4_gnm_util_passes) reads besides the record; it writes an IndirectRecord.
+struct TriIndirectParams {
+    uint32_t flags; // 1: base vertex (non-indexed: start vertex) from the record, 2: start instance
+                    // from it, 4: indexed, 8: 32-bit indices
+    uint32_t how;   // Assembly
+    uint32_t vertex_start, base_instance; // otherwise
+    uint32_t max_index;                   // indexed: indices readable
+    uint32_t max_slots, max_vertices;     // the slots' and the capture buffer's room
+    uint32_t pad;
 };
 
 // Buffers of the two draws.
@@ -118,7 +199,7 @@ inline void Encode(ps4gnm::GnmBackend& be, id<MTLRenderPipelineState> capture, i
     be.BindBuffer(GnmStage::Vertex, 1, b.slots, b.slots_off);
     be.BindBuffer(GnmStage::Vertex, 2, b.params, b.params_off);
     GnmDraw e;
-    e.count = g.count / 3 * 6;
+    e.count = g.expand_count ? g.expand_count : g.count / 3 * 6;
     e.instances = g.instances;
     e.base_instance = g.base_instance;
     if (b.args) {

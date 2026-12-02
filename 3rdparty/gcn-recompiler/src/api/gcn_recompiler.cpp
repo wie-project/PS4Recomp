@@ -6,6 +6,7 @@
 // RefreshGraphicsKey) and vk_rasterizer.cpp (BindBuffers/BindTextures).
 
 #include <algorithm>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -84,6 +85,7 @@ Profile ToProfile(const gcn_profile& p) {
     r.supports_amd_shader_explicit_vertex_parameter =
         p.supports_amd_shader_explicit_vertex_parameter;
     r.supports_fragment_shader_barycentric = p.supports_fragment_shader_barycentric;
+    r.supports_expanded_vertex_params = p.supports_expanded_vertex_params;
     r.supports_shader_stencil_export = p.supports_shader_stencil_export;
     r.needs_lds_barriers = p.needs_lds_barriers;
     r.needs_buffer_offsets = p.needs_buffer_offsets;
@@ -756,6 +758,43 @@ ImageTableList TableCapacity(const gcn_compile_desc& desc, std::span<const u32, 
     }
     return out;
 }
+// What the permutations in desc.pool were translated with, for LowerImageVariants
+// (Info::t_image_variant_pool): the T# of every image slot their flatten pass's SRT program put at a
+// fixed flatbuf place, and every key of such a slot's variants (Info::variant_keys_seen).
+std::vector<ImageVariantPool> ImageVariantSeenIn(const gcn_compile_desc& desc) {
+    std::vector<ImageVariantPool> out;
+    for (u32 k = 0; desc.pool && k < desc.pool_count; ++k) {
+        const gcn_shader* p = desc.pool[k];
+        if (!p || p->info.image_sharps.size() != p->info.images.size()) {
+            continue;
+        }
+        const Info& info = p->info;
+        ImageVariantPool& pool = out.emplace_back();
+        const u32 base = info.srt_base_size;
+        pool.base_program.assign(info.srt_info.program.begin(),
+                                 info.srt_info.program.begin() + (base ? base - 1 : 0));
+        pool.base_flat_dw = info.srt_base_flat_dw;
+        for (size_t i = 0; i < info.images.size(); ++i) {
+            const ImageResource& image = info.images[i];
+            const u32 flags = SrtImageFlags(image.is_depth, image.is_array, image.is_r128,
+                                            u32(image.post_op));
+            if (image.variant == NoImageVariant && image.table == NoImageTable && !image.is_written &&
+                image.sharp_fetch.summary == SharpFetch<AmdGpu::Image>::Summary::SingleLoad &&
+                image.sharp_fetch.offsets[0] + (image.is_r128 ? 4u : 8u) <= info.srt_base_flat_dw) {
+                pool.seen.push_back({image.sharp_fetch.offsets[0], flags, info.image_sharps[i], false});
+            }
+        }
+        pool.seen.insert(pool.seen.end(), info.variant_keys_seen.begin(), info.variant_keys_seen.end());
+    }
+    return out;
+}
+struct ImageVariantPoolScope {
+    explicit ImageVariantPoolScope(const std::vector<ImageVariantPool>* pool) {
+        t_image_variant_pool = pool;
+    }
+    ~ImageVariantPoolScope() { t_image_variant_pool = nullptr; }
+};
+
 // Whether a table of `pool` got no entries: the stage's slots ran out.
 bool LostTable(const ImageTableList& pool, const ImageTableList& made) {
     if (made.size() < pool.size()) {
@@ -854,6 +893,8 @@ GCN_API gcn_status gcn_compile(const gcn_compile_desc* desc, gcn_shader** out, c
             .hash = hash,
         };
         const ImageTableList capacity = TableCapacity(*desc, sh->user_data);
+        const std::vector<ImageVariantPool> seen = ImageVariantSeenIn(*desc);
+        const ImageVariantPoolScope variant_pool{&seen};
         for (const ImageTableList* pool : {&capacity, static_cast<const ImageTableList*>(nullptr)}) {
             if (pool && pool->empty()) {
                 continue;
@@ -876,6 +917,9 @@ GCN_API gcn_status gcn_compile(const gcn_compile_desc* desc, gcn_shader** out, c
         sh->info.RefreshFlatBuf();
         // Tables keep what the draw reaches (SRT counts), unused entries what they were made as.
         sh->info.PadTableEntries();
+        // Image variants hold the T# they are made for, the other images the draw's.
+        sh->info.FillImageVariants();
+        sh->info.KeepImageSharps();
         sh->spec = StageSpecialization(sh->info, sh->runtime, sh->profile, Backend::Bindings{});
         sh->info.RefreshFlatBuf();
     } catch (const std::exception& e) {
@@ -1044,6 +1088,32 @@ GCN_API void gcn_shader_get_info(const gcn_shader* s, gcn_shader_info* o) {
     o->msl_argument_buffer_entries = s->msl_bindings.num_arg_entries;
     o->tess_consts_dword_offset = info.tess_consts_dword_offset;
     o->tess_consts_ptr_base = static_cast<u32>(info.tess_consts_ptr_base);
+    if (info.hw_stage == HwStage::Fragment && s->profile.supports_expanded_vertex_params) {
+        // as EmitContext::DefineInputs declares them
+        const auto& fs = s->runtime.hw.fs;
+        const u32 clip = fs.clip_distance_emulation ? 1 : 0;
+        for (u32 i = 0; i + clip < fs.num_inputs; i++) {
+            if (!fs.inputs[i].IsDefault() &&
+                info.fs_interpolation[i].primary == Shader::Qualifier::PerVertex) {
+                o->vertex_param_locations |= 1ull << (fs.inputs[i].param_index + clip);
+            }
+        }
+        using A = IR::Attribute;
+        static constexpr std::array<std::pair<A, u32>, 7> kBary = {{
+            {A::BaryCoordSmooth, GCN_BARY_SMOOTH},
+            {A::BaryCoordPullModel, GCN_BARY_SMOOTH},
+            {A::BaryCoordSmoothCentroid, GCN_BARY_SMOOTH_CENTROID},
+            {A::BaryCoordSmoothSample, GCN_BARY_SMOOTH_SAMPLE},
+            {A::BaryCoordNoPersp, GCN_BARY_NOPERSP},
+            {A::BaryCoordNoPerspCentroid, GCN_BARY_NOPERSP_CENTROID},
+            {A::BaryCoordNoPerspSample, GCN_BARY_NOPERSP_SAMPLE},
+        }};
+        for (const auto& [attr, q] : kBary) {
+            if (info.loads.GetAny(attr)) {
+                o->barycentric_inputs |= 1u << q;
+            }
+        }
+    }
 }
 
 GCN_API uint32_t gcn_read_tess_ls_stride(const GcnShaderInfo* hs_info, const uint32_t* hs_user_data,
@@ -1450,11 +1520,49 @@ GCN_API bool gcn_shader_explain_mismatch(const gcn_shader* s, const uint32_t use
                     return true;
                 }
             }
+            // every image that differs, with the fields that differ (have/draw); like Compare, an
+            // image without a valid T# in the draw does not count
+            std::string m;
             for (size_t i = 0; i < spec.images.size(); ++i) {
-                if (!(have.images[i] == spec.images[i])) {
-                    put(fmt::format("image {}: type {}/{}", i, u32(have.images[i].type), u32(spec.images[i].type)));
-                    return true;
+                const auto& a = have.images[i];
+                const auto& b = spec.images[i];
+                if (a == b || !spec.bitset[spec.buffers.size() + i]) {
+                    continue;
                 }
+                // where the image's T# is (variant v of the slot at flatbuf dword d, or dword d),
+                // and the draw's dwords 1 and 3 there (formats; type)
+                const ImageResource& desc = tmp.images[i];
+                const bool variant = desc.variant != NoImageVariant;
+                const u32 at = variant ? u32(desc.variant_src)
+                               : desc.sharp_fetch.summary == SharpFetch<AmdGpu::Image>::Summary::SingleLoad
+                                   ? u32(desc.sharp_fetch.offsets[0])
+                                   : ~0u;
+                m += fmt::format("{}image {}", m.empty() ? "" : "; ", i);
+                if (at + 3 < tmp.flattened_ud_buf.size()) {
+                    m += fmt::format(" (dw {}{}, T# {:#x} {:#x})", at,
+                                     variant ? fmt::format(" v{}", u32(desc.variant)) : "",
+                                     tmp.flattened_ud_buf[at + 1], tmp.flattened_ud_buf[at + 3]);
+                }
+                m += ":";
+                const auto field = [&](const char* name, u32 x, u32 y) {
+                    if (x != y) {
+                        m += fmt::format(" {} {}/{}", name, x, y);
+                    }
+                };
+                field("type", u32(a.type), u32(b.type));
+                field("int", a.is_integer, b.is_integer);
+                field("storage", a.is_storage, b.is_storage);
+                field("srgb", a.is_srgb, b.is_srgb);
+                field("1d-as-2d", a.is_1d_as_2d, b.is_1d_as_2d);
+                field("fmask", a.is_fmask, b.is_fmask);
+                field("unlisted", a.variant_miss, b.variant_miss);
+                field("swizzle", std::bit_cast<u32>(a.dst_select), std::bit_cast<u32>(b.dst_select));
+                field("conversion", u32(a.num_conversion), u32(b.num_conversion));
+                field("bindings", a.num_bindings, b.num_bindings);
+            }
+            if (!m.empty()) {
+                put(m);
+                return true;
             }
             put("samplers, fmasks or bindings");
         }
@@ -1512,6 +1620,37 @@ GCN_API int gcn_shader_find_compatible(const gcn_shader* const* list, uint32_t c
         return -1;
     } catch (...) {
         return -1;
+    }
+}
+
+GCN_API uint32_t gcn_shader_fit_unbinding_variant_misses(const gcn_shader* s, const uint32_t user_data[16],
+                                                         uint32_t* flatbuf, size_t flatbuf_dw,
+                                                         const gcn_runtime_info* runtime,
+                                                         gcn_read_guest_fn read, void* ctx) {
+    if (!s || !user_data || !runtime || !flatbuf ||
+        flatbuf_dw < s->info.srt_info.flattened_bufsize_dw ||
+        s->runtime.hw_stage == HwStage::Geometry) {
+        return 0;
+    }
+    try {
+        GcnShim::GuestMemoryScope scope{read, ctx};
+        const u32 unbound = Shader::UnbindImageVariantMisses(s->info.srt_info.program, flatbuf);
+        if (unbound == 0) {
+            return 0;
+        }
+        std::array<u32, 16> ud;
+        std::memcpy(ud.data(), user_data, 64);
+        RuntimeInfo rt{};
+        if (!ToRuntimeInfo(*runtime, rt, nullptr)) {
+            return 0;
+        }
+        Info tmp = s->info;
+        tmp.user_data = std::span<const u32>(ud);
+        tmp.flattened_ud_buf.assign(flatbuf, flatbuf + s->info.srt_info.flattened_bufsize_dw);
+        const StageSpecialization spec(tmp, rt, s->profile, Backend::Bindings{});
+        return s->spec.IsCompatibleWithCapacity(spec) ? unbound : 0;
+    } catch (...) {
+        return 0;
     }
 }
 
@@ -1622,8 +1761,8 @@ u64 SpecHash(const Shader::StageSpecialization& sp,
         if (MaskBit(mask, binding++)) {
             HashMix(h, 2000 + binding);
             HashMix(h, static_cast<u64>(im.type));
-            HashMix(h, (u64(im.is_1d_as_2d) << 3) | (u64(im.is_integer) << 2) | (u64(im.is_storage) << 1) |
-                           im.is_srgb);
+            HashMix(h, (u64(im.variant_miss) << 5) | (u64(im.is_fmask) << 4) | (u64(im.is_1d_as_2d) << 3) | (u64(im.is_integer) << 2) |
+                           (u64(im.is_storage) << 1) | im.is_srgb);
             HashMap(h, im.dst_select);
             HashMix(h, static_cast<u64>(im.num_conversion));
             HashMix(h, im.num_bindings);

@@ -111,6 +111,39 @@ Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, u32 comp, u32 index) {
         ctx.profile.supports_fragment_shader_barycentric) {
         ++comp;
     }
+    if (IR::IsBarycentricCoord(attr) && ctx.profile.supports_expanded_vertex_params) {
+        // PS4Recomp: I/J from the expansion vertex shader (DefineInputs)
+        const BaryInput q = [&] {
+            switch (attr) {
+            case IR::Attribute::BaryCoordSmoothCentroid:
+                return BaryInput::SmoothCentroid;
+            case IR::Attribute::BaryCoordSmoothSample:
+                return BaryInput::SmoothSample;
+            case IR::Attribute::BaryCoordNoPersp:
+                return BaryInput::NoPersp;
+            case IR::Attribute::BaryCoordNoPerspCentroid:
+                return BaryInput::NoPerspCentroid;
+            case IR::Attribute::BaryCoordNoPerspSample:
+                return BaryInput::NoPerspSample;
+            default:
+                return BaryInput::Smooth;
+            }
+        }();
+        const Id ij = ctx.bary_ij[static_cast<u32>(q)];
+        if (attr != IR::Attribute::BaryCoordPullModel) {
+            return ctx.OpLoad(ctx.F32[1], ctx.OpAccessChain(ctx.input_f32, ij, ctx.ConstU32(comp)));
+        }
+        // (I/W, J/W, 1/W), as for the KHR barycentrics below
+        ASSERT_MSG(comp < 3, "Invalid BaryCoordPullModel component {}", comp);
+        const Id inv_w = ctx.OpLoad(
+            ctx.F32[1], ctx.OpAccessChain(ctx.input_f32, ctx.frag_coord, ctx.ConstU32(3U)));
+        if (comp == 2) {
+            return inv_w;
+        }
+        return ctx.OpFMul(ctx.F32[1],
+                          ctx.OpLoad(ctx.F32[1], ctx.OpAccessChain(ctx.input_f32, ij, ctx.ConstU32(comp))),
+                          inv_w);
+    }
     switch (attr) {
     case IR::Attribute::Position0:
         ASSERT(ctx.sw_stage == SwStage::Geometry);

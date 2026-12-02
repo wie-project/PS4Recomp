@@ -430,6 +430,10 @@ public:
     Id bary_coord_pull_model{};
     Id bary_coord_nopersp{};
     Id bary_coord_nopersp_sample{};
+    // PS4Recomp: supports_expanded_vertex_params: I/J per qualifier (BaryInput) and the three
+    // flat inputs of each per-vertex parameter
+    std::array<Id, 6> bary_ij{};
+    std::array<std::array<Id, 3>, IR::NumParams> vertex_param_inputs{};
 
     struct TextureDefinition {
         const VectorIds* data_types;

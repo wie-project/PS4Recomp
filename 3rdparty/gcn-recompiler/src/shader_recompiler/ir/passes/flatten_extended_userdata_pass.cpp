@@ -12,6 +12,7 @@
 // stores the pointer they read through, and they become reads of a guest buffer whose V# has
 // that pointer as its base.
 
+#include <algorithm>
 #include <cstring>
 #include <unordered_map>
 #include <boost/container/flat_map.hpp>
@@ -26,6 +27,7 @@
 #include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/ir/reg.h"
 #include "shader_recompiler/ir/srt_gvn_table.h"
+#include "shader_recompiler/specialization.h"
 #include "shader_recompiler/ir/value.h"
 
 namespace {
@@ -598,8 +600,12 @@ namespace Shader {
 SrtDirectMemory g_srt_direct;
 ImageAddressCheck g_image_address_check;
 
-void ForEachSrtTableRead(std::span<const u32> program, const u32* flat,
-                         const std::function<void(u64, u64)>& fn) {
+namespace {
+// Walks an SRT program's ops: fn(addr, bytes) as ForEachSrtTableRead says, on_variant(operands)
+// for each SelectImageVariant (src, flags, sel, n, then n times key, dst).
+template <class TableFn, class VariantFn>
+void WalkSrtProgram(std::span<const u32> program, const u32* flat, const TableFn& fn,
+                    const VariantFn& on_variant) {
     const auto base_of = [&](u32 vs) {
         return u64(flat[vs]) | (u64(flat[vs + 1] & 0xFFFu) << 32);
     };
@@ -697,10 +703,42 @@ void ForEachSrtTableRead(std::span<const u32> program, const u32* flat,
         case SrtOp::MergeIndices:
             pc += 3;
             break;
+        case SrtOp::SelectImageVariant:
+            on_variant(&program[pc]);
+            pc += 4 + 2 * size_t(program[pc + 3]);
+            break;
+        case SrtOp::ClearUnless:
+            pc += 2;
+            break;
         default: // value ops without operands
             break;
         }
     }
+}
+} // namespace
+
+void ForEachSrtTableRead(std::span<const u32> program, const u32* flat,
+                         const std::function<void(u64, u64)>& fn) {
+    WalkSrtProgram(program, flat, fn, [](const u32*) {});
+}
+
+u32 UnbindImageVariantMisses(std::span<const u32> program, u32* flat) {
+    u32 unbound = 0;
+    WalkSrtProgram(program, flat, [](u64, u64) {}, [&](const u32* a) {
+        const u32 flags = a[1], sel = a[2], n = a[3];
+        const u32 nd = (flags >> 2) & 1 ? 4 : 8;
+        if (flat[sel] != ~0u) {
+            return; // a variant took the T#, or none is valid (every dst is 0 then)
+        }
+        bool bound = false;
+        for (u32 v = 0; v < n; ++v) {
+            u32* dst = flat + a[4 + 2 * v + 1];
+            bound = bound || std::any_of(dst, dst + nd, [](u32 x) { return x != 0; });
+            std::fill_n(dst, nd, 0u);
+        }
+        unbound += bound;
+    });
+    return unbound;
 }
 
 static u32 ConvertF32BitsToU32(u32 bits) {
@@ -1065,6 +1103,62 @@ bool RunSrtProgram(std::span<const u32> program, const u32* user_data, u32* flat
             }
             break;
         }
+        case SrtOp::SelectImageVariant: {
+            const u32 src = program[pc++];
+            const u32 flags = program[pc++];
+            const u32 sel = program[pc++];
+            const u32 n = program[pc++];
+            const u32* variants = &program[pc];
+            pc += 2 * size_t(n);
+            const bool is_r128 = (flags >> 2) & 1;
+            const u32 nd = is_r128 ? 4 : 8;
+            ImageResource desc{
+                .is_depth = bool(flags & 1),
+                .is_array = bool((flags >> 1) & 1),
+                .is_r128 = is_r128,
+                .post_op = static_cast<SharpFetchPostOp>(flags >> 3),
+            };
+            desc.sharp_fetch.summary = SharpFetch<AmdGpu::Image>::Summary::SingleLoad;
+            desc.sharp_fetch.offsets[0] = static_cast<SharpLocation>(src);
+            struct {
+                std::span<const u32> flattened_ud_buf;
+            } view{{flat_dst, size_t(src) + nd}};
+            const AmdGpu::Image image = desc.GetSharp(view);
+            const u32 key = image ? ImageVariantKey(desc, image) : 0;
+            u32 hit = ~0u;
+            u32 home = ~0u; // where a T# of none of the keys goes: the first image binding
+            for (u32 v = 0; v < n; ++v) {
+                if (variants[2 * v] != ImageVariantKeyFmask) { // the FMask key has no binding
+                    home = variants[2 * v + 1];
+                    break;
+                }
+            }
+            for (u32 v = 0; v < n; ++v) {
+                std::fill_n(flat_dst + variants[2 * v + 1], nd, 0u);
+                if (key != 0 && variants[2 * v] == key) {
+                    hit = v;
+                }
+            }
+            for (u32 v = 0; v < n && hit == ~0u; ++v) {
+                if (ImageVariantClass(variants[2 * v]) == ImageVariantClass(key)) {
+                    home = variants[2 * v + 1];
+                    break;
+                }
+            }
+            if (key != 0 && home != ~0u) {
+                std::copy_n(flat_dst + src, nd, flat_dst + (hit != ~0u ? variants[2 * hit + 1] : home));
+            }
+            flat_dst[sel] = hit;
+            break;
+        }
+        case SrtOp::ClearUnless: {
+            const u32 dst = program[pc++];
+            const u32 count = program[pc++];
+            if (pop() == 0) {
+                std::fill_n(flat_dst + dst, count, 0u);
+            }
+            break;
+        }
         case SrtOp::BfeU: {
             const u32 count = pop();
             const u32 offset = pop();
@@ -1088,6 +1182,8 @@ bool RunSrtProgram(std::span<const u32> program, const u32* user_data, u32* flat
             case SrtOp::Xor: r = a ^ b; break;
             case SrtOp::UMin: r = a < b ? a : b; break;
             case SrtOp::UMax: r = a > b ? a : b; break;
+            case SrtOp::ULt: r = a < b; break;
+            case SrtOp::SLt: r = s32(a) < s32(b); break;
             default:
                 return false;
             }

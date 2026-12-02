@@ -221,6 +221,108 @@ kernel void rect_list_prep(device const uint* rec [[buffer(0)]], device uint* ou
     out[8] = n;
     out[9] = 1;
 }
+// Indirect triangles whose PS reads parameters per vertex (ps4_gnm_draw.mm, EncodeTriangleIndirect):
+// the slots ps4gnm_rect::BuildTriangleSlots makes on the CPU for a direct draw, made here from the
+// guest's record (indexed {count, instances, start index, base vertex, start instance},
+// non-indexed {count, instances, start vertex, start instance}), and the arguments of the capture
+// (the range of vertices the slots reach, non-indexed) and the expansion draw. One threadgroup:
+// the slots, then their lowest and highest index, then the slots made relative to the lowest.
+// An index at or past max_index reads 0; the triangles past max_index + 3 indices are made of
+// such zeros only (degenerate) and are left out. A draw whose slots or captured vertices exceed
+// their buffers draws nothing and is counted in `overflow`.
+struct TriIndirectParams {
+    uint flags; // 1: base vertex (non-indexed: start vertex) from the record, 2: start instance from it,
+                // 4: indexed, 8: 32-bit indices
+    uint how;   // ps4gnm_rect::Assembly: 0 list, 1 strip, 2 quads
+    uint vertex_start, base_instance; // otherwise
+    uint max_index;                   // indexed: indices readable at src
+    uint max_slots, max_vertices;     // the slots' and the capture buffer's room
+    uint pad;
+};
+static uint TriIndex(device const uchar* src, constant TriIndirectParams& p, uint start, uint avail, uint i) {
+    if ((p.flags & 4) == 0) return i;
+    if (i >= avail) return 0u;
+    return (p.flags & 8) != 0 ? ((device const uint*)src)[start + i] : uint(((device const ushort*)src)[start + i]);
+}
+kernel void tri_list_prep(device const uint* rec [[buffer(0)]], device const uchar* src [[buffer(1)]],
+                          device uint* out [[buffer(2)]], device uint* slots [[buffer(3)]],
+                          device atomic_uint* overflow [[buffer(4)]], constant TriIndirectParams& p [[buffer(5)]],
+                          uint tid [[thread_index_in_threadgroup]], uint nt [[threads_per_threadgroup]]) {
+    threadgroup uint written;
+    threadgroup atomic_uint lo, hi;
+    const bool indexed = (p.flags & 4) != 0;
+    const uint start = indexed ? rec[2] : 0u;
+    const uint avail = indexed && p.max_index > start ? p.max_index - start : 0u;
+    uint count = rec[0];
+    if (indexed && count > avail && count - avail > 3u) count = avail + 3u;
+    const ulong worst = p.how == 1 ? (count > 2u ? ulong(count - 2u) * 3ul : 0ul)
+                      : p.how == 2 ? ulong(count / 4u) * 6ul
+                                   : ulong(count - count % 3u);
+    const bool fits = worst <= ulong(p.max_slots);
+    const uint n = fits ? uint(worst) : 0u;
+    if (tid == 0) {
+        written = n;
+        atomic_store_explicit(&lo, 0xffffffffu, memory_order_relaxed);
+        atomic_store_explicit(&hi, 0u, memory_order_relaxed);
+        if (!fits) atomic_fetch_add_explicit(overflow, 1u, memory_order_relaxed);
+        if (fits && p.how == 1) { // a strip restarts at an index of all ones: sequential
+            const uint restart = (p.flags & 8) != 0 ? 0xffffffffu : 0xffffu;
+            uint w = 0;
+            for (uint i = 0, first = 0; i < count; ++i) {
+                const uint c = TriIndex(src, p, start, avail, i);
+                if (indexed && i < avail && c == restart) {
+                    first = i + 1;
+                    continue;
+                }
+                if (i < first + 2u) continue;
+                const uint t = i - 2u - first;
+                const uint a = TriIndex(src, p, start, avail, i - 2u), b = TriIndex(src, p, start, avail, i - 1u);
+                slots[w++] = a;
+                slots[w++] = (t & 1u) != 0 ? c : b;
+                slots[w++] = (t & 1u) != 0 ? b : c;
+            }
+            written = w;
+        }
+    }
+    if (p.how != 1) {
+        for (uint k = tid; k < n; k += nt) {
+            const uint q = k / 6u, c = k % 6u; // quads: triangles 0 1 2 and 0 2 3
+            const uint i = p.how == 2 ? 4u * q + (c == 0u || c == 3u ? 0u : c == 5u ? 3u : c == 4u ? 2u : c) : k;
+            slots[k] = TriIndex(src, p, start, avail, i);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    const uint m = written;
+    uint l = 0xffffffffu, h = 0u;
+    for (uint k = tid; k < m; k += nt) {
+        l = min(l, slots[k]);
+        h = max(h, slots[k]);
+    }
+    atomic_fetch_min_explicit(&lo, l, memory_order_relaxed);
+    atomic_fetch_max_explicit(&hi, h, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint low = m ? atomic_load_explicit(&lo, memory_order_relaxed) : 0u;
+    const uint range = m ? atomic_load_explicit(&hi, memory_order_relaxed) - low + 1u : 0u;
+    for (uint k = tid; k < m; k += nt) slots[k] -= low; // the thread's own slots of the pass above
+    if (tid != 0) return;
+    uint inst = m ? rec[1] : 0u; // no instances of nothing: a wild count would keep the GPU busy
+    if (m && inst > p.max_vertices / range) {
+        atomic_fetch_add_explicit(overflow, 1u, memory_order_relaxed);
+        inst = 0;
+    }
+    const uint base = (p.flags & 2) != 0 ? (indexed ? rec[4] : rec[3]) : p.base_instance;
+    const uint bv = (p.flags & 1) != 0 ? (indexed ? rec[3] : rec[2]) : p.vertex_start;
+    out[0] = range;
+    out[1] = inst;
+    out[2] = bv + low;
+    out[3] = base;
+    out[4] = m;
+    out[5] = inst;
+    out[6] = 0;
+    out[7] = base;
+    out[8] = range;
+    out[9] = 0; // the expansion reads the slots
+}
 // An indirect record copied with up to two fields replaced (mask bit k: field index[k] = value[k]):
 // the base vertex / start instance the CP writes to no SGPR (ps4_gnm_draw.mm, IndirectRecordOffsets).
 struct ArgsPatchParams {
@@ -293,7 +395,7 @@ bool MakeGnmUtil(id<MTLDevice> dev, GnmUtil* out, std::string* why) {
         const char* name;
         __strong id<MTLComputePipelineState>* pso;
     } kernels[] = {{"quad_list_prep", &out->quad_prep}, {"quad_list_indices", &out->quad_indices},
-                   {"rect_list_prep", &out->rect_prep},
+                   {"rect_list_prep", &out->rect_prep}, {"tri_list_prep", &out->tri_prep},
                    {"indirect_args_patch", &out->args_patch}, {"mip_level_copy", &out->mip_copy}};
     for (const auto& k : kernels) {
         id<MTLFunction> f = [out->lib newFunctionWithName:[NSString stringWithUTF8String:k.name]];
