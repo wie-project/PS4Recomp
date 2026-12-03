@@ -95,30 +95,31 @@ static void trp(void) {
 }
 
 static void file(void) {
-    const Ps4SettingsFile def = {.lang = -1, .pro = 1, .upscale = 0, .hud = 1};
+    const Ps4SettingsFile def = {.lang = -1, .pro = 1, .upscale = 0, .hud = 1, .vibration = 0};
     Ps4SettingsFile s = def;
     CHECK(!ps4_settings_file_load(g_dir, "CUSA1", "game", &s) && s.lang == -1 && s.pro == 1);
 
-    write_text("SharedSupport.cfg", "lang=2\npro=0\nupscale=1\nhud=0\n"); // presets, still asks
+    write_text("SharedSupport.cfg", "lang=2\npro=0\nupscale=1\nhud=0\nvibration=1\n"); // presets, still asks
     CHECK(!ps4_settings_file_load(g_dir, "CUSA1", "SharedSupport", &s));
-    CHECK(s.lang == 2 && !s.pro && s.upscale && !s.hud);
+    CHECK(s.lang == 2 && !s.pro && s.upscale && !s.hud && s.vibration);
 
     s = def;
     write_text("game.lang", "8\n");
     CHECK(!ps4_settings_file_load(g_dir, "CUSA1", "game", &s) && s.lang == 8);
     write_text("game.cfg", "lang=4\n");
-    CHECK(ps4_settings_file_load(g_dir, "CUSA1", "game", &s) && s.lang == 4);
+    CHECK(ps4_settings_file_load(g_dir, "CUSA1", "game", &s) && s.lang == 4 && s.vibration == 0); // older file: default kept
 
     write_text("CUSA1.cfg", "lang=1\nmetal=4\nother=x\n");
     CHECK(ps4_settings_file_load(g_dir, "CUSA1", "game", &s) && s.lang == 1 && s.metal == 4);
     s.lang = 10;
+    s.vibration = 1;
     char p[512], buf[256] = {0};
     snprintf(p, sizeof(p), "%s/CUSA1.cfg", g_dir);
     CHECK(ps4_settings_file_write(p, &s)); // keeps the lines of other writers
     FILE *f = fopen(p, "r");
     CHECK(f && fread(buf, 1, sizeof(buf) - 1, f) > 0);
     fclose(f);
-    CHECK(strstr(buf, "lang=10\n") && strstr(buf, "metal=4\n") && strstr(buf, "other=x\n"));
+    CHECK(strstr(buf, "lang=10\n") && strstr(buf, "vibration=1\n") && strstr(buf, "metal=4\n") && strstr(buf, "other=x\n"));
     snprintf(p, sizeof(p), "%s/missing/CUSA1.cfg", g_dir);
     CHECK(!ps4_settings_file_write(p, &s));
 }

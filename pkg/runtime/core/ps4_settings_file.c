@@ -7,15 +7,16 @@
 
 #define SETTINGS_FILE_MAX (64 * 1024)
 
-static const char *const kOwned[] = {"lang", "pro", "upscale", "hud"};
-#define NOWNED 4
+static const char *const kOwned[] = {"lang", "pro", "upscale", "hud", "vibration"};
+#define NOWNED 5
 
 static int owned_value(const Ps4SettingsFile *s, int k) {
     switch (k) {
     case 0: return s->lang;
     case 1: return s->pro != 0;
     case 2: return s->upscale != 0;
-    default: return s->hud != 0;
+    case 3: return s->hud != 0;
+    default: return s->vibration != 0;
     }
 }
 
@@ -43,6 +44,7 @@ bool ps4_settings_file_read(const char *path, Ps4SettingsFile *s) {
         else if (!strcmp(key, "pro")) s->pro = v != 0;
         else if (!strcmp(key, "upscale")) s->upscale = v != 0;
         else if (!strcmp(key, "hud")) s->hud = v != 0;
+        else if (!strcmp(key, "vibration")) s->vibration = v != 0;
         else if (!strcmp(key, "metal")) s->metal = (v == 3 || v == 4) ? v : 0;
     }
     fclose(f);
@@ -66,7 +68,7 @@ bool ps4_settings_file_write(const char *path, const Ps4SettingsFile *s) {
     if (tn <= 0 || (size_t)tn >= sizeof(tmp)) return false;
     FILE *out = fopen(tmp, "w");
     if (!out) return false;
-    bool written[NOWNED] = {false, false, false, false};
+    bool written[NOWNED] = {false};
     for (size_t pos = 0; pos < n;) {
         const char *line = old + pos;
         const char *nl = memchr(line, '\n', n - pos);

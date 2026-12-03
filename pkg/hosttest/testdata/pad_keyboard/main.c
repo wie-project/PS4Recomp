@@ -10,6 +10,7 @@
 #include <stdlib.h>
 
 volatile uint64_t g_ps4_videoout_flip_count;
+int ps4_host_setting_vibration(void) { return 1; }
 volatile int g_ps4_screenshot_request;
 volatile int g_ps4_gnm_dump_request;
 volatile int g_ps4_gnm_gpu_capture_request;

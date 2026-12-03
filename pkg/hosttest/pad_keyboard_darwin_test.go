@@ -16,7 +16,7 @@ func TestPadKeyboard(t *testing.T) {
 	bin := filepath.Join(t.TempDir(), "pad-keyboard")
 	const pad = "../runtime/modules/libScePad"
 	cmd := exec.Command("clang", "-O2", "-std=gnu11", "-fobjc-arc",
-		"-I../runtime/core", "-I"+pad, "-framework", "Cocoa", "-framework", "GameController",
+		"-I../runtime/core", "-I"+pad, "-framework", "Cocoa", "-framework", "GameController", "-framework", "CoreHaptics",
 		"testdata/pad_keyboard/main.c", pad+"/ps4_pad.m", pad+"/ps4_pad_motion.c", pad+"/ps4_pad_touch.c", "-o", bin)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("building pad keyboard regression: %v\n%s", err, out)

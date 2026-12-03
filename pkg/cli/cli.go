@@ -784,7 +784,7 @@ func generateNinjaBuild(cFiles []string, outDir string, includeDirs []string, ta
 			ldflags = append(ldflags, "-Wl,-x")
 		}
 		ldflags = append(ldflags,
-			"-framework", "Metal", "-framework", "Cocoa", "-framework", "QuartzCore", "-framework", "GameController", "-framework", "AudioToolbox", "-framework", "ImageIO", "-framework", "MetalFX", "-framework", "VideoToolbox", "-framework", "CoreMedia", "-framework", "CoreVideo", "-framework", "AVFoundation", "-lz", "-lcurl")
+			"-framework", "Metal", "-framework", "Cocoa", "-framework", "QuartzCore", "-framework", "GameController", "-framework", "CoreHaptics", "-framework", "AudioToolbox", "-framework", "ImageIO", "-framework", "MetalFX", "-framework", "VideoToolbox", "-framework", "CoreMedia", "-framework", "CoreVideo", "-framework", "AVFoundation", "-lz", "-lcurl")
 	} else {
 		ldflags = append(ldflags, "-Wl,--gc-sections")
 		if !debug {
@@ -1118,7 +1118,7 @@ func compileParallel(ctx context.Context, cFiles []string, outDir string, includ
 			linkArgs = append(linkArgs, "-Wl,-x")
 		}
 		linkArgs = append(linkArgs,
-			"-framework", "Metal", "-framework", "Cocoa", "-framework", "QuartzCore", "-framework", "GameController", "-framework", "AudioToolbox", "-framework", "ImageIO", "-framework", "MetalFX", "-framework", "VideoToolbox", "-framework", "CoreMedia", "-framework", "CoreVideo", "-framework", "AVFoundation", "-lz", "-lcurl")
+			"-framework", "Metal", "-framework", "Cocoa", "-framework", "QuartzCore", "-framework", "GameController", "-framework", "CoreHaptics", "-framework", "AudioToolbox", "-framework", "ImageIO", "-framework", "MetalFX", "-framework", "VideoToolbox", "-framework", "CoreMedia", "-framework", "CoreVideo", "-framework", "AVFoundation", "-lz", "-lcurl")
 	} else {
 		linkArgs = append(linkArgs, "-Wl,--gc-sections")
 		if !debug {
