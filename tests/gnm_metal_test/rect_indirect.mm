@@ -263,14 +263,16 @@ static void TriangleSlots() {
     static const uint32_t qwant[] = {0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7};
     Check(ps4gnm_rect::BuildTriangleSlots(quads, false, 9, Assembly::Quads, slots, &first, &range) == 12 &&
               first == 4 && range == 8 && !memcmp(slots, qwant, sizeof(qwant)) &&
-              ps4gnm_rect::MaxTriangleSlots(9, Assembly::Quads) == 12,
+              ps4gnm_rect::MaxTriangleSlots(9, Assembly::Quads) == 12 &&
+              ps4gnm_rect::IndirectTriangleSlots(0xffffffffu, Assembly::List) == 0xffffffffu, // no wrap
           "quad slots");
 }
 
 // tri_list_prep against BuildTriangleSlots: indexed (16- and 32-bit, a start index, indices past
 // max_index reading 0) and non-indexed records of lists, strips with a restart and quads, one large
 // enough for every thread of the group, and draws whose slots or captured vertices do not fit.
-// Preparation only, no draw.
+// An indexed draw that fits gets the slots the renderer gives it (IndirectTriangleSlots): it must
+// not overflow them. Preparation only, no draw.
 static void RunTriPrep(GnmBackend& be, id<MTLComputePipelineState> prep, const char* name) {
     using ps4gnm_rect::Assembly;
     id<MTLDevice> dev = be.Device();
@@ -323,7 +325,11 @@ static void RunTriPrep(GnmBackend& be, id<MTLComputePipelineState> prep, const c
     for (uint32_t i = 0; i < n; ++i) {
         const Case& c = cases[i];
         const ps4gnm_rect::TriIndirectParams p{c.flags | (c.indexed ? 4u : 0u) | (c.i32 ? 8u : 0u), (uint32_t)c.how, 11, 13,
-                                               c.max_index, c.max_slots, c.max_vertices, 0};
+                                               c.max_index,
+                                               c.indexed && !c.overflow
+                                                   ? (uint32_t)ps4gnm_rect::IndirectTriangleSlots(c.max_index, c.how)
+                                                   : c.max_slots,
+                                               c.max_vertices, 0};
         be.BindBuffer(GnmStage::Compute, 0, recs, i * 32);
         be.BindBuffer(GnmStage::Compute, 1, c.i32 ? i32 : i16, 0);
         be.BindBuffer(GnmStage::Compute, 2, args, i * 256);

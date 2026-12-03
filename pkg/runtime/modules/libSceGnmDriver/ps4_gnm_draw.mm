@@ -290,7 +290,9 @@ void GmCloseChain();
 // presents) wait for the queue to drain. PS4_GNM_SYNC_ENCODE=1 runs everything inline.
 // =====================================================================================
 namespace encq {
-enum class JobKind : uint8_t { Break, Draw, PassTransparent };
+// GuestWrite: the renderer's bookkeeping of a CPU write to guest memory (NotifyGuestWriteImpl); the CP
+// writes the bytes before it queues any later job.
+enum class JobKind : uint8_t { Break, Draw, PassTransparent, GuestWrite };
 struct Job {
     std::function<void()> fn;
     DrawRec* draw = nullptr; // non-null only for queued VsPs DrawEncode jobs
@@ -310,6 +312,7 @@ thread_local bool t_worker = false;
 thread_local bool t_in_job = false; // running encoder work inline (PS4_GNM_SYNC_ENCODE)
 thread_local const std::vector<Job>* t_batch = nullptr;
 thread_local size_t t_batch_idx = 0;
+thread_local uint64_t t_batch_gen = 0; // counts the batches t_batch held (it is reused)
 constexpr size_t kMaxQueued = 16384;
 
 // The encoder's state (S, g_gmem: everything encoder work touches) belongs to whoever holds
@@ -380,6 +383,7 @@ void Worker() {
         const uint64_t c0 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
         size_t n = 0;
         t_batch = &batch;
+        ++t_batch_gen;
         while (n < batch.size()) {
             @autoreleasepool {
                 Locked lk; // free for the service thread between chunks of jobs
@@ -9164,7 +9168,8 @@ bool EncodeRectListIndirect(const DrawArgs& a, const Shader::RectList& rect, uin
     return true;
 }
 
-// The slots of one indirect per-vertex parameter draw at most (4 M, 1.4 M triangles).
+// The slots of the indirect per-vertex parameter draws of one compute pass (4 M, 1.4 M triangles),
+// of one draw at most.
 constexpr uint64_t kTriSlotBytes = 16ull << 20;
 // Indirect triangles whose PS reads parameters per vertex go to the GPU path when its kernel
 // exists. Any thread.
@@ -9172,25 +9177,32 @@ bool TriIndirectAvailable() {
     return S.tri_prep_pso && BackendHas(kGnmCapCompute) && !g_indirect_kernels_off.load(std::memory_order_relaxed);
 }
 
-// Encodes the preparation of the indirect draw `a` of triangles (`how`) whose PS reads parameters
-// per vertex (tri_list_prep, behind the work that wrote its record and indices) and fills *out:
-// the indirect form of the direct path's capture of the range its indices reach and expansion by
-// slots. The draws share the capture buffer of indirect RectLists and one slots buffer, ordered as
-// EncodeRectListIndirect describes (each preparation is a compute pass of its own). Draw checked
-// the record's and an indexed draw's index buffer's guest ranges. Ends the open render pass. False:
-// nothing encoded. Encoder thread.
-bool EncodeTriangleIndirect(const DrawArgs& a, const Shader::RectList& rect, ps4gnm_rect::Assembly how,
-                            uint32_t vertex_offset, uint32_t instance_offset, ps4gnm_rect::Buffers* out) {
-    id<MTLBuffer> rec = nil, src = nil, abuf = nil;
+// The preparation (tri_list_prep) of an indirect draw of triangles whose PS reads parameters per
+// vertex: the indirect form of the direct path's capture of the range its indices reach and
+// expansion by slots. The draws share the capture buffer of indirect RectLists and one slots buffer
+// (S.tri_slots, each draw a region of it), ordered as EncodeRectListIndirect describes.
+struct TriPrep {
+    size_t job = 0; // the draw's index in encq::t_batch
+    id<MTLBuffer> rec, src, abuf;
     uint64_t rec_off = 0, src_off = 0;
     size_t aoff = 0;
-    void* p;
-    if (!GuestBuffer(a.indirect_addr, a.indexed ? 20 : 16, GuestAccess::Read, &rec, &rec_off) || (rec_off & 3))
-        return false;
-    const uint64_t isz = a.index_type == 1 ? 4 : 2;
-    if (a.indexed && (!a.index_base || !GuestBuffer(a.index_base, (uint64_t)a.max_index * isz, GuestAccess::Read, &src,
-                                                    &src_off) || (src_off % isz)))
-        return false;
+    ps4gnm_rect::TriIndirectParams params{};
+    ps4gnm_rect::Buffers bufs{};
+};
+// The preparations of one compute pass: a draw's and those of the draws queued behind it
+// (EncodeTriangleIndirect), so the render pass stays open between them. Valid for the encoder
+// batch gen (encq::t_batch_gen) while no commit gave the records' arena memory to a command
+// buffer (S.arena.taken) and no guest memory dispatch ran again (GmRerun). Encoder thread.
+struct TriPrepAhead {
+    static constexpr uint32_t kMax = 128;
+    uint64_t gen = 0, arena_taken = 0;
+    uint32_t n = 0, next = 0; // staged, the first not taken by its draw
+    TriPrep p[kMax];
+};
+TriPrepAhead& g_tri_ahead = *new TriPrepAhead;
+
+// The slots buffer and the capture buffer, made by the first draw that needs them. Encoder thread.
+bool TriPrepBuffers() {
     if (!S.rect_capture) {
         S.rect_capture = [S.dev newBufferWithLength:kRectCaptureBytes options:MTLResourceStorageModePrivate];
         S.rect_overflow = [S.dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
@@ -9207,40 +9219,77 @@ bool EncodeTriangleIndirect(const DrawArgs& a, const Shader::RectList& rect, ps4
         if (!S.tri_slots) return false;
         S.be->MakeResident(S.tri_slots, GnmResidencyClass::Builtin); // kept for the process lifetime
     }
-    TakeRectOverflows();
-    if (!S.arena.Alloc(S.dev, sizeof(ps4gnm_rect::IndirectRecord), 16, &abuf, &aoff, &p)) return false;
-    const ps4gnm_rect::TriIndirectParams params = {
-        (a.base_vertex_ud >= 0 ? 1u : 0u) | (a.start_instance_ud >= 0 ? 2u : 0u) | (a.indexed ? 4u : 0u) |
-            (a.index_type == 1 ? 8u : 0u),
-        (uint32_t)how, vertex_offset, instance_offset, a.indexed ? a.max_index : 0u,
-        (uint32_t)(kTriSlotBytes / 4), (uint32_t)(kRectCaptureBytes / rect.vertex_stride), 0};
+    return true;
+}
+
+ps4gnm_rect::Assembly TriAssembly(PrimitiveType prim) {
+    return prim == PrimitiveType::TriangleStrip ? ps4gnm_rect::Assembly::Strip
+           : prim == PrimitiveType::QuadList    ? ps4gnm_rect::Assembly::Quads
+                                                : ps4gnm_rect::Assembly::List;
+}
+
+// The slots region the indirect draw `a` needs: what tri_list_prep writes at most for an indexed
+// draw, the whole buffer otherwise (the record's count).
+uint64_t TriSlotRegion(const DrawArgs& a, ps4gnm_rect::Assembly how) {
+    constexpr uint64_t all = kTriSlotBytes / 4;
+    return a.indexed ? std::min(all, ps4gnm_rect::IndirectTriangleSlots(a.max_index, how)) : all;
+}
+
+// Stages the preparation of the indirect draw `a` (`how`), its slots in [first, first + slots) of
+// S.tri_slots: the guest buffers it reads (Draw checked the record's and an indexed draw's index
+// buffer's guest ranges) and its record in arena memory. False: nothing staged.
+bool StageTriPrep(const DrawArgs& a, const Shader::RectList& rect, ps4gnm_rect::Assembly how, uint32_t vertex_offset,
+                  uint32_t instance_offset, uint64_t first, uint64_t slots, TriPrep* t) {
+    void* p;
+    if (!GuestBuffer(a.indirect_addr, a.indexed ? 20 : 16, GuestAccess::Read, &t->rec, &t->rec_off) || (t->rec_off & 3))
+        return false;
+    const uint64_t isz = a.index_type == 1 ? 4 : 2;
+    t->src = nil;
+    t->src_off = 0;
+    if (a.indexed && (!a.index_base || !GuestBuffer(a.index_base, (uint64_t)a.max_index * isz, GuestAccess::Read, &t->src,
+                                                    &t->src_off) || (t->src_off % isz)))
+        return false;
+    if (!S.arena.Alloc(S.dev, sizeof(ps4gnm_rect::IndirectRecord), 16, &t->abuf, &t->aoff, &p)) return false;
+    t->params = {(a.base_vertex_ud >= 0 ? 1u : 0u) | (a.start_instance_ud >= 0 ? 2u : 0u) | (a.indexed ? 4u : 0u) |
+                     (a.index_type == 1 ? 8u : 0u),
+                 (uint32_t)how, vertex_offset, instance_offset, a.indexed ? a.max_index : 0u, (uint32_t)slots,
+                 (uint32_t)(kRectCaptureBytes / rect.vertex_stride), 0};
+    ps4gnm_rect::Buffers& out = t->bufs;
+    out.vertices = S.rect_capture;
+    out.vertices_off = 0;
+    out.params = t->abuf;
+    out.params_off = t->aoff + offsetof(ps4gnm_rect::IndirectRecord, params);
+    out.slots = S.tri_slots;
+    out.slots_off = (NSUInteger)(first * 4);
+    out.args = t->abuf;
+    out.args_off = t->aoff;
+    out.capture_slot = rect.capture_slot;
+    out.params_slot = rect.params_slot;
+    return true;
+}
+
+// Encodes the staged preparations in one compute pass (behind the work that wrote their records
+// and indices). Ends the open render pass. Encoder thread.
+void EncodeTriPreps(const TriPrep* t, uint32_t n) {
     const NSUInteger threads = std::min<NSUInteger>(S.tri_prep_pso.maxTotalThreadsPerThreadgroup, 1024);
     ComputeEncoder();
-    S.be->Barrier(kGnmStageDispatch, kGnmStageDispatch, kGnmScopeBuffers); // after the dispatches that wrote the record
+    S.be->Barrier(kGnmStageDispatch, kGnmStageDispatch, kGnmScopeBuffers); // after the dispatches that wrote the records
     S.be->SetComputePipeline(S.tri_prep_pso);
-    S.be->BindBuffer(GnmStage::Compute, 0, rec, rec_off);
-    S.be->BindBuffer(GnmStage::Compute, 1, a.indexed ? src : rec, a.indexed ? src_off : rec_off); // not read non-indexed
-    S.be->BindBuffer(GnmStage::Compute, 2, abuf, aoff);
-    S.be->BindBuffer(GnmStage::Compute, 3, S.tri_slots, 0);
     S.be->BindBuffer(GnmStage::Compute, 4, S.rect_overflow, 0);
-    S.be->BindBytes(GnmStage::Compute, 5, &params, sizeof(params));
-    S.be->DispatchThreads(MTLSizeMake(threads, 1, 1), MTLSizeMake(threads, 1, 1)); // one threadgroup
+    for (uint32_t i = 0; i < n; ++i) {
+        const bool indexed = (t[i].params.flags & 4) != 0;
+        S.be->BindBuffer(GnmStage::Compute, 0, t[i].rec, t[i].rec_off);
+        S.be->BindBuffer(GnmStage::Compute, 1, indexed ? t[i].src : t[i].rec, indexed ? t[i].src_off : t[i].rec_off); // not read non-indexed
+        S.be->BindBuffer(GnmStage::Compute, 2, t[i].abuf, t[i].aoff);
+        S.be->BindBuffer(GnmStage::Compute, 3, S.tri_slots, t[i].bufs.slots_off);
+        S.be->BindBytes(GnmStage::Compute, 5, &t[i].params, sizeof(t[i].params));
+        S.be->DispatchThreads(MTLSizeMake(threads, 1, 1), MTLSizeMake(threads, 1, 1)); // one threadgroup
+        LogWork("tri-prep");
+    }
     g_cstate.Reset(S.be->EncoderSerial()); // state set behind the dispatches' back
     S.be->EndEncoder();
     S.pass = PassKey{};
-    for (auto& t : S.pass_hold) t = nil;
-    out->vertices = S.rect_capture;
-    out->vertices_off = 0;
-    out->params = abuf;
-    out->params_off = aoff + offsetof(ps4gnm_rect::IndirectRecord, params);
-    out->slots = S.tri_slots;
-    out->slots_off = 0;
-    out->args = abuf;
-    out->args_off = aoff;
-    out->capture_slot = rect.capture_slot;
-    out->params_slot = rect.params_slot;
-    LogWork("tri-prep");
-    return true;
+    for (auto& h : S.pass_hold) h = nil;
 }
 
 // The shared pattern covering at least `quads` quads (up to kQuadPatternMaxQuads). Encoder thread.
@@ -11180,7 +11229,8 @@ void NotifyGuestWriteImpl(uint64_t addr, uint64_t size, bool is_fill, uint32_t f
 // The guest memory was just written by the CPU: the texture cache must see it before any
 // later draw, and after the earlier ones.
 void NotifyGuestWrite(uint64_t addr, uint64_t size, bool is_fill, uint32_t fill_value, bool cp_dma) {
-    encq::Defer([=] { NotifyGuestWriteImpl(addr, size, is_fill, fill_value, cp_dma); });
+    encq::DeferDraw([=] { NotifyGuestWriteImpl(addr, size, is_fill, fill_value, cp_dma); }, nullptr,
+                    encq::JobKind::GuestWrite);
 }
 
 void NotifyGuestWriteImpl(uint64_t addr, uint64_t size, bool is_fill, uint32_t fill_value, bool cp_dma) {
@@ -13324,6 +13374,87 @@ void EncodeGsDraw(DrawRec& r) {
     }
 }
 
+// A stage of the draw may write memory (guest memory access, a stored buffer, GDS, a storage image).
+bool StageMayWrite(const Shader* s) {
+    if (!s) return false;
+    if (s->info.uses_guest_memory) return true;
+    for (const gcn_buffer_binding& bb : s->bufs)
+        if (bb.type == GCN_BUFFER_GDS || (bb.type == GCN_BUFFER_GUEST && bb.is_written)) return true;
+    for (const gcn_image_binding& ib : s->imgs)
+        if (ib.is_storage) return true;
+    return false;
+}
+
+// The draw's vertex and instance offsets (shadPS4 GetDrawOffsets).
+void DrawOffsets(const DrawRec& r, uint32_t* vertex_offset, uint32_t* instance_offset) {
+    *vertex_offset = r.regs[0xA102]; // VGT_INDX_OFFSET
+    *instance_offset = 0;
+    const Shader* vs = r.vs;
+    if (!vs->info.has_fetch_shader) return;
+    if (*vertex_offset == 0 && vs->info.vertex_offset_sgpr >= 0 && vs->info.vertex_offset_sgpr < 16)
+        *vertex_offset = r.vs_ud[vs->info.vertex_offset_sgpr];
+    if (vs->info.instance_offset_sgpr >= 0 && vs->info.instance_offset_sgpr < 16)
+        *instance_offset = r.vs_ud[vs->info.instance_offset_sgpr];
+}
+
+// Encodes the preparation of the indirect draw r of triangles (`how`) whose PS reads parameters per
+// vertex (TriPrep) and fills *out. The indexed ones queued behind it (encq::t_batch) up to a job that
+// may write memory or need every slot are prepared in the same compute pass, each in a slots region
+// of its own: their draws take their preparation (g_tri_ahead) and the render pass stays open
+// between them (a preparation pass of each would split it). Ends the open render pass unless the
+// preparation was made with an earlier draw's. False: nothing encoded. Encoder thread.
+bool EncodeTriangleIndirect(const DrawRec& r, ps4gnm_rect::Assembly how, uint32_t vertex_offset,
+                            uint32_t instance_offset, ps4gnm_rect::Buffers* out) {
+    static const bool no_batch = getenv("PS4_GNM_NO_TRI_PREP_BATCH") != nullptr;
+    TriPrepAhead& b = g_tri_ahead;
+    if (b.next < b.n && encq::t_batch && b.gen == encq::t_batch_gen && b.arena_taken == S.arena.taken) {
+        for (uint32_t i = b.next; i < b.n; ++i) // a draw skipped before its preparation leaves its own
+            if (b.p[i].job == encq::t_batch_idx) {
+                *out = b.p[i].bufs;
+                b.next = i + 1;
+                return true;
+            }
+    }
+    b.n = b.next = 0;
+    if (!TriPrepBuffers()) return false;
+    TakeRectOverflows();
+    b.gen = encq::t_batch_gen;
+    b.arena_taken = S.arena.taken; // a commit from here on recycles the staged records
+    constexpr uint64_t all = kTriSlotBytes / 4;
+    uint64_t used = TriSlotRegion(r.args, how);
+    if (!StageTriPrep(r.args, *r.tri, how, vertex_offset, instance_offset, 0, used, &b.p[0])) return false;
+    b.p[0].job = encq::t_batch_idx;
+    b.n = 1;
+    if (!no_batch && encq::t_batch && used < all) {
+        const std::vector<encq::Job>& q = *encq::t_batch;
+        const size_t end = std::min(q.size(), encq::t_batch_idx + 1 + 256);
+        for (size_t i = encq::t_batch_idx + 1; i < end && b.n < TriPrepAhead::kMax; ++i) {
+            const encq::Job& job = q[i];
+            // a guest write's bytes are in memory already: the preparation reads them where it is
+            if (job.kind == encq::JobKind::PassTransparent || job.kind == encq::JobKind::GuestWrite) continue;
+            const DrawRec* nx = job.draw;
+            // the record and indices of a later draw stay as they are up to a job that may write memory
+            if (job.kind != encq::JobKind::Draw || !nx || nx->stage_mode != 0 || StageMayWrite(nx->vs) ||
+                StageMayWrite(nx->ps))
+                break;
+            if (!nx->args.indirect_addr || !nx->tri) continue;
+            const ps4gnm_rect::Assembly nhow = TriAssembly(nx->rs.raster.prim);
+            const uint64_t first = (used + 63) & ~63ull; // 256-byte aligned regions
+            const uint64_t slots = TriSlotRegion(nx->args, nhow);
+            if (first + slots > all) break; // (a non-indexed draw needs every slot)
+            uint32_t vo, io;
+            DrawOffsets(*nx, &vo, &io);
+            if (!StageTriPrep(nx->args, *nx->tri, nhow, vo, io, first, slots, &b.p[b.n])) break;
+            b.p[b.n++].job = i;
+            used = first + slots;
+        }
+    }
+    EncodeTriPreps(b.p, b.n);
+    *out = b.p[0].bufs;
+    b.next = 1;
+    return true;
+}
+
 // Peeks ahead through contiguous single-pass VsPs draws queued in encq::t_batch so a pass
 // opening on a subset of attachments (e.g., Z-only prepass or depthless color draw) can pre-attach
 // upcoming color/depth targets with write_mask = 0 (or depth_test = false) and merge subsequent
@@ -13926,15 +14057,9 @@ void DrawEncode(DrawRec& r) {
             return;
         }
 
-        // ---- vertex / instance offsets (shadPS4 GetDrawOffsets)
-        uint32_t vertex_offset = regs[0xA102]; // VGT_INDX_OFFSET
-        uint32_t instance_offset = 0;
-        if (vs->info.has_fetch_shader) {
-            if (vertex_offset == 0 && vs->info.vertex_offset_sgpr >= 0 && vs->info.vertex_offset_sgpr < 16)
-                vertex_offset = vs_ud[vs->info.vertex_offset_sgpr];
-            if (vs->info.instance_offset_sgpr >= 0 && vs->info.instance_offset_sgpr < 16)
-                instance_offset = vs_ud[vs->info.instance_offset_sgpr];
-        }
+        // ---- vertex / instance offsets
+        uint32_t vertex_offset, instance_offset;
+        DrawOffsets(r, &vertex_offset, &instance_offset);
 
         // ---- hazards
         // Before anything of the draw takes arena memory: what may commit here (a drain, a capture)
@@ -13973,10 +14098,8 @@ void DrawEncode(DrawRec& r) {
         uint64_t arg_off = 0;
         ps4gnm_rect::Buffers rect_bufs{};
         if (indirect && rect) {
-            const ps4gnm_rect::Assembly how = rs.raster.prim == PrimitiveType::TriangleStrip ? ps4gnm_rect::Assembly::Strip
-                                              : rs.raster.prim == PrimitiveType::QuadList  ? ps4gnm_rect::Assembly::Quads
-                                                                                           : ps4gnm_rect::Assembly::List;
-            if (!(rect->triangles ? EncodeTriangleIndirect(args, *rect, how, vertex_offset, instance_offset, &rect_bufs)
+            if (!(rect->triangles ? EncodeTriangleIndirect(r, TriAssembly(rs.raster.prim), vertex_offset, instance_offset,
+                                                           &rect_bufs)
                                   : EncodeRectListIndirect(args, *rect, vertex_offset, instance_offset, &rect_bufs))) {
                 NoteSkip(SkipReason::IndirectArgs);
                 return;
@@ -14060,9 +14183,7 @@ void DrawEncode(DrawRec& r) {
                 const uint64_t isz = args.index_type == 1 ? 4 : 2;
                 src = S.ctx->mem_base + args.index_base + (uint64_t)args.index_offset * isz; // checked above
             }
-            const ps4gnm_rect::Assembly how = rs.raster.prim == PrimitiveType::TriangleStrip ? ps4gnm_rect::Assembly::Strip
-                                              : rs.raster.prim == PrimitiveType::QuadList  ? ps4gnm_rect::Assembly::Quads
-                                                                                           : ps4gnm_rect::Assembly::List;
+            const ps4gnm_rect::Assembly how = TriAssembly(rs.raster.prim);
             const uint64_t max_slots = ps4gnm_rect::MaxTriangleSlots(args.count, how);
             void* sp;
             void* pp;
@@ -15066,6 +15187,7 @@ void GmStatMax(std::atomic<uint64_t>& m, uint64_t v) {
 }
 
 void GmRerun(GmTicket& k) {
+    g_tri_ahead.n = 0; // the re-run may write what the preparations read
     g_gm_stats.reruns++;
     static double last_verdict = 0; // the listener's time of the verdict re-run last
     if (k.miss_at > 0 && k.miss_at != last_verdict) {
