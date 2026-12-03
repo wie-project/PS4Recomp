@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 volatile uint64_t g_ps4_videoout_flip_count;
+int ps4_host_setting_vibration(void) { return 1; }
 volatile int g_ps4_screenshot_request;
 volatile int g_ps4_gnm_dump_request;
 volatile int g_ps4_gnm_gpu_capture_request;
@@ -51,5 +52,11 @@ int main(int argc, char** argv) {
     assert(ReadAtFlip(handle, 105).buttons == ORBIS_PAD_BUTTON_CIRCLE);
     assert(g_ps4_screenshot_request == 1);
     assert(ReadAtFlip(handle, 100105).buttons == ORBIS_PAD_BUTTON_CIRCLE);
+    // Rumble: argument checks, and no controller (background run) is not an error.
+    const OrbisPadVibrationParam rumble = {200, 50};
+    assert(scePadSetVibration(handle + 100, &rumble) == ORBIS_PAD_ERROR_INVALID_HANDLE);
+    assert(scePadSetVibration(handle, NULL) == ORBIS_PAD_ERROR_INVALID_ARG);
+    assert(scePadSetVibration(handle, &rumble) == 0);
+    assert(scePadClose(handle) == 0);
     return 0;
 }

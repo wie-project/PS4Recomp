@@ -107,7 +107,7 @@ Once built, launch the game by double-clicking `<GameName>.app` in Finder, or ru
 
 ### Settings
 
-The first launch of a game asks for its language, PS4 Pro mode, MetalFX upscaling and the FPS counter. The window is in your macOS language and offers the languages the game's data names (its trophy packs; every PS4 language when they are missing). Open it again with **⌘,** in the game, or by holding **Option** at launch. Upscaling and the FPS counter change at once; language and PS4 Pro mode need a restart, which the window offers.
+The first launch of a game asks for its language, PS4 Pro mode, MetalFX upscaling, the FPS counter and controller vibration. The window is in your macOS language and offers the languages the game's data names (its trophy packs; every PS4 language when they are missing). Open it again with **⌘,** in the game, or by holding **Option** at launch. Upscaling, the FPS counter and vibration change at once; language and PS4 Pro mode need a restart, which the window offers.
 
 ### Key CLI Options
 
@@ -147,6 +147,8 @@ The first launch of a game asks for its language, PS4 Pro mode, MetalFX upscalin
 ## Controls & Input Mapping
 
 PS4Recomp provides native game controller support via Apple's GameController framework (DualShock 4, DualSense, Xbox Wireless, and Nintendo Switch controllers are detected automatically over Bluetooth or USB). A DualShock 4 or DualSense touch pad reports its click and up to two finger positions, like the PS4 pad (1920x943, each new finger gets a new id).
+
+Rumble (`scePadSetVibration`) works on every controller whose GameController profile has haptics (DualShock 4, DualSense, Xbox Wireless): the large and small motor drive the left and right grip. It is off by default: turn it on with **Controller vibration** in the settings window (**⌘,**), which saves the choice for that game, or with `PS4_VIBRATION=1`.
 
 When playing without a physical controller, built-in keyboard emulation is active whenever the game window is focused:
 

@@ -9,6 +9,7 @@ typedef enum {
     ST_PRO,
     ST_UPSCALE,
     ST_HUD,
+    ST_VIBRATION,
     ST_REMEMBER,
     ST_OK,
     ST_CANCEL,

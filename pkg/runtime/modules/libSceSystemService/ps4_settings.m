@@ -3,14 +3,15 @@
 //   - system language (sceSystemServiceParamGetInt(ORBIS_SYSTEM_SERVICE_PARAM_ID_LANG)),
 //   - PS4 Pro (Neo) mode reported to the game (sceKernelIsNeoMode; on by default),
 //   - MetalFX upscaling of the presented frame,
-//   - the FPS counter.
+//   - the FPS counter,
+//   - controller vibration (scePadSetVibration; off by default).
 // Values come from ~/Library/Application Support/PS4Recomp/settings/<title id>.cfg; a Cocoa dialog
 // asks for them on the first launch and whenever Option is held at startup, and Cmd+, opens it as
 // a sheet of the game window (ps4_host_settings_show). The game reads the language and Pro mode
 // many times and keeps what it derives from them, so those two change with a restart; the others
 // change at once. Environment variables override the stored values: PS4_LANG, PS4_PRO=0|1 (or
-// PS4_NEO_MODE), PS4_UPSCALE=off|metalfx, MTL_HUD_ENABLED=0|1; PS4_NO_DIALOGS=1 never shows the
-// dialog.
+// PS4_NEO_MODE), PS4_UPSCALE=off|metalfx, MTL_HUD_ENABLED=0|1, PS4_VIBRATION=0|1; PS4_NO_DIALOGS=1 never
+// shows the dialog.
 //
 // The dialog is in the macOS user language; it offers the languages the game's data has.
 //
@@ -86,11 +87,11 @@ static NSString *text(Ps4SettingsText id) { return @(ps4_settings_text(ps4_host_
 
 // The stored choice, and the values in use: environment variables override the choice, and a
 // changed language or Pro mode is in use after a restart.
-static Ps4SettingsFile g_stored = {.lang = -1, .pro = 1, .upscale = 0, .hud = 1};
+static Ps4SettingsFile g_stored = {.lang = -1, .pro = 1, .upscale = 0, .hud = 1, .vibration = 0};
 static int g_lang, g_pro;
-static atomic_bool g_upscale, g_hud;
+static atomic_bool g_upscale, g_hud, g_vibration;
 static bool g_settings_ready;
-static struct { bool lang, pro, upscale, hud; } g_locked; // set by the environment
+static struct { bool lang, pro, upscale, hud, vibration; } g_locked; // set by the environment
 
 static bool env_set(const char *name) {
     const char *e = getenv(name);
@@ -134,7 +135,7 @@ static NSAlert *notice(Ps4SettingsText id) {
 @interface PS4SettingsForm : NSObject
 @property(nonatomic) NSAlert *alert;
 @property(nonatomic) NSPopUpButton *lang; // the items' tags are Orbis codes
-@property(nonatomic) NSButton *pro, *upscale, *hud, *remember;
+@property(nonatomic) NSButton *pro, *upscale, *hud, *vibration, *remember;
 @end
 
 @implementation PS4SettingsForm
@@ -170,9 +171,10 @@ static PS4SettingsForm *make_form(const Ps4SettingsFile *s, bool in_game) {
     f.pro = checkbox(ST_PRO, s->pro, g_locked.pro);
     f.upscale = checkbox(ST_UPSCALE, s->upscale, g_locked.upscale);
     f.hud = checkbox(ST_HUD, s->hud, g_locked.hud);
+    f.vibration = checkbox(ST_VIBRATION, s->vibration, g_locked.vibration);
     f.remember = checkbox(ST_REMEMBER, true, false);
     NSStackView *stack = [NSStackView stackViewWithViews:@[
-        [NSTextField labelWithString:text(ST_LANGUAGE)], f.lang, f.pro, f.upscale, f.hud, f.remember
+        [NSTextField labelWithString:text(ST_LANGUAGE)], f.lang, f.pro, f.upscale, f.hud, f.vibration, f.remember
     ]];
     stack.orientation = NSUserInterfaceLayoutOrientationVertical;
     stack.alignment = NSLayoutAttributeLeading;
@@ -200,6 +202,7 @@ static void read_form(PS4SettingsForm *f, Ps4SettingsFile *s) {
     if (!g_locked.pro) s->pro = f.pro.state == NSControlStateValueOn;
     if (!g_locked.upscale) s->upscale = f.upscale.state == NSControlStateValueOn;
     if (!g_locked.hud) s->hud = f.hud.state == NSControlStateValueOn;
+    if (!g_locked.vibration) s->vibration = f.vibration.state == NSControlStateValueOn;
 }
 
 // What the form shows: the stored choice, and the value in use for an option the environment sets.
@@ -209,6 +212,7 @@ static Ps4SettingsFile shown_settings(const Ps4SettingsFile *stored) {
     if (g_locked.pro) s.pro = g_pro;
     if (g_locked.upscale) s.upscale = atomic_load(&g_upscale);
     if (g_locked.hud) s.hud = atomic_load(&g_hud);
+    if (g_locked.vibration) s.vibration = atomic_load(&g_vibration);
     return s;
 }
 
@@ -241,11 +245,13 @@ void ps4_host_settings_init(void) {
     g_locked.pro = env_set("PS4_PRO") || env_set("PS4_NEO_MODE");
     g_locked.upscale = env_set("PS4_UPSCALE");
     g_locked.hud = env_set("MTL_HUD_ENABLED");
+    g_locked.vibration = env_set("PS4_VIBRATION");
     g_lang = env_lang;
     g_pro = env_set("PS4_NEO_MODE") ? getenv("PS4_NEO_MODE")[0] == '1'
                                     : g_locked.pro && strcmp(getenv("PS4_PRO"), "0") != 0;
     atomic_store(&g_upscale, g_locked.upscale && strcasecmp(getenv("PS4_UPSCALE"), "metalfx") == 0);
     atomic_store(&g_hud, g_locked.hud && strcmp(getenv("MTL_HUD_ENABLED"), "0") != 0);
+    atomic_store(&g_vibration, g_locked.vibration && strcmp(getenv("PS4_VIBRATION"), "0") != 0);
 
     const bool option_held = ([NSEvent modifierFlags] & NSEventModifierFlagOption) != 0;
     if ((!stored || option_held) && ps4_host_settings_available() && !getenv("PS4_LANG")) {
@@ -262,9 +268,11 @@ void ps4_host_settings_init(void) {
     if (!g_locked.pro) g_pro = s.pro;
     if (!g_locked.upscale) atomic_store(&g_upscale, s.upscale != 0);
     if (!g_locked.hud) atomic_store(&g_hud, s.hud != 0);
+    if (!g_locked.vibration) atomic_store(&g_vibration, s.vibration != 0);
     g_settings_ready = true;
-    fprintf(stderr, "[ps4-settings] language %d, PS4 Pro mode %s, MetalFX upscaling %s, FPS HUD %s\n", g_lang,
-            g_pro ? "on" : "off", atomic_load(&g_upscale) ? "on" : "off", atomic_load(&g_hud) ? "on" : "off");
+    fprintf(stderr, "[ps4-settings] language %d, PS4 Pro mode %s, MetalFX upscaling %s, FPS HUD %s, vibration %s\n",
+            g_lang, g_pro ? "on" : "off", atomic_load(&g_upscale) ? "on" : "off", atomic_load(&g_hud) ? "on" : "off",
+            atomic_load(&g_vibration) ? "on" : "off");
 }
 
 bool ps4_host_settings_available(void) { return getenv("PS4_NO_DIALOGS") == NULL; }
@@ -312,6 +320,7 @@ void ps4_host_settings_show(void *ns_window, void (*closed)(void)) {
         read_form(f, &s);
         if (!g_locked.upscale) atomic_store(&g_upscale, s.upscale != 0);
         if (!g_locked.hud) atomic_store(&g_hud, s.hud != 0);
+        if (!g_locked.vibration) atomic_store(&g_vibration, s.vibration != 0);
         if (f.remember.state != NSControlStateValueOn) {
             // Only for this run: the language and Pro mode cannot change in it.
             s.lang = g_stored.lang;
@@ -354,4 +363,9 @@ int ps4_host_setting_upscale(void) {
 int ps4_host_setting_hud(void) {
     ps4_host_settings_init();
     return atomic_load(&g_hud);
+}
+
+int ps4_host_setting_vibration(void) {
+    ps4_host_settings_init();
+    return atomic_load(&g_vibration);
 }

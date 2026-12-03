@@ -1,4 +1,5 @@
 #import <Cocoa/Cocoa.h>
+#import <CoreHaptics/CoreHaptics.h>
 #import <GameController/GameController.h>
 #include <IOKit/hidsystem/IOLLEvent.h>
 #include <errno.h>
@@ -157,6 +158,168 @@ static PadHandleSlot *find_slot(int32_t handle) {
   return NULL;
 }
 
+// The controller the pad reads come from (call inside an autorelease pool). Automated background
+// runs (PS4_BACKGROUND_WINDOW) take input only from the debug scripts: they must neither react to
+// the user's gamepad nor have it override scripted sticks, and they do not rumble it.
+static GCController *pad_controller(void) {
+  static int background = -1;
+  if (background < 0) background = getenv("PS4_BACKGROUND_WINDOW") != NULL;
+  return background ? nil : [GCController controllers].firstObject;
+}
+
+// Rumble (scePadSetVibration). The pad's large motor (left grip, low frequency) and small motor
+// (right grip, high frequency) are played as continuous haptic events, one CoreHaptics engine per
+// grip, on any controller whose GameController profile has haptics (DualShock 4, DualSense, Xbox).
+// A controller with a single haptic locality plays the stronger motor. The levels last until the
+// game changes them, as on the console. The settings window's vibration option (PS4_VIBRATION; off
+// by default) turns it on and off while the game runs; the game's levels are kept meanwhile.
+// All rumble state is guarded by g_pad_mutex.
+static uint8_t g_rumble_want[2];  // large, small as last set by the game (0..255)
+static uint8_t g_rumble_level[2]; // what each player plays now (0 = stopped)
+static __strong GCController *g_rumble_controller;
+static __strong CHHapticEngine *g_rumble_engine[2];
+static __strong id<CHHapticPatternPlayer> g_rumble_player[2];
+static int g_rumble_built;  // engines were built (or found impossible) for g_rumble_controller
+static int g_rumble_split;  // two grips; otherwise engine 0 plays max(large, small)
+static int g_rumble_errors; // logged CoreHaptics errors
+// Engine resets and stops arrive on a CoreHaptics queue: they only flag a rebuild, for the
+// engines of generation g_rumble_gen (stopping old engines must not flag the new ones).
+static volatile int g_rumble_reset;
+static volatile unsigned g_rumble_gen;
+static void rumble_atexit(void);
+
+static void rumble_error(const char *what, NSError *err) {
+  if (g_rumble_errors++ < 8) fprintf(stderr, "[pad] rumble: %s failed: %s\n", what, err.localizedDescription.UTF8String);
+}
+
+static void rumble_drop(void) {
+  __atomic_add_fetch(&g_rumble_gen, 1, __ATOMIC_ACQ_REL);
+  for (int i = 0; i < 2; i++) {
+    if (g_rumble_level[i]) [g_rumble_player[i] stopAtTime:CHHapticTimeImmediate error:nil];
+    [g_rumble_engine[i] stopWithCompletionHandler:nil];
+    g_rumble_player[i] = nil;
+    g_rumble_engine[i] = nil;
+    g_rumble_level[i] = 0;
+  }
+}
+
+// An engine at one locality playing a continuous event at full intensity, scaled by the
+// intensity control. A plain pattern player, not an advanced one: macOS 27.3's gamecontrollerd
+// rejects the sequence an advanced player loads ("unexpected class 'AVHapticEvent'") and drops the
+// connection, while a plain player's events reach the controller.
+static int rumble_build_motor(int i, GCDeviceHaptics *haptics, GCHapticsLocality locality) {
+  CHHapticEngine *engine = [haptics createEngineWithLocality:locality];
+  if (!engine) return 0;
+  const unsigned gen = __atomic_load_n(&g_rumble_gen, __ATOMIC_ACQUIRE);
+  void (^flag)(void) = ^{
+    if (__atomic_load_n(&g_rumble_gen, __ATOMIC_ACQUIRE) == gen) __atomic_store_n(&g_rumble_reset, 1, __ATOMIC_RELEASE);
+  };
+  engine.resetHandler = flag;
+  engine.stoppedHandler = ^(CHHapticEngineStoppedReason reason) {
+    (void)reason;
+    flag();
+  };
+  NSError *err = nil;
+  if (![engine startAndReturnError:&err]) {
+    rumble_error("engine start", err);
+    return 0;
+  }
+  CHHapticEventParameter *full = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity
+                                                                                value:1.0f];
+  CHHapticEvent *event = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous
+                                                       parameters:@[ full ]
+                                                     relativeTime:0
+                                                         duration:GCHapticDurationInfinite];
+  CHHapticPattern *pattern = [[CHHapticPattern alloc] initWithEvents:@[ event ] parameters:@[] error:&err];
+  id<CHHapticPatternPlayer> player = pattern ? [engine createPlayerWithPattern:pattern error:&err] : nil;
+  if (!player) {
+    rumble_error("pattern player", err);
+    [engine stopWithCompletionHandler:nil];
+    return 0;
+  }
+  g_rumble_engine[i] = engine;
+  g_rumble_player[i] = player;
+  return 1;
+}
+
+// Brings the controller's motors to g_rumble_want (g_pad_mutex held, inside an autorelease pool).
+// Cheap when nothing changed, so it also runs on every pad read: that follows a controller swap or
+// an engine reset while the game holds a level.
+static void rumble_sync(GCController *controller) {
+  if (!ps4_host_setting_vibration()) {
+    if (g_rumble_built) {
+      rumble_drop();
+      g_rumble_built = 0;
+    }
+    return;
+  }
+  const int reset = __atomic_exchange_n(&g_rumble_reset, 0, __ATOMIC_ACQ_REL);
+  if (controller != g_rumble_controller || reset) {
+    rumble_drop();
+    g_rumble_controller = controller;
+    g_rumble_built = 0;
+  }
+  if (!g_rumble_built) {
+    if (!controller || (!g_rumble_want[0] && !g_rumble_want[1])) return; // no engine before the first rumble
+    g_rumble_built = 1;
+    static int exit_hook;
+    if (!exit_hook) exit_hook = atexit(rumble_atexit) == 0;
+    GCDeviceHaptics *haptics = controller.haptics;
+    NSSet<GCHapticsLocality> *localities = haptics.supportedLocalities;
+    g_rumble_split = [localities containsObject:GCHapticsLocalityLeftHandle] &&
+                     [localities containsObject:GCHapticsLocalityRightHandle];
+    int motors = 0;
+    if (g_rumble_split) {
+      motors = rumble_build_motor(0, haptics, GCHapticsLocalityLeftHandle) +
+               rumble_build_motor(1, haptics, GCHapticsLocalityRightHandle);
+    } else if (haptics) {
+      motors = rumble_build_motor(0, haptics, GCHapticsLocalityDefault);
+    }
+    if (!reset) {
+      fprintf(stderr, "[pad] rumble on '%s': %d motor(s)%s\n", controller.vendorName.UTF8String, motors,
+              haptics ? "" : " (no haptics)");
+    }
+  }
+  const uint8_t big = g_rumble_want[0] > g_rumble_want[1] ? g_rumble_want[0] : g_rumble_want[1];
+  const uint8_t want[2] = {g_rumble_split ? g_rumble_want[0] : big, g_rumble_split ? g_rumble_want[1] : 0};
+  for (int i = 0; i < 2; i++) {
+    id<CHHapticPatternPlayer> player = g_rumble_player[i];
+    if (!player || want[i] == g_rumble_level[i]) continue;
+    NSError *err = nil;
+    if (want[i] == 0) {
+      if (![player stopAtTime:CHHapticTimeImmediate error:&err]) rumble_error("stop", err);
+      g_rumble_level[i] = 0;
+      continue;
+    }
+    CHHapticDynamicParameter *level =
+        [[CHHapticDynamicParameter alloc] initWithParameterID:CHHapticDynamicParameterIDHapticIntensityControl
+                                                        value:want[i] / 255.0f
+                                                 relativeTime:0];
+    if (![player sendParameters:@[ level ] atTime:CHHapticTimeImmediate error:&err]) rumble_error("intensity", err);
+    if (!g_rumble_level[i] && ![player startAtTime:CHHapticTimeImmediate error:&err]) {
+      rumble_error("start", err);
+      continue;
+    }
+    g_rumble_level[i] = want[i];
+  }
+}
+
+// Sets the motor levels and applies them (g_pad_mutex held).
+static void rumble_set(uint8_t large, uint8_t small) {
+  g_rumble_want[0] = large;
+  g_rumble_want[1] = small;
+  @autoreleasepool {
+    rumble_sync(pad_controller());
+  }
+}
+
+// A pad must not keep rumbling after the game quits.
+static void rumble_atexit(void) {
+  if (pthread_mutex_trylock(&g_pad_mutex) != 0) return;
+  rumble_set(0, 0);
+  pthread_mutex_unlock(&g_pad_mutex);
+}
+
 int32_t scePadInit(void) {
   pthread_mutex_lock(&g_pad_mutex);
   if (!g_pad_inited) {
@@ -219,6 +382,11 @@ int32_t scePadClose(int32_t handle) {
   for (int i = 0; i < MAX_PAD_HANDLES; i++) {
     if (g_pad_slots[i].in_use && g_pad_slots[i].handle == handle) {
       g_pad_slots[i].in_use = 0;
+      int standard_open = 0;
+      for (int k = 0; k < MAX_PAD_HANDLES; k++) {
+        standard_open |= g_pad_slots[k].in_use && g_pad_slots[k].port_type != ORBIS_PAD_PORT_TYPE_SPECIAL;
+      }
+      if (!standard_open) rumble_set(0, 0); // nobody left to stop the motors
       pthread_mutex_unlock(&g_pad_mutex);
       return 0;
     }
@@ -658,15 +826,8 @@ int32_t scePadReadState(int32_t handle, OrbisPadData *data) {
   PadMotionSample motion = virtual_sample(script_us);
   ps4_pad_touch_input touch_in = {{0, 0}, {0, 0}, false, false};
   @autoreleasepool {
-    GCController *controller = nil;
-    // Automated background runs (PS4_BACKGROUND_WINDOW) take input only from the scripts above:
-    // they must neither react to the user's gamepad nor have it override scripted sticks.
-    static int background = -1;
-    if (background < 0) background = getenv("PS4_BACKGROUND_WINDOW") != NULL;
-    NSArray<GCController *> *controllers = background ? @[] : [GCController controllers];
-    if (controllers.count > 0) {
-      controller = controllers.firstObject;
-    }
+    GCController *controller = pad_controller();
+    rumble_sync(controller);
 
     if (controller && controller.extendedGamepad) {
       GCExtendedGamepad *gp = controller.extendedGamepad;
@@ -976,9 +1137,18 @@ int32_t scePadSetLightBar(int32_t handle, const OrbisPadColor *pParam) {
 }
 
 int32_t scePadSetVibration(int32_t handle, const OrbisPadVibrationParam *pParam) {
-  (void)handle;
-  (void)pParam;
-  return 0;
+  pthread_mutex_lock(&g_pad_mutex);
+  const PadHandleSlot *slot = find_slot(handle);
+  int32_t ret = 0;
+  if (!slot) {
+    ret = ORBIS_PAD_ERROR_INVALID_HANDLE;
+  } else if (!pParam) {
+    ret = ORBIS_PAD_ERROR_INVALID_ARG;
+  } else if (slot->port_type != ORBIS_PAD_PORT_TYPE_SPECIAL) { // a special port has no motors
+    rumble_set(pParam->largeMotor, pParam->smallMotor);
+  }
+  pthread_mutex_unlock(&g_pad_mutex);
+  return ret;
 }
 
 int32_t scePadDeviceClassGetExtendedInformation(int32_t handle, void *pExtInfo) {
