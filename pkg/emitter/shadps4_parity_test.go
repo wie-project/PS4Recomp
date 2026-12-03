@@ -35,6 +35,8 @@ var auditedShadPS4Libraries = []string{
 	"hmd/hmd_setup_dialog.cpp",
 	"hmd/vrservicedialog.cpp",
 	"ime/error_dialog.cpp",
+	"ime/ime.cpp",
+	"ime/ime_dialog.cpp",
 	"invitation_dialog",
 	"jpeg",
 	"kernel/coredump",
