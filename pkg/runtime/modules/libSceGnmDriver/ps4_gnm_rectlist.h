@@ -52,6 +52,12 @@ inline uint64_t MaxTriangleSlots(uint32_t count, Assembly how) {
                                     : count;
 }
 
+// The most slots tri_list_prep writes for an indexed draw whose index buffer holds max_index
+// indices: it reads at most 3 past them (as 0).
+inline uint64_t IndirectTriangleSlots(uint32_t max_index, Assembly how) {
+    return MaxTriangleSlots(max_index > 0xfffffffcu ? 0xffffffffu : max_index + 3, how);
+}
+
 // Slots of a TriangleList, TriangleStrip or QuadList of `count` vertices (the index buffer values
 // of an indexed draw, 0..count-1 otherwise): 3 per complete triangle, in the order the vertices
 // make it. A strip's odd triangle n is (n, n+2, n+1), the winding of its even neighbours with n
