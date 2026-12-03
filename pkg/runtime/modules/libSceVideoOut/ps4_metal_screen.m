@@ -224,7 +224,7 @@ static int metal_screen_init_main(int width, int height, const char *title) {
         g_metalLayer = [CAMetalLayer layer];
         g_metalLayer.device = g_device;
         g_metalLayer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-        g_metalLayer.framebufferOnly = NO;
+        g_metalLayer.framebufferOnly = YES;
         g_metalLayer.contentsGravity = kCAGravityResizeAspect;
         g_metalLayer.backgroundColor = NSColor.blackColor.CGColor;
         // The frame holds sRGB values; the tag declares that, so macOS colour-matches the layer to
@@ -488,6 +488,30 @@ static void presenter_drain(void);
 
 static void presented_one(void); // counts a frame put on a drawable (see the presenter)
 
+static id<MTLRenderPipelineState> gamma_pipeline(bool copy);
+
+static bool draw_screen_texture(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
+    id<MTLRenderPipelineState> pso = gamma_pipeline(true);
+    if (!pso) return false;
+
+    const NSUInteger w = MIN(g_screenTexture.width, drawable.texture.width);
+    const NSUInteger h = MIN(g_screenTexture.height, drawable.texture.height);
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = drawable.texture;
+    rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    [enc setRenderPipelineState:pso];
+    [enc setViewport:(MTLViewport){0, 0, (double)w, (double)h, 0, 1}];
+    const float prm[4] = {0, 0, 0, 0};
+    [enc setFragmentBytes:prm length:sizeof(prm) atIndex:0];
+    [enc setFragmentTexture:g_screenTexture atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    return true;
+}
+
 int ps4_metal_screen_present_frame(const void *pixels, size_t pitch, int width, int height) {
     if (!g_inited) {
         if (ps4_metal_screen_init(width, height, "PS4Recomp - Native Metal Display") != 0) {
@@ -526,19 +550,7 @@ int ps4_metal_screen_present_frame(const void *pixels, size_t pitch, int width, 
         id<CAMetalDrawable> drawable = next_drawable_timed();
         if (drawable) {
             id<MTLCommandBuffer> commandBuffer = [g_commandQueue commandBuffer];
-            id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
-            NSUInteger cw = MIN((NSUInteger)g_width, drawable.texture.width);
-            NSUInteger ch = MIN((NSUInteger)g_height, drawable.texture.height);
-            [blit copyFromTexture:g_screenTexture
-                      sourceSlice:0
-                      sourceLevel:0
-                     sourceOrigin:MTLOriginMake(0, 0, 0)
-                       sourceSize:MTLSizeMake(cw, ch, 1)
-                        toTexture:drawable.texture
-                 destinationSlice:0
-                 destinationLevel:0
-                destinationOrigin:MTLOriginMake(0, 0, 0)];
-            [blit endEncoding];
+            if (!draw_screen_texture(commandBuffer, drawable)) return -1;
 
             [commandBuffer presentDrawable:drawable];
             ps4_present_stats_on_submit(pstats(), CACurrentMediaTime());
@@ -587,21 +599,9 @@ int ps4_metal_screen_present_texture(void *texture) {
              destinationSlice:0
              destinationLevel:0
             destinationOrigin:MTLOriginMake(0, 0, 0)];
-        id<CAMetalDrawable> drawable = next_drawable_timed();
-        if (drawable) {
-            NSUInteger cw = MIN((NSUInteger)g_width, drawable.texture.width);
-            NSUInteger ch = MIN((NSUInteger)g_height, drawable.texture.height);
-            [blit copyFromTexture:src
-                      sourceSlice:0
-                      sourceLevel:0
-                     sourceOrigin:MTLOriginMake(0, 0, 0)
-                       sourceSize:MTLSizeMake(cw, ch, 1)
-                        toTexture:drawable.texture
-                 destinationSlice:0
-                 destinationLevel:0
-                destinationOrigin:MTLOriginMake(0, 0, 0)];
-        }
         [blit endEncoding];
+        id<CAMetalDrawable> drawable = next_drawable_timed();
+        if (drawable && !draw_screen_texture(commandBuffer, drawable)) return -1;
         if (drawable) {
             [commandBuffer presentDrawable:drawable];
             ps4_present_stats_on_submit(pstats(), CACurrentMediaTime());
@@ -745,6 +745,7 @@ static id<MTLTexture> upscale_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src
 // Output gamma (sceVideoOutAdjustColor), see ps4_output_gamma.h. 1.0 presents the frame as is.
 static _Atomic uint32_t g_gamma_bits = 0x3f800000u; // 1.0f
 static id<MTLRenderPipelineState> g_gamma_pso;
+static id<MTLRenderPipelineState> g_copy_pso;
 
 void ps4_metal_screen_set_gamma(float gamma) {
     uint32_t bits;
@@ -759,8 +760,15 @@ static float current_gamma(void) {
     return g;
 }
 
-static id<MTLRenderPipelineState> gamma_pipeline(void) {
-    if (g_gamma_pso) return g_gamma_pso;
+static id<MTLRenderPipelineState> gamma_pipeline(bool copy) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
+    id<MTLRenderPipelineState> __strong *pso = copy ? &g_copy_pso : &g_gamma_pso;
+    if (*pso) {
+        id<MTLRenderPipelineState> result = *pso;
+        pthread_mutex_unlock(&lock);
+        return result;
+    }
     static NSString *const src = @"#include <metal_stdlib>\n"
                                   "using namespace metal;\n"
                                   "struct VOut { float4 pos [[position]]; };\n"
@@ -770,6 +778,13 @@ static id<MTLRenderPipelineState> gamma_pipeline(void) {
                                   "}\n"
                                   "// prm: xy = destination origin of the frame, z = encoding exponent (ps4_output_gamma_param), w = 1 if the source\n"
                                   "// view already decodes sRGB\n"
+                                  "fragment float4 copy_fs(VOut in [[stage_in]], texture2d<float> src [[texture(0)]],\n"
+                                  "                        constant float4& prm [[buffer(0)]]) {\n"
+                                  "    float4 c = src.read(uint2(in.pos.xy - prm.xy));\n"
+                                  "    if (prm.w > 0.5)\n"
+                                  "        c.rgb = select(1.055 * pow(c.rgb, 1.0 / 2.4) - 0.055, 12.92 * c.rgb, c.rgb <= 0.0031308);\n"
+                                  "    return c;\n"
+                                  "}\n"
                                   "fragment float4 gamma_fs(VOut in [[stage_in]], texture2d<float> src [[texture(0)]],\n"
                                   "                         constant float4& prm [[buffer(0)]]) {\n"
                                   "    float3 e = src.read(uint2(in.pos.xy - prm.xy)).rgb;\n"
@@ -781,15 +796,20 @@ static id<MTLRenderPipelineState> gamma_pipeline(void) {
     id<MTLLibrary> lib = [g_device newLibraryWithSource:src options:nil error:&err];
     if (!lib) {
         fprintf(stderr, "[metal-screen] gamma shader: %s\n", err.localizedDescription.UTF8String);
+        pthread_mutex_unlock(&lock);
         return nil;
     }
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
     d.vertexFunction = [lib newFunctionWithName:@"gamma_vs"];
-    d.fragmentFunction = [lib newFunctionWithName:@"gamma_fs"];
+    d.fragmentFunction = [lib newFunctionWithName:copy ? @"copy_fs" : @"gamma_fs"];
     d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-    g_gamma_pso = [g_device newRenderPipelineStateWithDescriptor:d error:&err];
-    if (!g_gamma_pso) fprintf(stderr, "[metal-screen] gamma pipeline: %s\n", err.localizedDescription.UTF8String);
-    return g_gamma_pso;
+    *pso = [g_device newRenderPipelineStateWithDescriptor:d error:&err];
+    if (!*pso)
+        fprintf(stderr, "[metal-screen] %s pipeline: %s\n",
+                copy ? "copy" : "gamma", err.localizedDescription.UTF8String);
+    id<MTLRenderPipelineState> result = *pso;
+    pthread_mutex_unlock(&lock);
+    return result;
 }
 
 static bool is_srgb_format(MTLPixelFormat f) {
@@ -952,7 +972,7 @@ static void present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, long sho
         const NSUInteger iw = img.width, ih = img.height;
         const float gamma = current_gamma();
         const float gamma_prm_z = ps4_output_gamma_param(gamma);
-        id<MTLRenderPipelineState> gamma_pso = fabsf(gamma - 1.0f) > 0.001f ? gamma_pipeline() : nil;
+        id<MTLRenderPipelineState> gamma_pso = fabsf(gamma - 1.0f) > 0.001f ? gamma_pipeline(false) : nil;
         const bool shot_gamma = shot_idx >= 0 && gamma_pso && screenshot_after_gamma();
         id<MTLTexture> shot = nil;
         if (shot_idx >= 0) {
@@ -971,8 +991,10 @@ static void present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, long sho
             drawable = nil;
             drawable = next_drawable_timed();
         }
+        id<MTLRenderPipelineState> present_pso = drawable ? (gamma_pso ? gamma_pso : gamma_pipeline(true)) : nil;
+        if (drawable && !present_pso) drawable = nil;
         NSUInteger ox = 0, oy = 0;
-        if (drawable && gamma_pso) {
+        if (drawable && present_pso) {
             // copy with the output gamma applied (letterbox bars cleared by the same pass)
             const NSUInteger tw = drawable.texture.width, th = drawable.texture.height;
             ox = (tw - MIN(iw, tw)) / 2;
@@ -983,26 +1005,13 @@ static void present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, long sho
             rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
             rp.colorAttachments[0].storeAction = MTLStoreActionStore;
             id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
-            [enc setRenderPipelineState:gamma_pso];
+            [enc setRenderPipelineState:present_pso];
             [enc setViewport:(MTLViewport){(double)ox, (double)oy, (double)MIN(iw, tw), (double)MIN(ih, th), 0.0, 1.0}];
             const float prm[4] = {(float)ox, (float)oy, gamma_prm_z, is_srgb_format(img.pixelFormat) ? 1.0f : 0.0f};
             [enc setFragmentBytes:prm length:sizeof(prm) atIndex:0];
             [enc setFragmentTexture:img atIndex:0];
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [enc endEncoding];
-        } else if (drawable) {
-            const NSUInteger tw = drawable.texture.width, th = drawable.texture.height;
-            if (iw < tw || ih < th) {
-                // letterbox: clear the bars
-                ox = (tw - MIN(iw, tw)) / 2;
-                oy = (th - MIN(ih, th)) / 2;
-                MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-                rp.colorAttachments[0].texture = drawable.texture;
-                rp.colorAttachments[0].loadAction = MTLLoadActionClear;
-                rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
-                rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-                [[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
-            }
         }
         if (shot_gamma) {
             MTLRenderPassDescriptor *sp = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -1020,38 +1029,32 @@ static void present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, long sho
         }
         if (drawable || shot) {
             id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-            if (drawable && !gamma_pso) {
-                NSUInteger cw = MIN(iw, drawable.texture.width);
-                NSUInteger ch = MIN(ih, drawable.texture.height);
-                [blit copyFromTexture:img
-                          sourceSlice:0
-                          sourceLevel:0
-                         sourceOrigin:MTLOriginMake(0, 0, 0)
-                           sourceSize:MTLSizeMake(cw, ch, 1)
-                            toTexture:drawable.texture
-                     destinationSlice:0
-                     destinationLevel:0
-                    destinationOrigin:MTLOriginMake(ox, oy, 0)];
-            }
             if (shot && !shot_gamma) [blit copyFromTexture:img toTexture:shot];
-            if (drawable && hud_enabled()) {
-                hud_tick(src.width, src.height, iw, ih);
-                const NSUInteger tw = drawable.texture.width, th = drawable.texture.height;
-                id<MTLTexture> hud = hud_texture(th);
-                const NSUInteger m = g_hud.font_px / 2;
-                if (hud && hud.width + m <= tw && hud.height + m <= th) {
-                    [blit copyFromTexture:hud
-                              sourceSlice:0
-                              sourceLevel:0
-                             sourceOrigin:MTLOriginMake(0, 0, 0)
-                               sourceSize:MTLSizeMake(hud.width, hud.height, 1)
-                                toTexture:drawable.texture
-                         destinationSlice:0
-                         destinationLevel:0
-                        destinationOrigin:MTLOriginMake(m, m, 0)];
+            [blit endEncoding];
+        }
+        if (drawable && hud_enabled()) {
+            hud_tick(src.width, src.height, iw, ih);
+            const NSUInteger tw = drawable.texture.width, th = drawable.texture.height;
+            id<MTLTexture> hud = hud_texture(th);
+            const NSUInteger m = g_hud.font_px / 2;
+            if (hud && hud.width + m <= tw && hud.height + m <= th) {
+                id<MTLRenderPipelineState> hud_pso = gamma_pipeline(true);
+                if (hud_pso) {
+                    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rp.colorAttachments[0].texture = drawable.texture;
+                    rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+                    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+                    [enc setRenderPipelineState:hud_pso];
+                    [enc setViewport:(MTLViewport){(double)m, (double)m,
+                                                (double)hud.width, (double)hud.height, 0.0, 1.0}];
+                    const float prm[4] = {(float)m, (float)m, 0.0f, 0.0f};
+                    [enc setFragmentBytes:prm length:sizeof(prm) atIndex:0];
+                    [enc setFragmentTexture:hud atIndex:0];
+                    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                    [enc endEncoding];
                 }
             }
-            [blit endEncoding];
         }
         if (drawable) {
             if (min_duration > 0)
