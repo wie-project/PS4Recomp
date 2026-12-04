@@ -934,6 +934,7 @@ struct State {
         id<MTLTexture> src_views[kMaxMips];
     };
     std::unordered_map<uint64_t, MipChain> mip_chains; // key: hash of T# identity
+    std::unordered_set<uint64_t> mip_chain_addrs;      // the image addresses of mip_chains' entries
     uint32_t cb_extent[8] = {};
     uint32_t db_extent = 0;
 
@@ -4418,9 +4419,10 @@ id<MTLSamplerState> GetSampler(const uint32_t ss[4], bool compare) {
     return st;
 }
 
-// Image descriptor i of a stage (see StageImages below).
-bool StageImage(const Shader* s, const std::vector<uint32_t>& flat, uint32_t i, ImageDesc* img,
-                uint64_t* approx = nullptr);
+// Image descriptor i of a stage (see StageImages below): the installed table's entry, or *scratch
+// decoded when no table is installed. nullptr: the T# could not be fetched or decoded.
+const ImageDesc* StageImage(const Shader* s, const std::vector<uint32_t>& flat, uint32_t i, ImageDesc* scratch,
+                            uint64_t* approx = nullptr);
 
 struct BindCtx {
     const RegSnap* regs;
@@ -5665,12 +5667,13 @@ struct TableEntryCounts {
 };
 
 // One table entry as BindStage bound it: a texture, an all-zero T# (past the table, or a loop
-// entry the draw does not reach), or a T# for which no texture could be bound.
-void NoteTableEntry(const Shader* s, const std::vector<uint32_t>& flat, uint32_t i, bool bound, TableEntryCounts& c) {
+// entry the draw does not reach), or a T# for which no texture could be bound. c: the shader's counts
+// for LogTableEntries, nullptr once they were logged (only the totals are counted then).
+void NoteTableEntry(const Shader* s, const std::vector<uint32_t>& flat, uint32_t i, bool bound, TableEntryCounts* c) {
     const gcn_image_binding& ib = s->imgs[i];
     const uint32_t t = std::min(ib.table, TableEntryCounts::kMax - 1);
     if (bound) {
-        c.bound[t]++;
+        if (c) c->bound[t]++;
         g_table_stats.bound.fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -5682,7 +5685,7 @@ void NoteTableEntry(const Shader* s, const std::vector<uint32_t>& flat, uint32_t
         if (at < flat.size() && flat[at] != 0) zero = false;
     }
     if (zero) {
-        c.empty[t]++;
+        if (c) c->empty[t]++;
         g_table_stats.empty.fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -5693,11 +5696,11 @@ void NoteTableEntry(const Shader* s, const std::vector<uint32_t>& flat, uint32_t
     // base_address is T# bits 0-37 (dword 1 bits 6-7: mtype_l2, then min_lod)
     const uint64_t addr = ((uint64_t)d0 | (uint64_t)(d1 & 0x3F) << 32) << 8;
     if (g_address_check && !GuestAddressMapped(S.ctx, addr)) {
-        if (!c.unmapped[t]) c.first_unmapped[t] = addr;
-        c.unmapped[t]++;
+        if (c && !c->unmapped[t]) c->first_unmapped[t] = addr;
+        if (c) c->unmapped[t]++;
         g_table_stats.unmapped.fetch_add(1, std::memory_order_relaxed);
     } else {
-        c.rejected[t]++;
+        if (c) c->rejected[t]++;
         g_table_stats.rejected.fetch_add(1, std::memory_order_relaxed);
     }
 }
@@ -6027,7 +6030,9 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
         }
     }
 
-    TableEntryCounts table_counts;
+    // the counts (3 KB) only for a shader whose tables are logged at this binding
+    std::optional<TableEntryCounts> table_counts;
+    if (!s->tables.empty() && !b.textures_in && !s->tables_logged.load(std::memory_order_relaxed)) table_counts.emplace();
     // textures_in (the pass of every guest memory dispatch, which binds what its probe bound, and a
     // re-run): no image lookups; the table entries were counted where they were looked up (at the
     // probe, so a guest memory dispatch counts them once per probe)
@@ -6041,7 +6046,9 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
         const uint32_t nb = std::max(1u, ib.num_bindings);
         id<MTLTexture> tex = nil;
         ImageDesc img;
-        const bool have = StageImage(s, flat, i, &img) && img.valid && img.address && img.address < S.ctx->mem_size;
+        const ImageDesc* staged = StageImage(s, flat, i, &img);
+        if (staged && staged != &img) img = *staged; // a copy: SelectMipLevel and MipChainFor change it
+        const bool have = staged && img.valid && img.address && img.address < S.ctx->mem_size;
         if (cap::g_pass && have)
             cap::NoteImage(b.stage, i, img, ib.is_storage, ib.is_depth,
                            ib.table == UINT32_MAX ? -1 : (int32_t)ib.table,
@@ -6105,7 +6112,7 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
                     ib.is_storage ? "storage" : "sampled", ib.is_depth ? " depth" : "", (unsigned long long)img.address,
                     img.raw_dfmt, img.raw_nfmt, img.width, img.height, (uint32_t)img.type, (uint32_t)img.tile_mode,
                     tex ? "ok" : "nil");
-        if (ib.table != UINT32_MAX) NoteTableEntry(s, flat, i, tex != nil, table_counts);
+        if (ib.table != UINT32_MAX) NoteTableEntry(s, flat, i, tex != nil, table_counts ? &*table_counts : nullptr);
         const MTLTextureType want = ShaderTextureType(ib);
         for (uint32_t k = 0; k < nb; ++k) {
             id<MTLTexture> v = nil;
@@ -6128,7 +6135,7 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
     }
     if (!argtab.empty()) b.Bytes(argtab.data(), argtab.size() * sizeof(uint64_t), (uint32_t)s->info.msl_argument_buffer);
 
-    if (!s->tables.empty() && !b.textures_in) LogTableEntries(s, table_counts);
+    if (table_counts) LogTableEntries(s, *table_counts);
     for (uint32_t i = 0; i < s->samps.size(); ++i) {
         const gcn_sampler_binding& sb = s->samps[i];
         uint32_t ss[4] = {};
@@ -6189,21 +6196,20 @@ void DecodeStageImages(const Shader* s, const std::vector<uint32_t>& flat, Stage
     }
 }
 
-bool StageImage(const Shader* s, const std::vector<uint32_t>& flat, uint32_t i, ImageDesc* img,
-                uint64_t* approx) {
+const ImageDesc* StageImage(const Shader* s, const std::vector<uint32_t>& flat, uint32_t i, ImageDesc* scratch,
+                            uint64_t* approx) {
     for (const StageImages* p : t_stage_images) {
         if (p && p->s == s && p->flat == flat.data() && i < p->img.size()) {
-            if (!p->ok[i]) return false;
-            *img = p->img[i];
+            if (!p->ok[i]) return nullptr;
             if (approx) *approx = p->approx[i];
-            return true;
+            return &p->img[i];
         }
     }
     uint32_t t[8] = {};
-    if (!gcn_shader_fetch_image_sharp(s->sh, i, flat.data(), t)) return false;
-    if (!DecodeImage(t, s->imgs[i].is_r128 ? 4 : 8, img)) return false;
-    if (approx) *approx = img->valid ? ApproxImageBytes(*img) : 0;
-    return true;
+    if (!gcn_shader_fetch_image_sharp(s->sh, i, flat.data(), t)) return nullptr;
+    if (!DecodeImage(t, s->imgs[i].is_r128 ? 4 : 8, scratch)) return nullptr;
+    if (approx) *approx = scratch->valid ? ApproxImageBytes(*scratch) : 0;
+    return scratch;
 }
 
 // Installs the tables of a draw / dispatch for the encoder while it is being encoded.
@@ -6693,8 +6699,11 @@ id<MTLTexture> MipChainFor(ImageDesc& img, bool encode) {
         if (id<MTLTexture> t = SingleMipTarget(img, base, last_slice, encode)) return t;
     const bool compact = want_slices < total_slices;
     const MTLTextureType type = compact ? MTLTextureType2DArray : (MTLTextureType)img.mtl_texture_type;
-    const uint64_t key = MipChainKey(img, first_slice, want_slices);
-    auto it = S.mip_chains.find(key);
+    // Nearly all sampled images are no chain (Driveclub: ~9000 compressed images per frame): the key
+    // and the lookup are only needed where a chain was made before.
+    const bool known = S.mip_chain_addrs.count(img.address) != 0;
+    uint64_t key = known ? MipChainKey(img, first_slice, want_slices) : 0;
+    auto it = known ? S.mip_chains.find(key) : S.mip_chains.end();
     if (!encode) {
         if (it == S.mip_chains.end() || !it->second.tex || it->second.built_submit == ~0ull) return nil;
         if (compact) {
@@ -6721,6 +6730,10 @@ id<MTLTexture> MipChainFor(ImageDesc& img, bool encode) {
     if (!levels) {
         if (it != S.mip_chains.end()) it->second.built_submit = ~0ull;
         return nil;
+    }
+    if (!known) {
+        key = MipChainKey(img, first_slice, want_slices);
+        S.mip_chain_addrs.insert(img.address);
     }
     State::MipChain& mc = S.mip_chains[key];
     // the targets of the other levels are read by the blits below (level 0: ResolveTextureHazards)
@@ -6921,17 +6934,24 @@ id<MTLTexture> DepthFromMemory(const ImageDesc& img, bool encode) {
 // samples as color textures, and depth copies of depth textures that live in guest memory.
 void PrepareDepthCompanions(const Shader* s, const std::vector<uint32_t>& flat) {
     if (s->imgs.empty()) return;
+    ImageDesc scratch; // decoded into only without the stage's table
     for (uint32_t i = 0; i < s->imgs.size(); ++i) {
         if (s->imgs[i].is_storage) continue;
-        ImageDesc img;
-        if (!StageImage(s, flat, i, &img) || !img.valid) continue;
+        const ImageDesc* staged = StageImage(s, flat, i, &scratch);
+        if (!staged || !staged->valid) continue;
+        const ImageDesc& img = *staged;
         if (s->imgs[i].is_depth) {
             if (!S.tex->FindDepthTarget(img.address)) DepthFromMemory(img, true);
             continue;
         }
-        if (id<MTLTexture> dt = DepthTargetAsColor(img)) DepthCompanion(dt, true);
-        else if (img.num_samples > 1) SampleOrderCopy(S.tex->FindColorTarget(img.address), true);
-        else MipChainFor(img, true);
+        if (id<MTLTexture> dt = DepthTargetAsColor(img)) {
+            DepthCompanion(dt, true);
+        } else if (img.num_samples > 1) {
+            SampleOrderCopy(S.tex->FindColorTarget(img.address), true);
+        } else {
+            ImageDesc mc = img; // MipChainFor changes it
+            MipChainFor(mc, true);
+        }
     }
 }
 
@@ -7276,19 +7296,22 @@ void ResolveTextureHazards(const Shader* s, const std::vector<uint32_t>& flat) {
     // sites (RefreshGuestNewer). Also lazily upgrade compressed GPU color render targets if they
     // are bound as storage images or cross-family pixel format views.
     const bool check_guest_newer = S.tex->GuestNewerCount() || S.store_tickets;
+    ImageDesc scratch; // decoded into only without the stage's table
     for (uint32_t i = 0; i < s->imgs.size(); ++i) {
         if (s->imgs[i].is_depth) continue;
         // a volume rendered into layers is copied into a 3D texture before it is sampled
         const bool volume = !s->imgs[i].is_storage && s->imgs[i].view_type == (uint32_t)ps4gnm::ImageType::Color3D;
         if (!check_guest_newer && !s->imgs[i].is_storage && !volume && S.dcc_fills.empty()) continue;
-        ImageDesc img;
-        if (!StageImage(s, flat, i, &img) || !img.valid) continue;
+        const ImageDesc* staged = StageImage(s, flat, i, &scratch);
+        if (!staged || !staged->valid) continue;
+        const ImageDesc& img = *staged;
         ClearUndrawnDcc(img);
         if (check_guest_newer) RefreshGuestNewer(img.address, nil, s->imgs[i].is_storage);
         if (s->imgs[i].is_storage) {
             if (img.mtl_texture_type == MTLTextureType3D) {
-                SelectMipLevel(&img);
-                S.tex->PrepareVolumeStorage(img);
+                ImageDesc level = img;
+                SelectMipLevel(&level);
+                S.tex->PrepareVolumeStorage(level);
             }
             S.tex->EnsureColorTargetUsage(img, true);
         }
@@ -7299,9 +7322,10 @@ void ResolveTextureHazards(const Shader* s, const std::vector<uint32_t>& flat) {
     for (uint32_t i = 0; i < s->imgs.size(); ++i) {
         if (s->imgs[i].is_depth) continue;
         if (s->imgs[i].is_storage) {
-            ImageDesc img;
             uint64_t approx = 0;
-            if (!StageImage(s, flat, i, &img, &approx) || !img.valid) continue;
+            const ImageDesc* staged = StageImage(s, flat, i, &scratch, &approx);
+            if (!staged || !staged->valid) continue;
+            const ImageDesc& img = *staged;
             if (OverlapsPendingWrite(img.address, approx) && !S.tex->OverlapsGpuTexture(img.address, 1)) {
                 const bool can_gpu = S.detile_pso != nil && BackendHas(kGnmCapCompute | kGnmCapCopies);
                 if (id<MTLTexture> st = S.tex->GetStorageTexture(img, can_gpu))
@@ -7309,9 +7333,10 @@ void ResolveTextureHazards(const Shader* s, const std::vector<uint32_t>& flat) {
             }
             continue;
         }
-        ImageDesc img;
         uint64_t approx = 0;
-        if (!StageImage(s, flat, i, &img, &approx) || !img.valid) continue;
+        const ImageDesc* staged = StageImage(s, flat, i, &scratch, &approx);
+        if (!staged || !staged->valid) continue;
+        const ImageDesc& img = *staged;
         GpuWrite hit{};
         if (OverlapsPendingWrite(img.address, approx, &hit)) {
             if (S.tex->OverlapsGpuTexture(img.address, 1)) continue; // GPU-owned: no CPU upload
@@ -7378,10 +7403,12 @@ static bool ImageHitsAttachment(const PassKey& pass, uint64_t address, uint64_t 
 bool StageHasAttachmentHazard(const PassKey& pass, const Shader* s, const std::vector<uint32_t>& flat) {
     if (!s || s->imgs.empty()) return false;
     static const bool no_companion_merge = getenv("PS4_GNM_NO_DEPTH_COMPANION_MERGE") != nullptr;
+    ImageDesc scratch; // decoded into only without the stage's table
     for (uint32_t i = 0; i < s->imgs.size(); ++i) {
-        ImageDesc img;
         uint64_t approx = 0;
-        if (!StageImage(s, flat, i, &img, &approx) || !img.valid || !img.address) continue;
+        const ImageDesc* staged = StageImage(s, flat, i, &scratch, &approx);
+        if (!staged || !staged->valid || !staged->address) continue;
+        const ImageDesc& img = *staged;
         if (!ImageHitsAttachment(pass, img.address, std::max<uint64_t>(approx, 1))) continue;
         // BindStage samples a separate R32F companion for non-shadow depth reads. Its
         // guest address still names the depth attachment, but the Metal texture does not.
@@ -7968,8 +7995,15 @@ id<MTLRenderPipelineState> GetGfxPipeline(const Shader* vs, const Shader* ps, co
     // only the encoder looks pipelines up (S.gfx_pipes is not locked either)
     g_gfx_pipe_building = false;
     static std::string& key = *new std::string; // reused: no allocation per draw
-    key.clear();
-    auto put = [&](const void* p, size_t n) { key.append((const char*)p, n); };
+    // sized up front and filled with fixed-size copies (one append call per field cost more)
+    size_t key_size = 8 + 8 + 4 * 4 + attrs.size() * (sizeof(VertexAttr) + 4);
+    for (int i = 0; i < 8; ++i) key_size += color_fmt[i] ? 4 + 4 + 7 * 4 : 4;
+    key.resize(key_size);
+    char* key_at = &key[0];
+    auto put = [&](const void* p, size_t n) {
+        memcpy(key_at, p, n);
+        key_at += n;
+    };
     put(&vs->uid, 8);
     uint64_t psu = ps ? ps->uid : 0;
     put(&psu, 8);
