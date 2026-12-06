@@ -3,7 +3,8 @@
 // libatrac9 and minimp3 submodules checked out and libatrac9 built):
 //   clang -std=c11 -I pkg/runtime/core -I pkg/runtime/modules/libSceAjm \
 //     -I 3rdparty/libatrac9/C/src -I 3rdparty/minimp3 -Wl,-undefined,dynamic_lookup \
-//     tests/ajm_test/main.c pkg/runtime/modules/libSceAjm/ps4_ajm.c 3rdparty/libatrac9/libatrac9.a \
+//     tests/ajm_test/main.c pkg/runtime/modules/libSceAjm/ps4_ajm.c \
+//     pkg/runtime/core/ps4_atrac9_lock.c 3rdparty/libatrac9/libatrac9.a \
 //     -o /tmp/ajm_test && /tmp/ajm_test
 
 #include <stdint.h>
