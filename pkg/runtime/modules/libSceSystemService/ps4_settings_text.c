@@ -12,7 +12,7 @@ static const char *const kEn[ST_COUNT] = {
     "Restart required",
     "The language or PS4 Pro mode changes after a restart. Unsaved progress will be lost.",
     "Restart Now", "Later", "The settings could not be saved.", "The game could not be restarted.",
-    "Settings…", "Quit *%*@", "Close Window", "Graphics Backend", "Metal3", "Metal4"
+    "Settings…", "Quit %@", "Close Window", "Graphics Backend", "Metal3", "Metal4"
 };
 
 static const char *const kJa[ST_COUNT] = {
@@ -24,7 +24,7 @@ static const char *const kJa[ST_COUNT] = {
     "再起動が必要です",
     "言語またはPS4 Proモードは再起動後に変更されます。保存していない進行状況は失われます。",
     "今すぐ再起動", "あとで", "設定を保存できませんでした。", "ゲームを再起動できませんでした。",
-    "設定…", "*%*@を終了", "ウインドウを閉じる",
+    "設定…", "%@を終了", "ウインドウを閉じる",
     "Metal グラフィックスバックエンド", "Metal3", "Metal4"
 };
 
@@ -38,7 +38,7 @@ static const char *const kFr[ST_COUNT] = {
     "Redémarrage requis",
     "La langue ou le mode PS4 Pro changera après un redémarrage. La progression non sauvegardée sera perdue.",
     "Redémarrer", "Plus tard", "Impossible d’enregistrer les réglages.", "Impossible de redémarrer le jeu.",
-    "Réglages…", "Quitter *%*@", "Fermer la fenêtre",
+    "Réglages…", "Quitter %@", "Fermer la fenêtre",
     "Backend graphique Metal", "Metal3", "Metal4"
 };
 
@@ -52,7 +52,7 @@ static const char *const kEs[ST_COUNT] = {
     "Es necesario reiniciar",
     "El idioma o el modo PS4 Pro cambiará al reiniciar. Se perderá el progreso no guardado.",
     "Reiniciar ahora", "Más tarde", "No se pudieron guardar los ajustes.", "No se pudo reiniciar el juego.",
-    "Ajustes…", "Salir de *%*@", "Cerrar ventana",
+    "Ajustes…", "Salir de %@", "Cerrar ventana",
     "Backend gráfico de Metal", "Metal3", "Metal4"
 };
 
@@ -67,7 +67,7 @@ static const char *const kDe[ST_COUNT] = {
     "Sprache oder PS4-Pro-Modus ändern sich nach einem Neustart. Nicht gespeicherter Fortschritt geht verloren.",
     "Jetzt neu starten", "Später", "Die Einstellungen konnten nicht gesichert werden.",
     "Das Spiel konnte nicht neu gestartet werden.",
-    "Einstellungen …", "*%*@ beenden", "Fenster schließen",
+    "Einstellungen …", "%@ beenden", "Fenster schließen",
     "Metal-Grafik-Backend", "Metal3", "Metal4"
 };
 
@@ -81,7 +81,7 @@ static const char *const kIt[ST_COUNT] = {
     "Riavvio necessario",
     "La lingua o la modalità PS4 Pro cambierà dopo il riavvio. I progressi non salvati andranno persi.",
     "Riavvia ora", "Più tardi", "Impossibile salvare le impostazioni.", "Impossibile riavviare il gioco.",
-    "Impostazioni…", "Esci da *%*@", "Chiudi finestra",
+    "Impostazioni…", "Esci da %@", "Chiudi finestra",
     "Backend grafico Metal", "Metal3", "Metal4"
 };
 
@@ -95,7 +95,7 @@ static const char *const kNl[ST_COUNT] = {
     "Herstart vereist",
     "De taal of PS4 Pro-modus verandert na een herstart. Niet-opgeslagen voortgang gaat verloren.",
     "Herstart nu", "Later", "De instellingen konden niet worden bewaard.", "Het spel kon niet worden herstart.",
-    "Instellingen…", "Stop *%*@", "Sluit venster",
+    "Instellingen…", "Stop %@", "Sluit venster",
     "Metal-grafische backend", "Metal3", "Metal4"
 };
 
@@ -109,7 +109,7 @@ static const char *const kPt[ST_COUNT] = {
     "É necessário reiniciar",
     "O idioma ou o modo PS4 Pro muda após o reinício. O progresso não guardado será perdido.",
     "Reiniciar agora", "Mais tarde", "Não foi possível guardar as definições.", "Não foi possível reiniciar o jogo.",
-    "Definições…", "Sair de *%*@", "Fechar janela",
+    "Definições…", "Sair de %@", "Fechar janela",
     "Backend gráfico do Metal", "Metal3", "Metal4"
 };
 
@@ -123,7 +123,7 @@ static const char *const kRu[ST_COUNT] = {
     "Требуется перезапуск",
     "Язык или режим PS4 Pro изменится после перезапуска. Несохранённый прогресс будет потерян.",
     "Перезапустить", "Позже", "Не удалось сохранить настройки.", "Не удалось перезапустить игру.",
-    "Настройки…", "Завершить *%*@", "Закрыть окно",
+    "Настройки…", "Завершить %@", "Закрыть окно",
     "Графический бэкенд Metal", "Metal3", "Metal4"
 };
 
@@ -136,7 +136,7 @@ static const char *const kKo[ST_COUNT] = {
     "재시작 필요",
     "언어 또는 PS4 Pro 모드는 재시작 후 변경됩니다. 저장하지 않은 진행 상황은 사라집니다.",
     "지금 재시작", "나중에", "설정을 저장할 수 없습니다.", "게임을 재시작할 수 없습니다.",
-    "설정…", "*%*@ 종료", "윈도우 닫기",
+    "설정…", "%@ 종료", "윈도우 닫기",
     "Metal 그래픽 백엔드", "Metal3", "Metal4"
 };
 
@@ -149,7 +149,7 @@ static const char *const kZhT[ST_COUNT] = {
     "需要重新啟動",
     "語言或 PS4 Pro 模式將在重新啟動後更改。未儲存的進度將會遺失。",
     "立即重新啟動", "稍後", "無法儲存設定。", "無法重新啟動遊戲。",
-    "設定⋯", "結束*%*@", "關閉視窗",
+    "設定⋯", "結束%@", "關閉視窗",
     "Metal 圖形後端", "Metal3", "Metal4"
 };
 
@@ -162,7 +162,7 @@ static const char *const kZhS[ST_COUNT] = {
     "需要重新启动",
     "语言或 PS4 Pro 模式将在重新启动后更改。未保存的进度将会丢失。",
     "立即重新启动", "稍后", "无法保存设置。", "无法重新启动游戏。",
-    "设置…", "退出*%*@", "关闭窗口",
+    "设置…", "退出%@", "关闭窗口",
     "Metal 图形后端", "Metal3", "Metal4"
 };
 
@@ -176,7 +176,7 @@ static const char *const kFi[ST_COUNT] = {
     "Uudelleenkäynnistys vaaditaan",
     "Kieli tai PS4 Pro -tila muuttuu uudelleenkäynnistyksen jälkeen. Tallentamaton edistyminen menetetään.",
     "Käynnistä uudelleen", "Myöhemmin", "Asetuksia ei voitu tallentaa.", "Peliä ei voitu käynnistää uudelleen.",
-    "Asetukset…", "Lopeta *%*@", "Sulje ikkuna",
+    "Asetukset…", "Lopeta %@", "Sulje ikkuna",
     "Metal-grafiikkataustaosa", "Metal3", "Metal4"
 };
 
@@ -189,7 +189,7 @@ static const char *const kSv[ST_COUNT] = {
     "Omstart krävs",
     "Språket eller PS4 Pro-läget ändras efter en omstart. Osparade framsteg går förlorade.",
     "Starta om nu", "Senare", "Inställningarna kunde inte sparas.", "Spelet kunde inte startas om.",
-    "Inställningar…", "Avsluta *%*@", "Stäng fönstret",
+    "Inställningar…", "Avsluta %@", "Stäng fönstret",
     "Metal-grafikbackend", "Metal3", "Metal4"
 };
 
@@ -202,7 +202,7 @@ static const char *const kDa[ST_COUNT] = {
     "Genstart påkrævet",
     "Sproget eller PS4 Pro-tilstanden ændres efter en genstart. Fremskridt, der ikke er gemt, går tabt.",
     "Genstart nu", "Senere", "Indstillingerne kunne ikke gemmes.", "Spillet kunne ikke genstartes.",
-    "Indstillinger…", "Slut *%*@", "Luk vindue",
+    "Indstillinger…", "Slut %@", "Luk vindue",
     "Metal-grafikbackend", "Metal3", "Metal4"
 };
 
@@ -215,7 +215,7 @@ static const char *const kNo[ST_COUNT] = {
     "Omstart kreves",
     "Språket eller PS4 Pro-modusen endres etter en omstart. Fremgang som ikke er lagret, går tapt.",
     "Start på nytt nå", "Senere", "Innstillingene kunne ikke lagres.", "Spillet kunne ikke startes på nytt.",
-    "Innstillinger…", "Avslutt *%*@", "Lukk vindu",
+    "Innstillinger…", "Avslutt %@", "Lukk vindu",
     "Metal-grafikkbackend", "Metal3", "Metal4"
 };
 
@@ -229,7 +229,7 @@ static const char *const kPl[ST_COUNT] = {
     "Wymagane ponowne uruchomienie",
     "Język lub tryb PS4 Pro zmieni się po ponownym uruchomieniu. Niezapisane postępy zostaną utracone.",
     "Uruchom ponownie", "Później", "Nie udało się zapisać ustawień.", "Nie udało się ponownie uruchomić gry.",
-    "Ustawienia…", "Zakończ *%*@", "Zamknij okno",
+    "Ustawienia…", "Zakończ %@", "Zamknij okno",
     "Backend graficzny Metal", "Metal3", "Metal4"
 };
 
@@ -243,7 +243,7 @@ static const char *const kPtBr[ST_COUNT] = {
     "É necessário reiniciar",
     "O idioma ou o modo PS4 Pro mudará após o reinício. O progresso não salvo será perdido.",
     "Reiniciar agora", "Mais tarde", "Não foi possível salvar os ajustes.", "Não foi possível reiniciar o jogo.",
-    "Ajustes…", "Encerrar *%*@", "Fechar janela",
+    "Ajustes…", "Encerrar %@", "Fechar janela",
     "Backend gráfico do Metal", "Metal3", "Metal4"
 };
 
@@ -257,7 +257,7 @@ static const char *const kTr[ST_COUNT] = {
     "Yeniden başlatma gerekli",
     "Dil veya PS4 Pro modu yeniden başlatmadan sonra değişir. Kaydedilmemiş ilerleme kaybolur.",
     "Şimdi Yeniden Başlat", "Daha Sonra", "Ayarlar kaydedilemedi.", "Oyun yeniden başlatılamadı.",
-    "Ayarlar…", "*%*@ Uygulamasından Çık", "Pencereyi Kapat",
+    "Ayarlar…", "%@ Uygulamasından Çık", "Pencereyi Kapat",
     "Metal grafik arka ucu", "Metal3", "Metal4"
 };
 
@@ -270,7 +270,7 @@ static const char *const kAr[ST_COUNT] = {
     "يلزم إعادة التشغيل",
     "ستتغير اللغة أو وضع PS4 Pro بعد إعادة التشغيل. سيُفقد التقدم غير المحفوظ.",
     "إعادة التشغيل الآن", "لاحقًا", "تعذر حفظ الإعدادات.", "تعذرت إعادة تشغيل اللعبة.",
-    "الإعدادات…", "إنهاء *%*@", "إغلاق النافذة",
+    "الإعدادات…", "إنهاء %@", "إغلاق النافذة",
     "محرك الرسوميات الخلفي لـ Metal", "Metal3", "Metal4"
 };
 
@@ -283,7 +283,7 @@ static const char *const kCs[ST_COUNT] = {
     "Je nutný restart",
     "Jazyk nebo režim PS4 Pro se změní po restartu. Neuložený postup bude ztracen.",
     "Restartovat", "Později", "Nastavení se nepodařilo uložit.", "Hru se nepodařilo restartovat.",
-    "Nastavení…", "Ukončit *%*@", "Zavřít okno",
+    "Nastavení…", "Ukončit %@", "Zavřít okno",
     "Grafický backend Metal", "Metal3", "Metal4"
 };
 
@@ -298,7 +298,7 @@ static const char *const kHu[ST_COUNT] = {
     "Újraindítás szükséges",
     "A nyelv vagy a PS4 Pro mód újraindítás után változik. A nem mentett előrehaladás elvész.",
     "Újraindítás most", "Később", "A beállításokat nem sikerült menteni.", "A játékot nem sikerült újraindítani.",
-    "Beállítások…", "Kilépés innen: *%*@", "Ablak bezárása",
+    "Beállítások…", "Kilépés innen: %@", "Ablak bezárása",
     "Metal grafikus háttérrendszer", "Metal3", "Metal4"
 };
 
@@ -313,7 +313,7 @@ static const char *const kEl[ST_COUNT] = {
     "Η γλώσσα ή η λειτουργία PS4 Pro θα αλλάξει μετά την επανεκκίνηση. Η μη αποθηκευμένη πρόοδος θα χαθεί.",
     "Επανεκκίνηση τώρα", "Αργότερα", "Δεν ήταν δυνατή η αποθήκευση των ρυθμίσεων.",
     "Δεν ήταν δυνατή η επανεκκίνηση του παιχνιδιού.",
-    "Ρυθμίσεις…", "Τερματισμός *%*@", "Κλείσιμο παραθύρου",
+    "Ρυθμίσεις…", "Τερματισμός %@", "Κλείσιμο παραθύρου",
     "Γραφικό backend Metal", "Metal3", "Metal4"
 };
 
@@ -327,7 +327,7 @@ static const char *const kRo[ST_COUNT] = {
     "Este necesară repornirea",
     "Limba sau modul PS4 Pro se va schimba după repornire. Progresul nesalvat se va pierde.",
     "Reporniți acum", "Mai târziu", "Configurările nu au putut fi salvate.", "Jocul nu a putut fi repornit.",
-    "Configurări…", "Închideți *%*@", "Închideți fereastra",
+    "Configurări…", "Închideți %@", "Închideți fereastra",
     "Backend grafic Metal", "Metal3", "Metal4"
 };
 
@@ -340,7 +340,7 @@ static const char *const kTh[ST_COUNT] = {
     "ต้องเริ่มเกมใหม่",
     "ภาษาหรือโหมด PS4 Pro จะเปลี่ยนหลังจากเริ่มเกมใหม่ ความคืบหน้าที่ยังไม่ได้บันทึกจะหายไป",
     "เริ่มใหม่ตอนนี้", "ภายหลัง", "ไม่สามารถบันทึกการตั้งค่าได้", "ไม่สามารถเริ่มเกมใหม่ได้",
-    "การตั้งค่า…", "ออกจาก *%*@", "ปิดหน้าต่าง",
+    "การตั้งค่า…", "ออกจาก %@", "ปิดหน้าต่าง",
     "แบ็กเอนด์กราฟิก Metal", "Metal3", "Metal4"
 };
 
@@ -354,7 +354,7 @@ static const char *const kVi[ST_COUNT] = {
     "Cần khởi động lại",
     "Ngôn ngữ hoặc chế độ PS4 Pro sẽ thay đổi sau khi khởi động lại. Tiến trình chưa lưu sẽ bị mất.",
     "Khởi động lại ngay", "Để sau", "Không thể lưu cài đặt.", "Không thể khởi động lại trò chơi.",
-    "Cài đặt…", "Thoát *%*@", "Đóng cửa sổ",
+    "Cài đặt…", "Thoát %@", "Đóng cửa sổ",
     "Backend đồ họa Metal", "Metal3", "Metal4"
 };
 
@@ -367,7 +367,7 @@ static const char *const kId[ST_COUNT] = {
     "Perlu dimulai ulang",
     "Bahasa atau mode PS4 Pro akan berubah setelah dimulai ulang. Kemajuan yang belum disimpan akan hilang.",
     "Mulai Ulang Sekarang", "Nanti", "Pengaturan tidak dapat disimpan.", "Game tidak dapat dimulai ulang.",
-    "Pengaturan…", "Keluar dari *%*@", "Tutup Jendela",
+    "Pengaturan…", "Keluar dari %@", "Tutup Jendela",
     "Backend grafis Metal", "Metal3", "Metal4"
 };
 
