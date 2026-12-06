@@ -91,6 +91,50 @@ typedef struct OrbisNgs2RackOption {
     uint32_t aReserved[20];
 } OrbisNgs2RackOption;
 
+typedef struct OrbisNgs2CustomRackModuleInfo {
+    uint64_t option;
+    uint32_t moduleId;
+    uint32_t sourceBufferId;
+    uint32_t extraBufferId;
+    uint32_t destBufferId;
+    uint32_t stateOffset;
+    uint32_t stateSize;
+    uint32_t reserved[2];
+} OrbisNgs2CustomRackModuleInfo;
+
+typedef struct OrbisNgs2CustomRackPortInfo {
+    uint32_t sourceBufferId;
+    uint32_t reserved;
+} OrbisNgs2CustomRackPortInfo;
+
+typedef struct OrbisNgs2CustomSubmixerRackOption {
+    OrbisNgs2RackOption rackOption;
+    uint32_t stateSize;
+    uint32_t numBuffers;
+    uint32_t numModules;
+    uint32_t reserved;
+    OrbisNgs2CustomRackModuleInfo modules[24];
+    OrbisNgs2CustomRackPortInfo ports[16];
+    uint32_t maxChannels;
+    uint32_t maxInputs;
+} OrbisNgs2CustomSubmixerRackOption;
+
+typedef struct OrbisNgs2CustomSamplerRackOption {
+    OrbisNgs2RackOption rackOption;
+    uint32_t stateSize;
+    uint32_t numBuffers;
+    uint32_t numModules;
+    uint32_t reserved;
+    OrbisNgs2CustomRackModuleInfo modules[24];
+    OrbisNgs2CustomRackPortInfo ports[16];
+    uint32_t maxChannelWorks;
+    uint32_t maxWaveformBlocks;
+    uint32_t maxAtrac9Decoders;
+    uint32_t maxAtrac9ChannelWorks;
+    uint32_t maxAjmAtrac9Decoders;
+    uint32_t maxCodecCaches;
+} OrbisNgs2CustomSamplerRackOption;
+
 typedef struct OrbisNgs2RenderBufferInfo {
     uint64_t buffer;
     uint64_t bufferSize;
@@ -149,6 +193,8 @@ typedef struct OrbisNgs2WaveformInfo {
 #define ORBIS_NGS2_RACK_ID_SUBMIXER 0x2000
 #define ORBIS_NGS2_RACK_ID_REVERB 0x2001
 #define ORBIS_NGS2_RACK_ID_MASTERING 0x3000
+#define ORBIS_NGS2_RACK_ID_CUSTOM_SAMPLER 0x4001
+#define ORBIS_NGS2_RACK_ID_CUSTOM_SUBMIXER 0x4002
 
 // Voice state flags.
 #define ORBIS_NGS2_VOICE_STATE_FLAG_INUSE 0x1
@@ -172,8 +218,35 @@ typedef struct OrbisNgs2WaveformInfo {
 #define ORBIS_NGS2_SAMPLER_VOICE_PARAM_SETUP 0x10000000
 #define ORBIS_NGS2_SAMPLER_VOICE_PARAM_WAVEFORM_BLOCKS 0x10000001
 #define ORBIS_NGS2_SAMPLER_VOICE_PARAM_PITCH 0x10000005
+#define ORBIS_NGS2_CUSTOM_SAMPLER_VOICE_PARAM_SETUP 0x40010000
+#define ORBIS_NGS2_CUSTOM_SAMPLER_VOICE_PARAM_WAVEFORM_BLOCKS 0x40010001
+#define ORBIS_NGS2_CUSTOM_SAMPLER_VOICE_PARAM_PITCH 0x40010005
 // Submixer voices:
 #define ORBIS_NGS2_SUBMIXER_VOICE_PARAM_SETUP 0x20000000
+#define ORBIS_NGS2_CUSTOM_SUBMIXER_VOICE_PARAM_SETUP 0x40020000
+#define ORBIS_NGS2_CUSTOM_MODULE_ID_ENVELOPE 0x10
+#define ORBIS_NGS2_CUSTOM_VOICE_PARAM_ENVELOPE 0x40001000
+#define ORBIS_NGS2_CUSTOM_MODULE_ID_DISTORTION 0x11
+#define ORBIS_NGS2_CUSTOM_VOICE_PARAM_DISTORTION 0x40001100
+#define ORBIS_NGS2_CUSTOM_MODULE_ID_FILTER 0x13
+#define ORBIS_NGS2_CUSTOM_VOICE_PARAM_FILTER 0x40001300
+#define ORBIS_NGS2_CUSTOM_FILTER_TYPE_BYPASS 0
+#define ORBIS_NGS2_CUSTOM_FILTER_TYPE_LOWPASS 1
+#define ORBIS_NGS2_CUSTOM_FILTER_TYPE_HIGHPASS 2
+#define ORBIS_NGS2_CUSTOM_FILTER_TYPE_BANDPASS 3
+#define ORBIS_NGS2_CUSTOM_FILTER_TYPE_BANDPASS_PEAK 4
+#define ORBIS_NGS2_CUSTOM_FILTER_TYPE_NOTCH 5
+#define ORBIS_NGS2_CUSTOM_FILTER_TYPE_LOW_SHELF 6
+#define ORBIS_NGS2_CUSTOM_FILTER_TYPE_HIGH_SHELF 7
+#define ORBIS_NGS2_CUSTOM_FILTER_TYPE_PEAK 8
+#define ORBIS_NGS2_CUSTOM_FILTER_TYPE_LOWPASS_FIRST_ORDER 9
+#define ORBIS_NGS2_CUSTOM_FILTER_TYPE_HIGHPASS_FIRST_ORDER 10
+#define ORBIS_NGS2_CUSTOM_FILTER_TYPE_DIRECT 0x20
+#define ORBIS_NGS2_CUSTOM_MODULE_ID_GAIN 0x15
+#define ORBIS_NGS2_CUSTOM_VOICE_PARAM_GAIN 0x40001500
+#define ORBIS_NGS2_CUSTOM_MODULE_ID_PEAK_METER 0x18
+#define ORBIS_NGS2_CUSTOM_MODULE_ID_USER_FX2 0x1f
+#define ORBIS_NGS2_CUSTOM_VOICE_PARAM_PEAK_METER 0x40001800
 // Mastering voices:
 #define ORBIS_NGS2_MASTERING_VOICE_PARAM_SETUP 0x30000000
 #define ORBIS_NGS2_MASTERING_VOICE_PARAM_LIMITER 0x30000003
@@ -251,6 +324,81 @@ typedef struct OrbisNgs2SubmixerVoiceSetupParam {
     uint32_t flags;
 } OrbisNgs2SubmixerVoiceSetupParam;
 
+typedef struct OrbisNgs2CustomSubmixerVoiceSetupParam {
+    OrbisNgs2VoiceParamHeader header;
+    uint32_t numInputChannels;
+    uint32_t numOutputChannels;
+    uint32_t flags;
+    uint32_t reserved;
+} OrbisNgs2CustomSubmixerVoiceSetupParam;
+
+typedef struct OrbisNgs2CustomVoiceGainParam {
+    OrbisNgs2VoiceParamHeader header;
+    float levels[8];
+} OrbisNgs2CustomVoiceGainParam;
+
+typedef struct OrbisNgs2EnvelopePoint {
+    uint32_t curve;
+    uint32_t duration;
+    float height;
+} OrbisNgs2EnvelopePoint;
+
+typedef struct OrbisNgs2CustomEnvelopeModuleOption {
+    uint32_t size;
+    uint32_t maxPoints;
+    uint32_t reserved;
+} OrbisNgs2CustomEnvelopeModuleOption;
+
+typedef struct OrbisNgs2CustomVoiceEnvelopeParam {
+    OrbisNgs2VoiceParamHeader header;
+    uint32_t numForwardPoints;
+    uint32_t numReleasePoints;
+    uint64_t points;
+} OrbisNgs2CustomVoiceEnvelopeParam;
+
+typedef struct OrbisNgs2CustomEnvelopeModuleState {
+    float height;
+    uint32_t reserved;
+} OrbisNgs2CustomEnvelopeModuleState;
+
+typedef struct OrbisNgs2CustomVoiceDistortionParam {
+    OrbisNgs2VoiceParamHeader header;
+    uint32_t flags;
+    float a;
+    float b;
+    float clip;
+    float gate;
+    float wetLevel;
+    float dryLevel;
+    uint32_t reserved;
+} OrbisNgs2CustomVoiceDistortionParam;
+
+typedef struct OrbisNgs2CustomVoiceFilterParam {
+    OrbisNgs2VoiceParamHeader header;
+    uint32_t type;
+    uint32_t channelMask;
+    float coefficients[5]; // direct coefficients, or frequency, Q and level
+    uint32_t reserved;
+} OrbisNgs2CustomVoiceFilterParam;
+
+typedef struct OrbisNgs2CustomPeakMeterModuleOption {
+    uint32_t size;
+    uint32_t numBlocks;
+    uint32_t reserved;
+} OrbisNgs2CustomPeakMeterModuleOption;
+
+typedef struct OrbisNgs2CustomVoicePeakMeterParam {
+    OrbisNgs2VoiceParamHeader header;
+    uint32_t enableFlag;
+    uint32_t reserved;
+} OrbisNgs2CustomVoicePeakMeterParam;
+
+typedef struct OrbisNgs2CustomPeakMeterModuleState {
+    float peak;
+    float channelPeak[8];
+    uint32_t reserved;
+} OrbisNgs2CustomPeakMeterModuleState;
+
 typedef struct OrbisNgs2MasteringVoiceSetupParam {
     OrbisNgs2VoiceParamHeader header;
     uint32_t numInputChannels;
@@ -287,6 +435,16 @@ typedef struct OrbisNgs2SamplerVoiceState {
     uint64_t waveformData;   // guest address of the block being played (data + dataOffset)
 } OrbisNgs2SamplerVoiceState;
 
+typedef struct OrbisNgs2CustomSamplerVoiceState {
+    uint32_t stateFlags;
+    uint8_t padding[4];
+    uint64_t waveformData;
+    uint64_t numDecodedSamples;
+    uint64_t decodedDataSize;
+    uint64_t userData;
+    uint32_t reserved[2];
+} OrbisNgs2CustomSamplerVoiceState;
+
 // Error codes
 #define ORBIS_NGS2_ERROR_FAIL 0x804A0001
 #define ORBIS_NGS2_ERROR_INVALID_MAX_GRAIN_SAMPLES 0x804A0050
@@ -294,6 +452,12 @@ typedef struct OrbisNgs2SamplerVoiceState {
 #define ORBIS_NGS2_ERROR_INVALID_NUM_CHANNELS 0x804A0052
 #define ORBIS_NGS2_ERROR_INVALID_OUT_ADDRESS 0x804A0053
 #define ORBIS_NGS2_ERROR_INVALID_OUT_SIZE 0x804A0054
+#define ORBIS_NGS2_ERROR_INVALID_VOICE_CONTROL_ID 0x804A0308
+#define ORBIS_NGS2_ERROR_INVALID_VOICE_CONTROL_SIZE 0x804A030A
+#define ORBIS_NGS2_ERROR_INVALID_NUM_ENVELOPE_POINTS 0x804A0152
+#define ORBIS_NGS2_ERROR_INVALID_ENVELOPE_POINT_ADDRESS 0x804A0155
+#define ORBIS_NGS2_ERROR_INVALID_ENVELOPE_CURVE 0x804A0500
+#define ORBIS_NGS2_ERROR_INVALID_PEAKMETER_FLAG 0x804A0510
 #define ORBIS_NGS2_ERROR_INVALID_OPTION_ADDRESS 0x804A0080
 #define ORBIS_NGS2_ERROR_INVALID_OPTION_SIZE 0x804A0081
 #define ORBIS_NGS2_ERROR_INVALID_OPTION_FLAG 0x804A0082
@@ -322,6 +486,9 @@ typedef struct OrbisNgs2SamplerVoiceState {
 #define ORBIS_NGS2_ERROR_INVALID_RACK_HANDLE 0x804A0261
 #define ORBIS_NGS2_ERROR_INVALID_VOICE_HANDLE 0x804A0300
 #define ORBIS_NGS2_ERROR_INVALID_VOICE_INDEX 0x804A0302
+#define ORBIS_NGS2_ERROR_INVALID_WAVEFORM_FORMAT 0x804A0400
+#define ORBIS_NGS2_ERROR_UNKNOWN_WAVEFORM_FORMAT 0x804A0401
+#define ORBIS_NGS2_ERROR_INVALID_WAVEFORM_SAMPLE_RATE 0x804A0404
 
 // Render counters since start (host side; a "[ngs2] perf" line reports them every 5 s).
 typedef struct Ps4Ngs2Perf {
@@ -344,6 +511,7 @@ void shim_sceNgs2VoiceControl(GuestContext *ctx);
 void shim_sceNgs2VoiceGetState(GuestContext *ctx);
 void shim_sceNgs2VoiceGetStateFlags(GuestContext *ctx);
 void shim_sceNgs2ParseWaveformData(GuestContext *ctx);
+void shim_sceNgs2GetWaveformFrameInfo(GuestContext *ctx);
 void shim_sceNgs2CalcWaveformBlock(GuestContext *ctx);
 
 void shim_sceNgs2SystemCreate(GuestContext *ctx);

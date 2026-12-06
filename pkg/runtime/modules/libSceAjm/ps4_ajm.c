@@ -8,6 +8,7 @@
 // The destroy line with an instance's totals is always printed.
 
 #include "ps4_ajm.h"
+#include "../../core/ps4_atrac9_lock.h"
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -356,7 +357,9 @@ static bool at9_init(AjmInstance *inst, const uint8_t *cfg) {
     inst->is_initialized = false;
     inst->at9_handle = Atrac9GetHandle();
     if (!inst->at9_handle) return false;
+    pthread_mutex_lock(&ps4_atrac9_lock);
     int ret = Atrac9InitDecoder(inst->at9_handle, inst->at9_config);
+    pthread_mutex_unlock(&ps4_atrac9_lock);
     if (ret != 0) {
         return false;
     }
@@ -504,6 +507,7 @@ static int32_t at9_decode(AjmInstance *inst, AjmParsedJob *job, uint8_t **pin, s
         int bytes_used = 0;
         int ret;
         int in_sz = *prem > 0x7FFFFFFF ? 0x7FFFFFFF : (int)*prem;
+        pthread_mutex_lock(&ps4_atrac9_lock);
         if (inst->format == AJM_FORMAT_S32) {
             ret = Atrac9DecodeS32(inst->at9_handle, *pin, in_sz, (int *)inst->pcm_buffer, &bytes_used, nointerleave);
         } else if (inst->format == AJM_FORMAT_FLOAT) {
@@ -511,6 +515,7 @@ static int32_t at9_decode(AjmInstance *inst, AjmParsedJob *job, uint8_t **pin, s
         } else {
             ret = Atrac9Decode(inst->at9_handle, *pin, in_sz, (short *)inst->pcm_buffer, &bytes_used, nointerleave);
         }
+        pthread_mutex_unlock(&ps4_atrac9_lock);
         if (ret != 0) {
             result |= ORBIS_AJM_RESULT_CODEC_ERROR | ORBIS_AJM_RESULT_INVALID_DATA;
             *internal_result = ret;
@@ -1746,13 +1751,11 @@ void shim_sceAjmDecAt9ParseConfigData(GuestContext *ctx) {
         ctx->rax = ORBIS_AJM_ERROR_OUT_OF_MEMORY;
         SHIM_RETURN();
     }
-    // Atrac9InitDecoder rebuilds the library's global tables, which the worker reads while it
-    // decodes under g_ajm_lock.
     Atrac9CodecInfo info;
-    pthread_mutex_lock(&g_ajm_lock);
+    pthread_mutex_lock(&ps4_atrac9_lock);
     const bool ok = Atrac9InitDecoder(handle, cfg) == 0 && Atrac9GetCodecInfo(handle, &info) == 0 &&
                     info.superframeSize > 0 && info.framesInSuperframe > 0 && info.frameSamples > 0;
-    pthread_mutex_unlock(&g_ajm_lock);
+    pthread_mutex_unlock(&ps4_atrac9_lock);
     Atrac9ReleaseHandle(handle);
     if (!ok) {
         ctx->rax = ORBIS_AJM_ERROR_INVALID_PARAMETER;
