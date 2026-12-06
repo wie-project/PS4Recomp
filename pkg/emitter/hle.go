@@ -33,35 +33,17 @@ var ImplementedSyscalls = map[int]string{
 	477: "mmap",
 }
 
-// ImportClass is how an imported dynamic symbol is satisfied at AOT time.
-type ImportClass int
+type ImportClass = elfloader.ImportClass
 
 const (
-	ImportHostShim ImportClass = iota
-	ImportGuestExport
-	ImportDefined
-	// ImportWeakNull is a weak undefined plaintext symbol no module defines: the loader binds 0
-	// (elfloader.Relocation.ResolvesToNull).
-	ImportWeakNull
-	ImportUnresolved
+	ImportHostShim    = elfloader.ImportHostShim
+	ImportGuestExport = elfloader.ImportGuestExport
+	ImportDefined     = elfloader.ImportDefined
+	ImportWeakNull    = elfloader.ImportWeakNull
+	ImportUnresolved  = elfloader.ImportUnresolved
 )
 
-func (c ImportClass) String() string {
-	switch c {
-	case ImportHostShim:
-		return "host-shim"
-	case ImportGuestExport:
-		return "guest-export"
-	case ImportDefined:
-		return "defined"
-	case ImportWeakNull:
-		return "weak-null"
-	default:
-		return "unresolved"
-	}
-}
-
-// ImportSymbol is one unique imported name from JUMP_SLOT/GLOB_DAT/64 relocs.
+// ImportSymbol groups relocations with the same symbol and resolution.
 type ImportSymbol struct {
 	Name    string
 	Library string
@@ -101,135 +83,85 @@ type HLEReport struct {
 
 const maxSyscallExamples = 8
 
-// NewHLEReport classifies dynamic imports against host shims and linked PRX
-// exports. Syscall numbers are filled later by ObserveBlock on reachable code.
-func NewHLEReport(loaded *elfloader.LoadedELF, modules []GuestModule) *HLEReport {
-	r := &HLEReport{
-		syscallAcc: make(map[int]*SyscallSite),
+// ResolveImports builds the common bindings for reporting, relocation and emission.
+func ResolveImports(loaded *elfloader.LoadedELF, modules []GuestModule) []elfloader.ImportBinding {
+	exports := make([][]elfloader.Symbol, len(modules))
+	for i := range modules {
+		exports[i] = modules[i].Exports
 	}
+	return elfloader.ResolveImports(loaded, LookupShim, exports...)
+}
+
+// NewHLEReport summarizes resolved imports. ObserveBlock adds reachable syscalls later.
+func NewHLEReport(loaded *elfloader.LoadedELF, bindings []elfloader.ImportBinding) *HLEReport {
+	r := &HLEReport{syscallAcc: make(map[int]*SyscallSite)}
 	if loaded == nil {
 		return r
 	}
 	r.NeededLibs = append([]string(nil), loaded.NeededLibs...)
 
-	exportNID := make(map[string]struct{})
-	for _, mod := range modules {
-		for _, exp := range mod.Exports {
-			if exp.Name == "" {
-				continue
-			}
-			exportNID[exp.Name] = struct{}{}
-			if nid := elfloader.NIDPrefix(exp.Name); nid != "" {
-				exportNID[nid] = struct{}{}
-			}
-		}
+	type importKey struct {
+		name  string
+		class ImportClass
 	}
-	defined := make(map[string]struct{})
-	for _, sym := range loaded.DynSymbols {
-		if sym.Name != "" && sym.Address != 0 {
-			defined[sym.Name] = struct{}{}
+	byKey := make(map[importKey]int)
+	for _, binding := range bindings {
+		rel := &loaded.Relocations[binding.RelocationIndex]
+		class := binding.Class
+		if class == elfloader.ImportHostData {
+			class = ImportDefined
 		}
-	}
-
-	byName := make(map[string]*ImportSymbol)
-	for _, rel := range loaded.Relocations {
-		if !isImportReloc(rel) {
-			continue
+		key := importKey{rel.SymName, class}
+		idx, found := byKey[key]
+		if !found {
+			idx = len(r.Imports)
+			byKey[key] = idx
+			r.Imports = append(r.Imports, ImportSymbol{
+				Name: rel.SymName, Library: loaded.LibraryForNID(rel.SymName), Class: class, Shim: binding.Shim,
+			})
+			switch class {
+			case ImportHostShim:
+				r.HostShimCount++
+			case ImportGuestExport:
+				r.GuestExportCount++
+			case ImportDefined:
+				r.DefinedCount++
+			case ImportWeakNull:
+				r.WeakNullCount++
+			case ImportUnresolved:
+				r.UnresolvedCount++
+			}
 		}
-		ent, ok := byName[rel.SymName]
-		if !ok {
-			ent = &ImportSymbol{
-				Name:    rel.SymName,
-				Library: loaded.LibraryForNID(rel.SymName),
-				Class:   ImportUnresolved,
-			}
-			if shim, hit := LookupShim(rel.SymName); hit {
-				ent.Class = ImportHostShim
-				ent.Shim = shim
-			} else if _, hit := exportNID[rel.SymName]; hit {
-				ent.Class = ImportGuestExport
-			} else if nid := elfloader.NIDPrefix(rel.SymName); nid != "" {
-				if _, hit := exportNID[nid]; hit {
-					ent.Class = ImportGuestExport
-				}
-			}
-			if ent.Class == ImportUnresolved {
-				if _, hit := defined[rel.SymName]; hit {
-					ent.Class = ImportDefined
-				} else {
-					canon, _ := elfloader.ResolveNID(rel.SymName)
-					if nid := elfloader.NIDPrefix(rel.SymName); nid != "" && canon == "" {
-						canon, _ = elfloader.ResolveNID(nid)
-					}
-					if elfloader.IsHostDataSymbol(rel.SymName) || elfloader.IsHostDataSymbol(canon) {
-						ent.Class = ImportDefined
-					} else if rel.ResolvesToNull() {
-						ent.Class = ImportWeakNull
-					}
-				}
-			}
-			byName[rel.SymName] = ent
-		}
-		ent.Relocs++
-	}
-
-	r.Imports = make([]ImportSymbol, 0, len(byName))
-	for _, ent := range byName {
-		r.Imports = append(r.Imports, *ent)
-		switch ent.Class {
-		case ImportHostShim:
-			r.HostShimCount++
-		case ImportGuestExport:
-			r.GuestExportCount++
-		case ImportDefined:
-			r.DefinedCount++
-		case ImportWeakNull:
-			r.WeakNullCount++
-		default:
-			r.UnresolvedCount++
-			r.UnresolvedRelocs += ent.Relocs
+		r.Imports[idx].Relocs++
+		if class == ImportUnresolved {
+			r.UnresolvedRelocs++
 		}
 	}
 	sort.Slice(r.Imports, func(i, j int) bool {
-		if r.Imports[i].Relocs != r.Imports[j].Relocs {
-			return r.Imports[i].Relocs > r.Imports[j].Relocs
+		a, b := &r.Imports[i], &r.Imports[j]
+		if a.Relocs != b.Relocs {
+			return a.Relocs > b.Relocs
 		}
-		return r.Imports[i].Name < r.Imports[j].Name
+		if a.Name != b.Name {
+			return a.Name < b.Name
+		}
+		return a.Class < b.Class
 	})
 	return r
 }
 
-func isImportReloc(rel elfloader.Relocation) bool {
-	if rel.SymName == "" {
-		return false
-	}
-	switch rel.Type {
-	case elfloader.R_X86_64_JUMP_SLOT, elfloader.R_X86_64_GLOB_DAT, elfloader.R_X86_64_64:
-		return true
-	default:
-		return false
-	}
-}
-
-// ImportShimMap returns PLT/GOT addresses bound to a host shim without writing
-// the guest image (safe for analyze).
-func ImportShimMap(loaded *elfloader.LoadedELF, shim string) map[uint64]string {
+// ImportShimMap returns the PLT/GOT dispatch keys for shim. An empty shim selects every host shim.
+func ImportShimMap(loaded *elfloader.LoadedELF, bindings []elfloader.ImportBinding, shim string) map[uint64]string {
 	out := make(map[uint64]string)
-	if loaded == nil || shim == "" {
-		return out
-	}
-	for _, rel := range loaded.Relocations {
-		if rel.SymName == "" {
+	for _, binding := range bindings {
+		if binding.Class != ImportHostShim || (shim != "" && binding.Shim != shim) {
 			continue
 		}
-		got, ok := LookupShim(rel.SymName)
-		if !ok || got != shim {
-			continue
-		}
+		rel := &loaded.Relocations[binding.RelocationIndex]
 		if rel.PltAddr != 0 {
-			out[rel.PltAddr] = shim
+			out[rel.PltAddr] = binding.Shim
 		}
-		out[rel.Offset] = shim
+		out[rel.Offset] = binding.Shim
 	}
 	return out
 }

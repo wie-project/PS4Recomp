@@ -407,14 +407,9 @@ func Execute(args []string) (err error) {
 	if n := len(loaded.TLSModules); n > 0 {
 		logf("             Static TLS: %d modules, 0x%x bytes\n", n, loaded.TLSModules[n-1].Offset)
 	}
-	var allCompanionExports []elfloader.Symbol
-	for _, m := range moduleInfos {
-		allCompanionExports = append(allCompanionExports, m.Exports...)
-	}
-	if err := elfloader.ResolveModuleRelocations(loaded, allCompanionExports); err != nil {
-		return fmt.Errorf("failed resolving module relocations: %w", err)
-	}
-	hle := emitter.NewHLEReport(loaded, moduleInfos)
+	bindings := emitter.ResolveImports(loaded, moduleInfos)
+	elfloader.ApplyImportBindings(loaded, bindings)
+	hle := emitter.NewHLEReport(loaded, bindings)
 	logPrint(hle.ImportSummary())
 
 	d, err := disasm.NewDisassembler(loaded)
@@ -566,7 +561,7 @@ func Execute(args []string) (err error) {
 
 	l := lifter.NewArm64Lifter(knownFuncs)
 	l.SetTSO(cfg.TSO)
-	em := emitter.NewAsmEmitter(loaded, d, l)
+	em := emitter.NewAsmEmitter(loaded, d, l, bindings)
 	em.AppDir = cfg.AppDir
 	em.CopyResources = cfg.CopyResources
 	em.Modules = moduleInfos

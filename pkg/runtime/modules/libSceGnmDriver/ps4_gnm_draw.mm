@@ -65,6 +65,7 @@
 #include "ps4_gnm_membudget.h"
 #include "ps4_gnm_pending_writes.h"
 #include "ps4_gnm_buffer_fill.h"
+#include "ps4_gnm_copy_shader.h"
 #include "ps4_gnm_rectlist.h"
 #include "ps4_gnm_push_data.h"
 #include "ps4_gnm_clear_color.h"
@@ -3817,6 +3818,22 @@ void DropUnboundZExport(gcn_runtime_info& rt, const RenderState& rs) {
     if (!rs.ds.depth_test && !rs.ds.stencil_test) rt.fs.mrtz_mask &= ~1u;
 }
 
+gcn_compile_desc ShaderCompileDesc(gcn_hw_stage hw, gcn_sw_stage sw, const gcn_runtime_info& rt,
+                                   uint64_t code_addr, const uint32_t ud[16], bool emit_msl) {
+    gcn_compile_desc desc{};
+    desc.hw_stage = hw;
+    desc.sw_stage = sw;
+    desc.code_addr = code_addr;
+    memcpy(desc.user_data, ud, sizeof(desc.user_data));
+    desc.runtime = &rt;
+    desc.profile = &S.profile;
+    desc.read_guest = ReadGuest;
+    desc.read_ctx = S.ctx;
+    desc.flags = emit_msl ? GCN_COMPILE_EMIT_MSL : 0;
+    desc.msl = &S.msl;
+    return desc;
+}
+
 Shader* GetShader(gcn_hw_stage hw, gcn_sw_stage sw, const gcn_runtime_info& rt, uint64_t code_addr,
                   const uint32_t ud[16], bool allow_async = false) {
     if (code_addr == 0 || code_addr >= S.ctx->mem_size) return nullptr;
@@ -3905,17 +3922,7 @@ Shader* GetShader(gcn_hw_stage hw, gcn_sw_stage sw, const gcn_runtime_info& rt, 
                 static double cache_ms = 0, gcn_ms = 0;
                 const double t1 = CFAbsoluteTimeGetCurrent();
                 cache_ms += (t1 - t0) * 1000.0;
-                gcn_compile_desc vd{};
-                vd.hw_stage = hw;
-                vd.sw_stage = sw;
-                vd.code_addr = code_addr;
-                memcpy(vd.user_data, ud, 64);
-                vd.runtime = &rt;
-                vd.profile = &S.profile;
-                vd.read_guest = ReadGuest;
-                vd.read_ctx = S.ctx;
-                vd.flags = GCN_COMPILE_EMIT_MSL;
-                vd.msl = &S.msl;
+                const gcn_compile_desc vd = ShaderCompileDesc(hw, sw, rt, code_addr, ud, true);
                 char verr[256] = {0};
                 gcn_shader* fresh = nullptr;
                 std::string why;
@@ -3970,17 +3977,7 @@ Shader* GetShader(gcn_hw_stage hw, gcn_sw_stage sw, const gcn_runtime_info& rt, 
         job->cache_store = cacheable;
         if (cacheable) job->cache_key = ckey;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            gcn_compile_desc jd{};
-            jd.hw_stage = job->hw;
-            jd.sw_stage = job->sw;
-            jd.code_addr = job->code_addr;
-            memcpy(jd.user_data, job->ud, 64);
-            jd.runtime = &job->rt;
-            jd.profile = &S.profile;
-            jd.read_guest = ReadGuest;
-            jd.read_ctx = S.ctx;
-            jd.flags = GCN_COMPILE_EMIT_MSL;
-            jd.msl = &S.msl;
+            const gcn_compile_desc jd = ShaderCompileDesc(job->hw, job->sw, job->rt, job->code_addr, job->ud, true);
             char jerr[1024] = {0};
             gcn_status st = gcn_compile(&jd, &job->sh, jerr, sizeof(jerr));
             if (st != GCN_OK) {
@@ -3998,17 +3995,7 @@ Shader* GetShader(gcn_hw_stage hw, gcn_sw_stage sw, const gcn_runtime_info& rt, 
         return &S.pending_shader;
     }
 
-    gcn_compile_desc d{};
-    d.hw_stage = hw;
-    d.sw_stage = sw;
-    d.code_addr = code_addr;
-    memcpy(d.user_data, ud, 64);
-    d.runtime = &rt;
-    d.profile = &S.profile;
-    d.read_guest = ReadGuest;
-    d.read_ctx = S.ctx;
-    d.flags = emit_msl ? GCN_COMPILE_EMIT_MSL : 0;
-    d.msl = &S.msl;
+    gcn_compile_desc d = ShaderCompileDesc(hw, sw, rt, code_addr, ud, emit_msl);
     const gcn_shader* pool[48]; // the cap on permutations above
     for (const Shader* p : vec) pool[d.pool_count++] = p->sh;
     d.pool = sc::VerifyMode() ? nullptr : pool; // a fresh translation there has no pool
@@ -15541,6 +15528,110 @@ struct MainMark {
     bool operator!=(const MainMark& o) const { return memcmp(v, o.v, sizeof(v)) != 0; }
 };
 
+// Copy only the written regions. Binding the whole destination V# for a translated
+// dispatch would mark unrelated render targets in the same heap as guest-written.
+static bool TryHleBufferCopy(const DispatchRec& r, bool async_route) {
+    const Shader& cs = *r.cs;
+    CopyShaderBuffers buffers{};
+    if (!MatchCopyShader(cs.info.pgm_hash, r.dim_x, r.dim_y, r.dim_z, r.indirect_addr, cs.bufs.data(), cs.bufs.size(),
+                         [&](uint32_t index, gcn_buffer_desc& desc) {
+                             uint32_t v[4];
+                             if (!gcn_shader_fetch_buffer_sharp(cs.sh, index, r.flat.data(), cs.code_addr, v))
+                                 return false;
+                             gcn_decode_buffer(v, &desc);
+                             return true;
+                         }, buffers))
+        return false;
+
+    const auto& src = buffers.source;
+    const auto& dst = buffers.destination;
+    const uint64_t ctl_bytes = static_cast<uint64_t>(r.dim_x) * sizeof(CopyShaderControl);
+    if (!GuestRangeOk(buffers.control.base_address, ctl_bytes)) return false;
+    const auto* ctl = reinterpret_cast<const CopyShaderControl*>(S.ctx->mem_base + buffers.control.base_address);
+
+    struct CopyRange { uint64_t src_off, dst_off, size; };
+    static std::vector<CopyRange> copies;
+    copies.clear();
+    for (uint32_t i = 0; i < r.dim_x; ++i) {
+        const uint64_t src_off = static_cast<uint64_t>(ctl[i].src_idx) * src.stride;
+        const uint64_t dst_off = static_cast<uint64_t>(ctl[i].dst_idx) * dst.stride;
+        if (src_off >= src.size_bytes || dst_off >= dst.size_bytes) continue;
+        const uint64_t count = static_cast<uint64_t>(ctl[i].end) + 1;
+        const uint64_t size = std::min({count * src.stride, src.size_bytes - src_off, dst.size_bytes - dst_off}) & ~3ull;
+        if (!GuestRangeOk(src.base_address + src_off, size) || !GuestRangeOk(dst.base_address + dst_off, size))
+            continue;
+        copies.push_back({src_off, dst_off, size});
+    }
+    if (copies.empty()) return false;
+
+    // Prepare every batch before queueing work. If a buffer or arena allocation
+    // fails, the regular dispatch can still run the entire shader once.
+    struct PreparedBatch {
+        DeferredHleCopyBatch copy;
+        uint64_t dst_addr, dst_size;
+    };
+    static std::vector<PreparedBatch> prepared;
+    constexpr uint64_t kMaxMerge = 64u * 1024u;
+    for (size_t start = 0; start < copies.size();) {
+        size_t end = start + 1;
+        uint64_t src_min = copies[start].src_off, src_max = src_min + copies[start].size;
+        uint64_t dst_min = copies[start].dst_off, dst_max = dst_min + copies[start].size;
+        for (; end < copies.size(); ++end) {
+            const CopyRange& c = copies[end];
+            const uint64_t next_src_min = std::min(src_min, c.src_off);
+            const uint64_t next_src_max = std::max(src_max, c.src_off + c.size);
+            const uint64_t next_dst_min = std::min(dst_min, c.dst_off);
+            const uint64_t next_dst_max = std::max(dst_max, c.dst_off + c.size);
+            if (next_src_max - next_src_min > kMaxMerge || next_dst_max - next_dst_min > kMaxMerge) break;
+            src_min = next_src_min;
+            src_max = next_src_max;
+            dst_min = next_dst_min;
+            dst_max = next_dst_max;
+        }
+
+        DeferredHleCopyBatch batch;
+        batch.num_regions = static_cast<uint32_t>(end - start);
+        const uint64_t src_addr = src.base_address + src_min, dst_addr = dst.base_address + dst_min;
+        const uint64_t src_size = src_max - src_min, dst_size = dst_max - dst_min;
+        void* regions = nullptr;
+        if (!GuestBuffer(src_addr, src_size, GuestAccess::Read, &batch.sb, &batch.soff) ||
+            !GuestBuffer(dst_addr, dst_size, GuestAccess::Write, &batch.db, &batch.doff) ||
+            !S.arena.Alloc(S.dev, static_cast<size_t>(batch.num_regions) * sizeof(HleCopyRegion), 16,
+                           &batch.regions_buf, &batch.regions_off, &regions)) {
+            prepared.clear();
+            RLog("hle-copy-buffer", "copy shader buffers unavailable; running the translated dispatch");
+            return false;
+        }
+        auto* out = static_cast<HleCopyRegion*>(regions);
+        for (size_t i = start; i < end; ++i) {
+            const CopyRange& c = copies[i];
+            const uint32_t dw = static_cast<uint32_t>(c.size >> 2);
+            out[i - start] = {static_cast<uint32_t>((c.src_off - src_min) >> 2),
+                              static_cast<uint32_t>((c.dst_off - dst_min) >> 2), dw, 0};
+            batch.max_dwords = std::max(batch.max_dwords, dw);
+        }
+        prepared.push_back({std::move(batch), dst_addr, dst_size});
+        start = end;
+    }
+    for (auto& batch : prepared) {
+        g_deferred_hle_copies.push_back(std::move(batch.copy));
+        NoteGpuWrite(batch.dst_addr, batch.dst_size);
+    }
+    prepared.clear();
+    if (async_route) {
+        ComputeOnMain(AsyncJoin::Preparation);
+        FlushPendingTess();
+        FlushDeferredHleCopies();
+    } else if (S.be->OpenEncoder() != GnmEncoder::Render && g_pending_tess.empty()) {
+        FlushDeferredHleCopies();
+    }
+    S.n_dispatches++;
+    if (cap::g_pass) cap::Encoded(r.indirect_addr);
+    S.n_cdisp++;
+    LogWork("HLE buffer copy (compute copy shader)");
+    return true;
+}
+
 void DispatchEncode(DispatchRec*& rp) {
     const AliasJob alias_job;
     DispatchRec& r = *rp;
@@ -15656,141 +15747,8 @@ void DispatchEncode(DispatchRec*& rp) {
             return;
         }
 
-        // Metadata clears (CMASK/HTILE written by a compute shader): track instead of running
-        // (shadPS4 Rasterizer::IsComputeMetaClear)
+        if (TryHleBufferCopy(r, async_route)) return;
         std::vector<uint32_t>& flat = r.flat;
-        // HLE buffer copy compute shader (shadPS4 ExecuteCopyShaderHLE, pgm_hash 0xfefebf9f /
-        // msl_hash 0xbbefe89a74224c0c): copies slices of a source buffer into a destination buffer
-        // via a 12-byte-stride control buffer ({dst_idx, src_idx, end}). Running it as a translated
-        // shader binds a 57+ MiB V# as written (which marks all GPU color render targets in the
-        // heap as guest_newer and wipes the G-buffer to black) and copies raw uint32 indices
-        // through float registers.
-        if ((cs->msl_hash == 0xbbefe89a74224c0cull || cs->code_addr == 0xdf920100ull ||
-             cs->info.pgm_hash == 0xfefebf9full) &&
-            cs->bufs.size() >= 3 && !indirect_addr && dim_x > 0) {
-            uint32_t guest_idx[3] = {0, 1, 2};
-            uint32_t n_guest = 0;
-            for (uint32_t bi = 0; bi < cs->bufs.size() && n_guest < 3; ++bi) {
-                if (cs->bufs[bi].type == GCN_BUFFER_GUEST) guest_idx[n_guest++] = bi;
-            }
-            uint32_t v0[4], v1[4], v2[4];
-            gcn_buffer_desc ctl_bd{}, src_bd{}, dst_bd{};
-            if (n_guest == 3 &&
-                gcn_shader_fetch_buffer_sharp(cs->sh, guest_idx[0], flat.data(), cs->code_addr, v0) &&
-                gcn_shader_fetch_buffer_sharp(cs->sh, guest_idx[1], flat.data(), cs->code_addr, v1) &&
-                gcn_shader_fetch_buffer_sharp(cs->sh, guest_idx[2], flat.data(), cs->code_addr, v2)) {
-                gcn_decode_buffer(v0, &ctl_bd);
-                gcn_decode_buffer(v1, &src_bd);
-                gcn_decode_buffer(v2, &dst_bd);
-                const uint32_t buf_stride = src_bd.stride;
-                struct CopyShaderControl {
-                    uint32_t dst_idx;
-                    uint32_t src_idx;
-                    uint32_t end;
-                };
-                if (buf_stride == 0 || buf_stride != dst_bd.stride || ctl_bd.stride != sizeof(CopyShaderControl)) {
-                    cap::SetSkipped("HLE copy shader with inconsistent strides (skipped)");
-                    return;
-                }
-                const uint64_t ctl_bytes = (uint64_t)dim_x * sizeof(CopyShaderControl);
-                if (ctl_bd.base_address && src_bd.base_address && dst_bd.base_address &&
-                    GuestRangeOk(ctl_bd.base_address, ctl_bytes)) {
-                    const auto* ctl = reinterpret_cast<const CopyShaderControl*>(S.ctx->mem_base + ctl_bd.base_address);
-                    struct CopyRange {
-                        uint64_t src_off;
-                        uint64_t dst_off;
-                        uint64_t size;
-                    };
-                    static std::vector<CopyRange>& copies = *new std::vector<CopyRange>;
-                    copies.clear();
-                    copies.reserve(dim_x);
-                    for (uint32_t i = 0; i < dim_x; ++i) {
-                        const uint64_t dst_off = (uint64_t)ctl[i].dst_idx * buf_stride;
-                        const uint64_t src_off = (uint64_t)ctl[i].src_idx * buf_stride;
-                        const uint64_t count = (uint64_t)ctl[i].end + 1ull;
-                        uint64_t sz = count * buf_stride;
-                        if ((src_off & 3) || (dst_off & 3)) continue;
-                        if (src_bd.size_bytes) {
-                            if (src_off >= src_bd.size_bytes) continue;
-                            sz = std::min<uint64_t>(sz, src_bd.size_bytes - src_off);
-                        }
-                        if (dst_bd.size_bytes) {
-                            if (dst_off >= dst_bd.size_bytes) continue;
-                            sz = std::min<uint64_t>(sz, dst_bd.size_bytes - dst_off);
-                        }
-                        sz &= ~3ull;
-                        if (sz == 0) continue;
-                        if (!GuestRangeOk(src_bd.base_address + src_off, sz) ||
-                            !GuestRangeOk(dst_bd.base_address + dst_off, sz))
-                            continue;
-                        copies.push_back({src_off, dst_off, sz});
-                    }
-                    if (!copies.empty()) {
-                        constexpr uint64_t kMaxMerge = 64u * 1024u;
-                        size_t batch_start = 0;
-                        while (batch_start < copies.size()) {
-                            size_t batch_end = batch_start;
-                            uint64_t src_min = copies[batch_start].src_off;
-                            uint64_t src_max = src_min + copies[batch_start].size;
-                            uint64_t dst_min = copies[batch_start].dst_off;
-                            uint64_t dst_max = dst_min + copies[batch_start].size;
-                            for (++batch_end; batch_end < copies.size(); ++batch_end) {
-                                const CopyRange& c = copies[batch_end];
-                                const uint64_t n_src_min = std::min(src_min, c.src_off);
-                                const uint64_t n_src_max = std::max(src_max, c.src_off + c.size);
-                                if (n_src_max - n_src_min > kMaxMerge) break;
-                                const uint64_t n_dst_min = std::min(dst_min, c.dst_off);
-                                const uint64_t n_dst_max = std::max(dst_max, c.dst_off + c.size);
-                                if (n_dst_max - n_dst_min > kMaxMerge) break;
-                                src_min = n_src_min;
-                                src_max = n_src_max;
-                                dst_min = n_dst_min;
-                                dst_max = n_dst_max;
-                            }
-                            id<MTLBuffer> sb = nil, db = nil;
-                            uint64_t soff = 0, doff = 0;
-                            if (GuestBuffer(src_bd.base_address + src_min, src_max - src_min, GuestAccess::Read, &sb, &soff) &&
-                                GuestBuffer(dst_bd.base_address + dst_min, dst_max - dst_min, GuestAccess::Write, &db, &doff)) {
-                                const uint32_t num_regs = (uint32_t)(batch_end - batch_start);
-                                id<MTLBuffer> rbuf = nil;
-                                size_t roff = 0;
-                                void* rptr = nullptr;
-                                if (S.arena.Alloc(S.dev, (size_t)num_regs * sizeof(HleCopyRegion), 16, &rbuf, &roff, &rptr)) {
-                                    auto* regs_out = reinterpret_cast<HleCopyRegion*>(rptr);
-                                    uint32_t max_dw = 0;
-                                    for (uint32_t k = 0; k < num_regs; ++k) {
-                                        const CopyRange& c = copies[batch_start + k];
-                                        const uint32_t dw = (uint32_t)(c.size >> 2);
-                                        regs_out[k] = {(uint32_t)((c.src_off - src_min) >> 2),
-                                                       (uint32_t)((c.dst_off - dst_min) >> 2),
-                                                       dw, 0};
-                                        if (dw > max_dw) max_dw = dw;
-                                    }
-                                    g_deferred_hle_copies.push_back(
-                                        {sb, soff, db, doff, rbuf, roff, num_regs, max_dw});
-                                }
-                                NoteGpuWrite(dst_bd.base_address + dst_min, dst_max - dst_min);
-                            }
-                            batch_start = batch_end;
-                        }
-                        if (async_route) {
-                            ComputeOnMain(AsyncJoin::Preparation);
-                            FlushPendingTess();
-                            FlushDeferredHleCopies();
-                        } else if (S.be->OpenEncoder() != GnmEncoder::Render && g_pending_tess.empty()) {
-                            FlushDeferredHleCopies();
-                        }
-                        S.n_dispatches++;
-                        if (cap::g_pass) cap::Encoded(indirect_addr);
-                        S.n_cdisp++;
-                        LogWork("HLE buffer copy (compute copy shader)");
-                        return;
-                    }
-                    cap::SetSkipped("HLE copy shader (no valid copy ranges)");
-                    return;
-                }
-            }
-        }
         // A compute fill of DCC memory: one written buffer there and one constant buffer with the value.
         if (!indirect_addr) {
             int n_guest = 0;

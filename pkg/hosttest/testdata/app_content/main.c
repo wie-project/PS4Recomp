@@ -134,7 +134,7 @@ static int write_file(const char *path, const void *data, size_t size) {
     return fclose(f) == 0 && n == size ? 0 : -1;
 }
 
-// <dir>/sce_sys/param.sfo with string values and an optional numeric APP_TYPE.
+// <dir>/sce_sys/param.sfo with strings and integer app parameters.
 static int write_sfo(const char *dir, const char *const *kv) {
     static uint8_t sfo[2048];
     memset(sfo, 0, sizeof(sfo));
@@ -151,15 +151,16 @@ static int write_sfo(const char *dir, const char *const *kv) {
     uint32_t key_off = 0, data_off = 0;
     for (uint32_t i = 0; i < n; i++) {
         uint8_t *e = sfo + 20 + i * 16;
-        const bool is_app_type = strcmp(kv[2 * i], "APP_TYPE") == 0;
-        const uint32_t len = is_app_type ? 4 : (uint32_t)strlen(kv[2 * i + 1]) + 1;
+        const char *key = kv[2 * i];
+        const bool is_int = strcmp(key, "APP_TYPE") == 0 || strncmp(key, "USER_DEFINED_PARAM_", 19) == 0;
+        const uint32_t len = is_int ? 4 : (uint32_t)strlen(kv[2 * i + 1]) + 1;
         put_le16(e, (uint16_t)key_off);
-        put_le16(e + 2, is_app_type ? 0x0404 : 0x0204);
+        put_le16(e + 2, is_int ? 0x0404 : 0x0204);
         put_le32(e + 4, len);
         put_le32(e + 8, 64);
         put_le32(e + 12, data_off);
         memcpy(sfo + key_table + key_off, kv[2 * i], strlen(kv[2 * i]) + 1);
-        if (is_app_type) {
+        if (is_int) {
             put_le32(sfo + data_table + data_off, (uint32_t)strtoul(kv[2 * i + 1], NULL, 10));
         } else {
             memcpy(sfo + data_table + data_off, kv[2 * i + 1], len);
@@ -390,6 +391,31 @@ static int case_addcont(void) {
     return 0;
 }
 
+static int case_app_parameters(void) {
+    CHECK(setup_tree() == 0);
+    const char *game[] = {"TITLE_ID", "CUSA01234", "CATEGORY", "gd", "USER_DEFINED_PARAM_2", "37",
+                          "USER_DEFINED_PARAM_4", "-12", NULL};
+    CHECK(write_sfo(g_app, game) == 0);
+    for (int i = 1; i <= 4; i++) {
+        char env[24];
+        snprintf(env, sizeof(env), "PS4_APPPARAM_USER%d", i);
+        CHECK(unsetenv(env) == 0);
+    }
+    CHECK(call(shim_sceAppContentInitialize, 0, 0, 0, 0) == 0);
+    const int32_t expected[] = {0, 37, 0, -12};
+    int32_t value = -1;
+    for (int i = 1; i <= 4; i++) {
+        CHECK(call(shim_sceAppContentAppParamGetInt, i, A(&value), 0, 0) == 0 && value == expected[i - 1]);
+    }
+    CHECK(setenv("PS4_APPPARAM_USER1", "557", 1) == 0);
+    CHECK(setenv("PS4_APPPARAM_USER2", "0", 1) == 0);
+    CHECK(call(shim_sceAppContentAppParamGetInt, 1, A(&value), 0, 0) == 0 && value == 557);
+    CHECK(call(shim_sceAppContentAppParamGetInt, 2, A(&value), 0, 0) == 0 && value == 0);
+    remove_tree();
+    printf("PASS app-parameters\n");
+    return 0;
+}
+
 static int case_temp_data(void) {
     CHECK(setup_tree() == 0);
     // No add-ons and no event without add-on folders or licenses.
@@ -435,6 +461,7 @@ int main(int argc, char **argv) {
     if (argc != 2) return 2;
     if (strcmp(argv[1], "not-initialized") == 0) return case_not_initialized();
     if (strcmp(argv[1], "addcont") == 0) return case_addcont();
+    if (strcmp(argv[1], "app-parameters") == 0) return case_app_parameters();
     if (strcmp(argv[1], "temp-data") == 0) return case_temp_data();
     return 2;
 }

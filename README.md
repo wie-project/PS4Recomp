@@ -109,6 +109,10 @@ Once built, launch the game by double-clicking `<GameName>.app` in Finder, or ru
 
 The first launch of a game asks for its language, PS4 Pro mode, MetalFX upscaling, the FPS counter and controller vibration. The window is in your macOS language and offers the languages the game's data names (its trophy packs; every PS4 language when they are missing). Open it again with **⌘,** in the game, or by holding **Option** at launch. Upscaling, the FPS counter and vibration change at once; language and PS4 Pro mode need a restart, which the window offers.
 
+### App parameters
+
+`libSceAppContent` reads `USER_DEFINED_PARAM_1` through `USER_DEFINED_PARAM_4` from the game's `sce_sys/param.sfo`. If a dump has incorrect or missing metadata, launch the recompiled executable with `PS4_APPPARAM_USER1` set to the expected integer. `PS4_APPPARAM_USER2` through `PS4_APPPARAM_USER4` override the corresponding fields.
+
 ### Key CLI Options
 
 | Flag                    | Description                                                                   | Default       |
