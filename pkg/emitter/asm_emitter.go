@@ -2,7 +2,6 @@ package emitter
 
 import (
 	"bytes"
-	"encoding/binary"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -126,30 +125,16 @@ type unresolvedImport struct {
 // unresolvedStubShim is the host function every unresolved import reports through.
 const unresolvedStubShim = "shim_unresolved_stub"
 
-// collectUnresolvedImports finds the import slots that remain self-bound after module
-// relocation: elfloader.ResolveModuleRelocations leaves a slot pointing at its own PLT stub
-// (or at itself when there is no PLT) when neither a module export nor the canary applies, and
-// the emitter binds a host shim to the slots it can serve. What is left would jump to itself
-// forever, so it is routed to shim_unresolved_stub with its name instead.
-func collectUnresolvedImports(loaded *elfloader.LoadedELF, shimMap map[uint64]string) (out map[uint64]unresolvedImport, funcs, data int, dataNames []string) {
+// Route unresolved slots to a diagnostic instead of jumping back to their own dispatch key.
+func collectUnresolvedImports(loaded *elfloader.LoadedELF, bindings []elfloader.ImportBinding, shimMap map[uint64]string) (out map[uint64]unresolvedImport, funcs, data int, dataNames []string) {
 	out = make(map[uint64]unresolvedImport)
-	seenData := make(map[string]bool)
-	for _, rel := range loaded.Relocations {
-		switch rel.Type {
-		case elfloader.R_X86_64_JUMP_SLOT, elfloader.R_X86_64_GLOB_DAT, elfloader.R_X86_64_64:
-		default:
+	type dataName struct{ symbol, library string }
+	seenData := make(map[dataName]bool)
+	for _, binding := range bindings {
+		if binding.Class != elfloader.ImportUnresolved {
 			continue
 		}
-		if rel.SymName == "" || rel.Offset+8 > uint64(len(loaded.MemoryImage)) {
-			continue
-		}
-		if _, ok := LookupShim(rel.SymName); ok {
-			continue
-		}
-		slot := binary.LittleEndian.Uint64(loaded.MemoryImage[rel.Offset : rel.Offset+8])
-		if slot != rel.Offset && (rel.PltAddr == 0 || slot != rel.PltAddr) {
-			continue
-		}
+		rel := &loaded.Relocations[binding.RelocationIndex]
 		imp := unresolvedImport{nid: elfloader.NIDPrefix(rel.SymName), lib: loaded.LibraryForNID(rel.SymName)}
 		if canon, ok := elfloader.ResolveNID(rel.SymName); ok {
 			imp.name = canon
@@ -162,11 +147,12 @@ func collectUnresolvedImports(loaded *elfloader.LoadedELF, shimMap map[uint64]st
 			if label == "" {
 				label = imp.nid
 			}
-			if imp.lib != "" {
-				label += " (" + imp.lib + ")"
-			}
-			if !seenData[label] {
-				seenData[label] = true
+			key := dataName{label, imp.lib}
+			if !seenData[key] {
+				seenData[key] = true
+				if imp.lib != "" {
+					label += " (" + imp.lib + ")"
+				}
 				dataNames = append(dataNames, label)
 			}
 		}
@@ -186,9 +172,9 @@ func collectUnresolvedImports(loaded *elfloader.LoadedELF, shimMap map[uint64]st
 	return out, funcs, data, dataNames
 }
 
-// NewAsmEmitter creates a new ARM64 assembly emitter.
-func NewAsmEmitter(loaded *elfloader.LoadedELF, d *disasm.Disassembler, l *lifter.Arm64Lifter) *AsmEmitter {
-	shimMap := make(map[uint64]string)
+// NewAsmEmitter creates a new ARM64 assembly emitter for an image with its imports applied.
+func NewAsmEmitter(loaded *elfloader.LoadedELF, d *disasm.Disassembler, l *lifter.Arm64Lifter, bindings []elfloader.ImportBinding) *AsmEmitter {
+	shimMap := ImportShimMap(loaded, bindings, "")
 	bindAddr := func(name string, addr uint64) {
 		if name == "" || addr == 0 {
 			return
@@ -197,32 +183,6 @@ func NewAsmEmitter(loaded *elfloader.LoadedELF, d *disasm.Disassembler, l *lifte
 			shimMap[addr] = shim
 		}
 	}
-	for _, rel := range loaded.Relocations {
-		if rel.Type == elfloader.R_X86_64_JUMP_SLOT && rel.Offset+8 <= uint64(len(loaded.MemoryImage)) {
-			if rel.SymName != "" {
-				if shim, ok := LookupShim(rel.SymName); ok {
-					if rel.PltAddr != 0 {
-						shimMap[rel.PltAddr] = shim
-					}
-					shimMap[rel.Offset] = shim
-					binary.LittleEndian.PutUint64(loaded.MemoryImage[rel.Offset:rel.Offset+8], rel.Offset)
-					continue
-				}
-			}
-			continue
-		}
-		if rel.SymName == "" {
-			continue
-		}
-		shim, ok := LookupShim(rel.SymName)
-		if !ok {
-			continue
-		}
-		if rel.PltAddr != 0 {
-			shimMap[rel.PltAddr] = shim
-		}
-		shimMap[rel.Offset] = shim
-	}
 	for _, sym := range loaded.Symbols {
 		bindAddr(sym.Name, sym.Address)
 	}
@@ -230,7 +190,7 @@ func NewAsmEmitter(loaded *elfloader.LoadedELF, d *disasm.Disassembler, l *lifte
 		bindAddr(sym.Name, sym.Address)
 	}
 
-	unresolved, unresFuncs, unresData, unresDataNames := collectUnresolvedImports(loaded, shimMap)
+	unresolved, unresFuncs, unresData, unresDataNames := collectUnresolvedImports(loaded, bindings, shimMap)
 	for addr := range unresolved {
 		shimMap[addr] = unresolvedStubShim
 	}

@@ -46,7 +46,7 @@ func TestOwnSegmentsExcludesMergedModules(t *testing.T) {
 // A module with more segments than the runtime's table holds registers the first four and
 // leaves a generation-time warning naming it.
 func TestModuleSegmentCapWarns(t *testing.T) {
-	em := NewAsmEmitter(unresolvedTestELF(), nil, nil)
+	em := emitUnresolvedTestELF(unresolvedTestELF())
 	var segs []*elfloader.Segment
 	for i := uint64(0); i < 5; i++ {
 		segs = append(segs, &elfloader.Segment{Vaddr: 0x800000 + i*0x10000, Memsz: 0x10000, Flags: 4})

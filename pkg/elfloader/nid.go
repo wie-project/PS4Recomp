@@ -68,7 +68,6 @@ func ResolveNID(nidOrSym string) (string, bool) {
 	return name, ok
 }
 
-
 // nidSuffixKey is the OpenOrbis / Sony suffix mixed into symbol-name SHA-1 hashes.
 const nidSuffixKey = "518D64A635DED8C1E6B039B1C3E55230"
 
@@ -118,19 +117,20 @@ func decodeSCEID(enc string) (uint16, bool) {
 // LibraryForNID maps a dynsym name ("hash#libid#modid" or plaintext) onto the
 // imported library name from DT_SCE_IMPORT_LIB when that table is present.
 func (l *LoadedELF) LibraryForNID(name string) string {
-	parts := strings.Split(name, "#")
-	if len(parts) < 2 || parts[1] == "" {
+	_, suffix, _ := strings.Cut(name, "#")
+	library, _, _ := strings.Cut(suffix, "#")
+	if library == "" {
 		return "plaintext"
 	}
 	if l == nil || len(l.ImportLibs) == 0 {
-		return parts[1]
+		return library
 	}
-	id, ok := decodeSCEID(parts[1])
+	id, ok := decodeSCEID(library)
 	if !ok {
-		return parts[1]
+		return library
 	}
 	if lib, ok := l.ImportLibs[id]; ok {
 		return lib
 	}
-	return parts[1]
+	return library
 }

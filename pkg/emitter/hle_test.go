@@ -75,7 +75,7 @@ func TestCollectGraphicsHostShims(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := NewHLEReport(loaded, nil)
+	r := NewHLEReport(loaded, ResolveImports(loaded, nil))
 	if r.HostShimCount == 0 {
 		t.Fatalf("graphics.elf: expected host-shim imports, got %+v unique", len(r.Imports))
 	}
@@ -113,7 +113,7 @@ func TestNetworkingResolvedHostShims(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := NewHLEReport(loaded, nil)
+	r := NewHLEReport(loaded, ResolveImports(loaded, nil))
 	want := map[string]bool{"accept": false, "bind": false, "listen": false}
 	for _, imp := range r.Imports {
 		if imp.Class != ImportHostShim {
@@ -139,7 +139,7 @@ func TestHogwartsUnresolvedLibraryNames(t *testing.T) {
 	if err != nil {
 		t.Skip(err)
 	}
-	r := NewHLEReport(loaded, nil)
+	r := NewHLEReport(loaded, ResolveImports(loaded, nil))
 	if r.UnresolvedCount == 0 {
 		t.Fatal("expected unresolved Hogwarts imports")
 	}
@@ -186,7 +186,7 @@ func TestPrintHogwartsNetworkUnresolved(t *testing.T) {
 			Init:     append([]uint64(nil), prxELF.InitArray...),
 		})
 	}
-	r := NewHLEReport(loaded, modules)
+	r := NewHLEReport(loaded, ResolveImports(loaded, modules))
 	for _, imp := range r.Imports {
 		if imp.Class == ImportUnresolved {
 			if strings.HasPrefix(imp.Library, "libSceNp") {
@@ -209,7 +209,7 @@ func TestHLEReportWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := NewHLEReport(loaded, nil)
+	r := NewHLEReport(loaded, ResolveImports(loaded, nil))
 	dir := t.TempDir()
 	out := filepath.Join(dir, "hle_report.txt")
 	if err := r.WriteFile(out); err != nil {
@@ -236,7 +236,7 @@ func TestHLEReportWeakNull(t *testing.T) {
 			{Offset: 0x28, Type: elfloader.R_X86_64_JUMP_SLOT, SymName: "module_stop"},
 		},
 	}
-	r := NewHLEReport(loaded, nil)
+	r := NewHLEReport(loaded, ResolveImports(loaded, nil))
 	if r.WeakNullCount != 1 || r.UnresolvedCount != 2 || r.UnresolvedRelocs != 2 {
 		t.Fatalf("weak null %d, unresolved %d (%d relocs); want 1, 2 (2)", r.WeakNullCount, r.UnresolvedCount, r.UnresolvedRelocs)
 	}
