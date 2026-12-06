@@ -10231,8 +10231,12 @@ bool Init(GuestContext* ctx) {
         }
         StartGpuMemSampler(proc->mem_size);
         {
+            const char *env = getenv("PS4_GNM_METAL");
+            const char *setting = ps4_host_setting_metal() == 4 ? "4"
+                                : ps4_host_setting_metal() == 3 ? "3" : nullptr;
+            const char *choice = (env && *env) ? env : setting;
             const bool only_clears = getenv("PS4_GNM_MTL4_ONLY_CLEARS") && !strcmp(getenv("PS4_GNM_MTL4_ONLY_CLEARS"), "1");
-            const GnmBackendChoice ch = ChooseBackend(getenv("PS4_GNM_METAL"), [S.dev supportsFamily:MTLGPUFamilyMetal4],
+            const GnmBackendChoice ch = ChooseBackend(choice, [S.dev supportsFamily:MTLGPUFamilyMetal4],
                                                       kMetal4BackendCaps, only_clears, DefaultPrefersMetal4());
             if (!ch.ok) {
                 fprintf(stderr, "[gnm-draw] FATAL: %s\n", ch.why.c_str());

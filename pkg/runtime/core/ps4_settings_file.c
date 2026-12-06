@@ -7,8 +7,8 @@
 
 #define SETTINGS_FILE_MAX (64 * 1024)
 
-static const char *const kOwned[] = {"lang", "pro", "upscale", "hud", "vibration"};
-#define NOWNED 5
+static const char *const kOwned[] = {"lang", "pro", "upscale", "hud", "vibration", "metal"};
+#define NOWNED 6
 
 static int owned_value(const Ps4SettingsFile *s, int k) {
     switch (k) {
@@ -16,7 +16,8 @@ static int owned_value(const Ps4SettingsFile *s, int k) {
     case 1: return s->pro != 0;
     case 2: return s->upscale != 0;
     case 3: return s->hud != 0;
-    default: return s->vibration != 0;
+    case 4: return s->vibration != 0;
+    default: return s->metal;
     }
 }
 
