@@ -102,6 +102,45 @@ typedef struct OrbisNgs2CustomRackModuleInfo {
     uint32_t reserved[2];
 } OrbisNgs2CustomRackModuleInfo;
 
+typedef struct OrbisNgs2CustomFx2ModuleOption {
+    uint32_t size;
+    uint32_t reserved;
+    uint64_t setupHandler;
+    uint64_t cleanupHandler;
+    uint64_t controlHandler;
+    uint64_t processHandler;
+    uint64_t commonSize;
+    uint64_t paramSize;
+    uint64_t workSize;
+    uint64_t userData;
+} OrbisNgs2CustomFx2ModuleOption;
+
+typedef struct OrbisNgs2CustomFx2SetupContext {
+    uint64_t common;
+    uint64_t param;
+    uint64_t work;
+    uint64_t userData;
+    uint32_t maxVoices;
+    uint32_t voiceIndex;
+    uint64_t reserved[4];
+} OrbisNgs2CustomFx2SetupContext;
+
+typedef struct OrbisNgs2CustomFx2ProcessContext {
+    uint64_t channelData;
+    uint64_t common;
+    uint64_t param;
+    uint64_t work;
+    uint64_t state;
+    uint64_t userData;
+    uint32_t flags;
+    uint32_t numInputChannels;
+    uint32_t numOutputChannels;
+    uint32_t numGrainSamples;
+    uint32_t sampleRate;
+    uint32_t reserved;
+    uint64_t reserved2[4];
+} OrbisNgs2CustomFx2ProcessContext;
+
 typedef struct OrbisNgs2CustomRackPortInfo {
     uint32_t sourceBufferId;
     uint32_t reserved;
@@ -246,6 +285,9 @@ typedef struct OrbisNgs2WaveformInfo {
 #define ORBIS_NGS2_CUSTOM_VOICE_PARAM_GAIN 0x40001500
 #define ORBIS_NGS2_CUSTOM_MODULE_ID_PEAK_METER 0x18
 #define ORBIS_NGS2_CUSTOM_MODULE_ID_USER_FX2 0x1f
+#define ORBIS_NGS2_CUSTOM_MODULE_ID_REVERB 0x1b
+#define ORBIS_NGS2_CUSTOM_VOICE_PARAM_REVERB 0x40001b00
+#define ORBIS_NGS2_CUSTOM_VOICE_PARAM_USER_FX2 0x40001f00
 #define ORBIS_NGS2_CUSTOM_VOICE_PARAM_PEAK_METER 0x40001800
 // Mastering voices:
 #define ORBIS_NGS2_MASTERING_VOICE_PARAM_SETUP 0x30000000
@@ -398,6 +440,41 @@ typedef struct OrbisNgs2CustomPeakMeterModuleState {
     float channelPeak[8];
     uint32_t reserved;
 } OrbisNgs2CustomPeakMeterModuleState;
+
+typedef struct OrbisNgs2CustomReverbModuleOption {
+    uint32_t size;
+    uint32_t reverbSize;
+    uint32_t reserved;
+} OrbisNgs2CustomReverbModuleOption;
+
+typedef struct OrbisNgs2CustomReverbParam {
+    float wet;
+    float dry;
+    int32_t room;
+    int32_t roomHf;
+    uint32_t reflectionPattern;
+    float decayTime;
+    float decayHfRatio;
+    int32_t reflections;
+    float reflectionsDelay;
+    int32_t reverb;
+    float reverbDelay;
+    float diffusion;
+    float density;
+    float hfReference;
+    uint32_t reserved[8];
+} OrbisNgs2CustomReverbParam;
+
+typedef struct OrbisNgs2CustomVoiceReverbParam {
+    OrbisNgs2VoiceParamHeader header;
+    OrbisNgs2CustomReverbParam reverb;
+} OrbisNgs2CustomVoiceReverbParam;
+
+typedef struct OrbisNgs2CustomVoiceFx2Param {
+    OrbisNgs2VoiceParamHeader header;
+    uint64_t data;
+    uint64_t dataSize;
+} OrbisNgs2CustomVoiceFx2Param;
 
 typedef struct OrbisNgs2MasteringVoiceSetupParam {
     OrbisNgs2VoiceParamHeader header;

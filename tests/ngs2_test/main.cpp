@@ -1597,6 +1597,302 @@ void TestCustomSampler() {
     printf("[+] module-free custom sampler: PCM, pitch, ATRAC9, state and unsupported graphs\n");
 }
 
+static int32_t g_fx2_result;
+static uint32_t g_fx2_calls;
+static uint32_t g_fx2_first_flags;
+static uint32_t g_fx2_setup_calls;
+static uint32_t g_fx2_cleanup_calls;
+static OrbisNgs2Handle g_fx2_system;
+static OrbisNgs2Handle g_fx2_rack;
+
+void Fx2ProcessHandler(GuestContext *ctx) {
+    auto *process = At<OrbisNgs2CustomFx2ProcessContext>(ctx->rdi);
+    CHECK(process->numInputChannels == 2 && process->numOutputChannels == 2);
+    CHECK(process->numGrainSamples == kGrain && process->sampleRate == 48000);
+    if (g_fx2_calls == 0) g_fx2_first_flags = process->flags;
+    const uint64_t saved_rsp = ctx->rsp;
+    const uint64_t saved_rax = ctx->rax;
+    const uint64_t saved_rdi = ctx->rdi;
+    const uint64_t saved_rsi = ctx->rsi;
+    ctx->rsp -= 8;
+    ctx->rdi = g_fx2_system;
+    ctx->rsi = 0;
+    shim_sceNgs2SystemDestroy(ctx);
+    CHECK(ctx->rax == ORBIS_NGS2_ERROR_FAIL);
+    ctx->rsp = saved_rsp;
+    ctx->rax = saved_rax;
+    ctx->rdi = saved_rdi;
+    ctx->rsi = saved_rsi;
+    const uint64_t *channels = At<uint64_t>(process->channelData);
+    const float multiplier = *At<float>(process->param);
+    for (uint32_t c = 0; c < process->numOutputChannels; ++c) {
+        float *samples = At<float>(channels[c]);
+        for (uint32_t f = 0; f < process->numGrainSamples; ++f) samples[f] *= multiplier;
+    }
+    ++g_fx2_calls;
+    ctx->rax = (uint64_t)(int64_t)g_fx2_result;
+}
+
+void Fx2SetupHandler(GuestContext *ctx) {
+    auto *setup = At<OrbisNgs2CustomFx2SetupContext>(ctx->rdi);
+    CHECK(setup->maxVoices == 1 && setup->voiceIndex == 0 && setup->userData == 0x77);
+    const uint64_t saved_rsp = ctx->rsp;
+    const uint64_t saved_rax = ctx->rax;
+    const uint64_t saved_rdi = ctx->rdi;
+    const uint64_t saved_rsi = ctx->rsi;
+    ctx->rsp -= 8;
+    ctx->rdi = g_fx2_system;
+    ctx->rsi = 0;
+    shim_sceNgs2SystemDestroy(ctx);
+    CHECK(ctx->rax == ORBIS_NGS2_ERROR_FAIL);
+    ctx->rsp = saved_rsp;
+    ctx->rax = saved_rax;
+    ctx->rdi = saved_rdi;
+    ctx->rsi = saved_rsi;
+    ++g_fx2_setup_calls;
+    ctx->rax = 0;
+}
+
+void Fx2CleanupHandler(GuestContext *ctx) {
+    const uint64_t saved_rsp = ctx->rsp;
+    const uint64_t saved_rax = ctx->rax;
+    const uint64_t saved_rdi = ctx->rdi;
+    const uint64_t saved_rsi = ctx->rsi;
+    ctx->rsp -= 8;
+    ctx->rdi = g_fx2_rack;
+    ctx->rsi = 0;
+    shim_sceNgs2RackDestroy(ctx);
+    CHECK(ctx->rax == ORBIS_NGS2_ERROR_FAIL);
+    ctx->rsp = saved_rsp;
+    ctx->rax = saved_rax;
+    ctx->rdi = saved_rdi;
+    ctx->rsi = saved_rsi;
+    ++g_fx2_cleanup_calls;
+    ctx->rax = 0;
+}
+
+void TestCustomSamplerFx2() {
+    constexpr uint64_t kFx2Handler = 0x1900;
+    constexpr uint64_t kFx2SetupHandler = 0x1910;
+    constexpr uint64_t kFx2CleanupHandler = 0x1920;
+    CHECK(recomp_dispatch_set(kFx2Handler, Fx2ProcessHandler));
+    CHECK(recomp_dispatch_set(kFx2SetupHandler, Fx2SetupHandler));
+    CHECK(recomp_dispatch_set(kFx2CleanupHandler, Fx2CleanupHandler));
+    Graph g = CreateGraph(1);
+    g_fx2_system = g.system;
+    g_fx2_setup_calls = 0;
+    g_fx2_cleanup_calls = 0;
+    auto *opt = At<OrbisNgs2CustomSamplerRackOption>(kOption);
+    memset(opt, 0, sizeof(*opt));
+    opt->rackOption.size = sizeof(*opt);
+    opt->rackOption.maxVoices = 1;
+    opt->rackOption.maxPorts = 1;
+    opt->rackOption.maxMatrices = 1;
+    opt->numBuffers = 1;
+    opt->numModules = 1;
+    opt->maxChannelWorks = 2;
+    opt->maxWaveformBlocks = 2;
+    opt->maxAtrac9Decoders = 1;
+    opt->maxAtrac9ChannelWorks = 2;
+    opt->modules[0].moduleId = ORBIS_NGS2_CUSTOM_MODULE_ID_USER_FX2;
+    opt->modules[0].option = kLevels;
+    *At<OrbisNgs2CustomFx2ModuleOption>(kLevels) = {};
+    auto *fx2 = At<OrbisNgs2CustomFx2ModuleOption>(kLevels);
+    fx2->size = sizeof(*fx2);
+    fx2->setupHandler = kFx2SetupHandler;
+    fx2->cleanupHandler = kFx2CleanupHandler;
+    fx2->processHandler = kFx2Handler;
+    fx2->paramSize = sizeof(float);
+    fx2->userData = 0x77;
+    SetBufferInfo(kRackBuf + 3 * 0x2000, 0x8000);
+    CHECK(Call(shim_sceNgs2RackCreate, g.system, ORBIS_NGS2_RACK_ID_CUSTOM_SAMPLER, kOption, kInfo, kOut) == 0);
+    g_fx2_rack = OutHandle();
+    CHECK(g_fx2_setup_calls == 1);
+    const OrbisNgs2Handle voice = VoiceOf(g_fx2_rack, 0);
+
+    *At<float>(kLevels + 0x100) = 2.0f;
+    OrbisNgs2CustomVoiceFx2Param fx2_param{};
+    fx2_param.data = kLevels + 0x100;
+    fx2_param.dataSize = sizeof(float);
+    Params params;
+    params.Add(ORBIS_NGS2_CUSTOM_VOICE_PARAM_USER_FX2, fx2_param);
+    CHECK(params.Send(voice) == 0);
+
+    WritePcm16(kWave, kGrain * 4, 2);
+    *At<OrbisNgs2WaveformBlock>(kBlocks) = Block(0, kGrain * 4, kGrain);
+    Params setup;
+    OrbisNgs2SamplerVoiceSetupParam sampler{};
+    sampler.format = {ORBIS_NGS2_WAVEFORM_TYPE_PCM_I16L, 2, 48000, 0, 0, 0};
+    setup.Add(ORBIS_NGS2_CUSTOM_SAMPLER_VOICE_PARAM_SETUP, sampler);
+    OrbisNgs2SamplerVoiceWaveformBlocksParam blocks{};
+    blocks.data = kWave;
+    blocks.numBlocks = 1;
+    blocks.aBlock = kBlocks;
+    setup.Add(ORBIS_NGS2_CUSTOM_SAMPLER_VOICE_PARAM_WAVEFORM_BLOCKS, blocks);
+    Patch(setup, 0, g.mastering);
+    Event(setup, ORBIS_NGS2_VOICE_EVENT_PLAY);
+    CHECK(setup.Send(voice) == 0);
+
+    g_fx2_result = 0;
+    g_fx2_calls = 0;
+    g_fx2_first_flags = 0;
+    const float *out = Render(g);
+    CHECK(g_fx2_calls == 1);
+    CHECK(g_fx2_first_flags == 3);
+    for (uint32_t f = 0; f < kGrain; ++f) {
+        CHECK(out[f * 2] == Pcm16(f, 0) * 2.0f);
+        CHECK(out[f * 2 + 1] == Pcm16(f, 1) * 2.0f);
+    }
+
+    g_fx2_result = -42;
+    CHECK(RenderTo(g, ORBIS_NGS2_WAVEFORM_TYPE_PCM_F32L, 2, kGrain * 2 * sizeof(float)) == (uint32_t)-42);
+    CHECK(g_fx2_calls == 2);
+    DestroyGraph(g);
+    CHECK(g_fx2_cleanup_calls == 1);
+    printf("[+] custom sampler FX2 lifecycle, processing, reentrancy, errors and allocation-free render\n");
+}
+
+void TestCustomSubmixerReverb() {
+    Graph g = CreateGraph(1);
+    auto *opt = At<OrbisNgs2CustomSubmixerRackOption>(kOption);
+    memset(opt, 0, sizeof(*opt));
+    opt->rackOption.size = sizeof(*opt);
+    opt->rackOption.maxVoices = 1;
+    opt->rackOption.maxPorts = 1;
+    opt->rackOption.maxMatrices = 1;
+    opt->numBuffers = 1;
+    opt->numModules = 1;
+    opt->maxInputs = 1;
+    opt->maxChannels = 2;
+    opt->modules[0].moduleId = ORBIS_NGS2_CUSTOM_MODULE_ID_REVERB;
+    opt->modules[0].option = kLevels;
+    *At<OrbisNgs2CustomReverbModuleOption>(kLevels) = {
+        sizeof(OrbisNgs2CustomReverbModuleOption), 0, 0};
+    SetBufferInfo(kRackBuf + 3 * 0x2000, 0x20000);
+    CHECK(Call(shim_sceNgs2RackCreate, g.system, ORBIS_NGS2_RACK_ID_CUSTOM_SUBMIXER,
+               kOption, kInfo, kOut) == 0);
+    const OrbisNgs2Handle rack = OutHandle();
+    const OrbisNgs2Handle voice = VoiceOf(rack, 0);
+    {
+        Params p;
+        OrbisNgs2CustomSubmixerVoiceSetupParam setup{};
+        setup.numInputChannels = 2;
+        setup.numOutputChannels = 2;
+        p.Add(ORBIS_NGS2_CUSTOM_SUBMIXER_VOICE_PARAM_SETUP, setup);
+        Patch(p, 0, g.mastering);
+        Event(p, ORBIS_NGS2_VOICE_EVENT_PLAY);
+        CHECK(p.Send(voice) == 0);
+    }
+
+    memset(At<uint8_t>(kWave), 0, kGrain * 4);
+    At<int16_t>(kWave)[0] = 32767;
+    At<int16_t>(kWave)[1] = 32767;
+    *At<OrbisNgs2WaveformBlock>(kBlocks) = Block(0, kGrain * 4, kGrain);
+    auto play_sampler = [&] {
+        Params p;
+        Setup(p, ORBIS_NGS2_WAVEFORM_TYPE_PCM_I16L, 2, 48000);
+        Blocks(p, kWave, 0, {Block(0, kGrain * 4, kGrain)});
+        Patch(p, 0, rack);
+        Event(p, ORBIS_NGS2_VOICE_EVENT_PLAY);
+        CHECK(p.Send(g.voices[0]) == 0);
+    };
+    auto set_reverb = [&](float wet, float dry) {
+        Params p;
+        OrbisNgs2CustomVoiceReverbParam param{};
+        param.reverb.wet = wet;
+        param.reverb.dry = dry;
+        param.reverb.decayTime = 1.0f;
+        param.reverb.decayHfRatio = 1.0f;
+        param.reverb.reflectionsDelay = 0.0f;
+        param.reverb.reverbDelay = 0.0f;
+        param.reverb.diffusion = 50.0f;
+        param.reverb.density = 50.0f;
+        param.reverb.hfReference = 5000.0f;
+        p.Add(ORBIS_NGS2_CUSTOM_VOICE_PARAM_REVERB, param);
+        CHECK(p.Send(voice) == 0);
+    };
+
+    set_reverb(0.0f, 1.0f);
+    play_sampler();
+    const float *out = Render(g);
+    CHECK(std::fabs(out[0] - 32767.0f / 32768.0f) < 1e-6f);
+    for (uint32_t f = 1; f < kGrain; ++f) CHECK(out[f * 2] == 0.0f && out[f * 2 + 1] == 0.0f);
+
+    set_reverb(1.0f, 0.0f);
+    play_sampler();
+    out = Render(g);
+    for (uint32_t f = 0; f < kGrain; ++f) CHECK(out[f * 2] == 0.0f && out[f * 2 + 1] == 0.0f);
+    out = Render(g);
+    CHECK(std::fabs(out[32 * 2]) > 0.1f && out[32 * 2 + 1] == out[32 * 2]);
+    DestroyGraph(g);
+    printf("[+] custom submixer reverb dry path and allocation-free early-reflection tail\n");
+}
+
+void TestCustomSubmixerFx2() {
+    Graph g = CreateGraph(1);
+    g_fx2_system = g.system;
+    g_fx2_result = 0;
+    g_fx2_calls = 0;
+    g_fx2_first_flags = 0;
+    auto *opt = At<OrbisNgs2CustomSubmixerRackOption>(kOption);
+    memset(opt, 0, sizeof(*opt));
+    opt->rackOption.size = sizeof(*opt);
+    opt->rackOption.maxVoices = 1;
+    opt->rackOption.maxPorts = 1;
+    opt->rackOption.maxMatrices = 1;
+    opt->numBuffers = 1;
+    opt->numModules = 1;
+    opt->maxInputs = 1;
+    opt->maxChannels = 2;
+    opt->modules[0].moduleId = ORBIS_NGS2_CUSTOM_MODULE_ID_USER_FX2;
+    opt->modules[0].option = kLevels;
+    auto *fx2 = At<OrbisNgs2CustomFx2ModuleOption>(kLevels);
+    *fx2 = {};
+    fx2->size = sizeof(*fx2);
+    fx2->processHandler = 0x1900;
+    fx2->paramSize = sizeof(float);
+    SetBufferInfo(kRackBuf + 3 * 0x2000, 0x8000);
+    CHECK(Call(shim_sceNgs2RackCreate, g.system, ORBIS_NGS2_RACK_ID_CUSTOM_SUBMIXER,
+               kOption, kInfo, kOut) == 0);
+    g_fx2_rack = OutHandle();
+    const OrbisNgs2Handle voice = VoiceOf(g_fx2_rack, 0);
+    *At<float>(kLevels + 0x100) = 2.0f;
+    OrbisNgs2CustomVoiceFx2Param param{};
+    param.data = kLevels + 0x100;
+    param.dataSize = sizeof(float);
+    Params effect;
+    effect.Add(ORBIS_NGS2_CUSTOM_VOICE_PARAM_USER_FX2, param);
+    CHECK(effect.Send(voice) == 0);
+    {
+        Params p;
+        OrbisNgs2CustomSubmixerVoiceSetupParam setup{};
+        setup.numInputChannels = 2;
+        setup.numOutputChannels = 2;
+        p.Add(ORBIS_NGS2_CUSTOM_SUBMIXER_VOICE_PARAM_SETUP, setup);
+        Patch(p, 0, g.mastering);
+        Event(p, ORBIS_NGS2_VOICE_EVENT_PLAY);
+        CHECK(p.Send(voice) == 0);
+    }
+
+    WritePcm16(kWave, kGrain, 2);
+    {
+        Params p;
+        Setup(p, ORBIS_NGS2_WAVEFORM_TYPE_PCM_I16L, 2, 48000);
+        Blocks(p, kWave, ORBIS_NGS2_WAVEFORM_BLOCKS_FLAG_QUEUE, {Block(0, kGrain * 4, kGrain)});
+        Patch(p, 0, g_fx2_rack);
+        Event(p, ORBIS_NGS2_VOICE_EVENT_PLAY);
+        CHECK(p.Send(g.voices[0]) == 0);
+    }
+    const float *out = Render(g);
+    CHECK(g_fx2_calls == 1 && g_fx2_first_flags == 3);
+    for (uint32_t f = 0; f < kGrain; ++f) {
+        CHECK(out[f * 2] == Pcm16(f, 0) * 2.0f);
+        CHECK(out[f * 2 + 1] == Pcm16(f, 1) * 2.0f);
+    }
+    DestroyGraph(g);
+    printf("[+] custom submixer FX2 processing and allocation-free render\n");
+}
+
 void TestCustomSamplerEnvelope() {
     Graph g = CreateGraph(1);
     auto *opt = At<OrbisNgs2CustomSamplerRackOption>(kOption);
@@ -1671,6 +1967,23 @@ void TestCustomSamplerEnvelope() {
         CHECK(At<OrbisNgs2CustomVoiceEnvelopeParam>(kParams)->numReleasePoints == 1);
         CHECK(At<OrbisNgs2EnvelopePoint>(kState)[0].duration == 2 * kGrain);
     }
+    envelope.numForwardPoints = 2;
+    points[0] = {0, 0, 1.0f};
+    points[1] = {0, kGrain, 0.5f};
+    points[2] = {0, kGrain, 0.0f};
+    play();
+    out = Render(g);
+    for (uint32_t f = 0; f < kGrain; ++f) {
+        const float expected = 0.5f - (float)f / (4.0f * kGrain);
+        CHECK(out[f * 2] == expected && out[f * 2 + 1] == expected);
+    }
+    points[1] = {0, 0, 0.5f};
+    play();
+    out = Render(g);
+    for (uint32_t f = 0; f < kGrain; ++f)
+        CHECK(out[f * 2] == 0.25f && out[f * 2 + 1] == 0.25f);
+    envelope.numForwardPoints = 1;
+    points[1] = {0, kGrain / 2, 0.0f};
     const int expected_midpoint[] = {7872, 24260, 16384, 16383, 23169};
     for (uint32_t curve = 1; curve <= 5; ++curve) {
         points[0] = {curve, kGrain, 1.0f};
@@ -2559,6 +2872,68 @@ void TestCustomSamplerVoices() {
     printf("[+] custom sampler voice isolation and reserved PCM/ATRAC9 resources\n");
 }
 
+void TestCustomSamplerAtrac9Pool() {
+    Graph g = CreateGraph(1);
+    auto *opt = At<OrbisNgs2CustomSamplerRackOption>(kOption);
+    memset(opt, 0, sizeof(*opt));
+    opt->rackOption.size = sizeof(*opt);
+    opt->rackOption.maxVoices = 2;
+    opt->rackOption.maxPorts = 1;
+    opt->rackOption.maxMatrices = 1;
+    opt->numBuffers = 1;
+    opt->maxChannelWorks = 2;
+    opt->maxWaveformBlocks = 2;
+    opt->maxAtrac9Decoders = 1;
+    opt->maxAtrac9ChannelWorks = 1;
+    SetBufferInfo(kRackBuf + 3 * 0x2000, 0x2000);
+    CHECK(Call(shim_sceNgs2RackCreate, g.system, ORBIS_NGS2_RACK_ID_CUSTOM_SAMPLER,
+               kOption, kInfo, kOut) == 0);
+    const OrbisNgs2Handle rack = OutHandle();
+    const OrbisNgs2Handle voices[] = {VoiceOf(rack, 0), VoiceOf(rack, 1)};
+    std::vector<float> reference;
+    BuildAtrac9(At<uint8_t>(kWave), 2, &reference);
+    *At<OrbisNgs2WaveformBlock>(kBlocks) = Block(0, 2 * kAt9SuperframeBytes, 1024);
+
+    auto setup = [&](OrbisNgs2Handle voice) {
+        Params p;
+        OrbisNgs2SamplerVoiceSetupParam format{};
+        format.format = {ORBIS_NGS2_WAVEFORM_TYPE_ATRAC9, 1, 48000, kAt9Config, 0, 0};
+        p.Add(ORBIS_NGS2_CUSTOM_SAMPLER_VOICE_PARAM_SETUP, format);
+        OrbisNgs2SamplerVoiceWaveformBlocksParam blocks{};
+        blocks.data = kWave;
+        blocks.flags = ORBIS_NGS2_WAVEFORM_BLOCKS_FLAG_QUEUE;
+        blocks.numBlocks = 1;
+        blocks.aBlock = kBlocks;
+        p.Add(ORBIS_NGS2_CUSTOM_SAMPLER_VOICE_PARAM_WAVEFORM_BLOCKS, blocks);
+        Patch(p, 0, g.mastering);
+        CHECK(Event(p, ORBIS_NGS2_VOICE_EVENT_PLAY).Send(voice) == 0);
+    };
+
+    setup(voices[0]);
+    setup(voices[1]);
+    const float *out = Render(g);
+    for (uint32_t f = 0; f < kGrain; ++f) {
+        CHECK(out[f * 2] == reference[f]);
+        CHECK(out[f * 2 + 1] == 0.0f);
+    }
+
+    {
+        Params p;
+        OrbisNgs2SamplerVoiceSetupParam format{};
+        format.format = {ORBIS_NGS2_WAVEFORM_TYPE_PCM_I16L, 1, 48000, 0, 0, 0};
+        CHECK(p.Add(ORBIS_NGS2_CUSTOM_SAMPLER_VOICE_PARAM_SETUP, format).Send(voices[0]) == 0);
+    }
+    setup(voices[1]);
+    out = Render(g);
+    for (uint32_t f = 0; f < kGrain; ++f) {
+        CHECK(out[f * 2] == reference[f]);
+        CHECK(out[f * 2 + 1] == 0.0f);
+    }
+
+    DestroyGraph(g);
+    printf("[+] custom sampler ATRAC9 pool exhaustion and reuse\n");
+}
+
 void TestAtrac9() {
     std::vector<float> ref;
     BuildAtrac9(At<uint8_t>(kWave), 2, &ref);
@@ -2710,6 +3085,9 @@ int main() {
     TestRenderBuffers();
     TestWaveformFrameInfo();
     TestCustomSampler();
+    TestCustomSamplerFx2();
+    TestCustomSubmixerReverb();
+    TestCustomSubmixerFx2();
     TestCustomSamplerEnvelope();
     TestCustomSamplerDistortion();
     TestCustomSamplerDirectFilter();
@@ -2718,6 +3096,7 @@ int main() {
     TestCustomSamplerBuffers();
     TestCustomSamplerBufferChain();
     TestCustomSamplerVoices();
+    TestCustomSamplerAtrac9Pool();
     TestAtrac9();
     TestRenderCost();
 
