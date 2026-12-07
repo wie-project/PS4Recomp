@@ -6,6 +6,10 @@
 //   PS4_AJM_LOG=1   log codec registration, instance creation and, every ~2 s (from the worker,
 //                   after a batch), each live instance's jobs, frames, samples and errors.
 // The destroy line with an instance's totals is always printed.
+//
+// Independent batch inputs are copied at submission so the worker can outlive guest buffers.
+// Inputs overlapping earlier outputs in the same batch remain live to preserve job dependencies.
+// The precise PS4 input-lifetime and cross-batch dependency semantics have not been verified.
 
 #include "ps4_ajm.h"
 #include "../../core/ps4_atrac9_lock.h"
@@ -162,11 +166,15 @@ typedef struct {
     uint64_t flags;
     void *input_buf;
     size_t input_size;
+    size_t input_offset;
+    bool input_copied;
     void *output_bufs[MAX_AJM_OUTPUT_BUFS];
     size_t output_sizes[MAX_AJM_OUTPUT_BUFS];
     uint32_t num_outputs;
     void *control_in_buf;
     size_t control_in_size;
+    size_t control_in_offset;
+    bool control_in_copied;
     void *control_out_buf;
     size_t control_out_size;
     void *return_addr;
@@ -185,6 +193,9 @@ typedef struct AjmBatch {
     AjmParsedJob *jobs;
     size_t num_jobs;
     size_t cap_jobs;
+    uint8_t *input_data;
+    size_t input_size;
+    size_t input_capacity;
     // First job the engine could not run; written by the worker before `finished` is set and
     // read by sceAjmBatchWait after it, so the batch mutex orders both.
     bool has_error;
@@ -1383,6 +1394,45 @@ static uint64_t ajm_start_fail(GuestContext *ctx, uint64_t record_gaddr, int32_t
     return (uint64_t)(uint32_t)code;
 }
 
+static bool ajm_copy_batch_input(AjmBatch *batch, const void *input, size_t size, size_t *offset) {
+    if (size > SIZE_MAX - batch->input_size) return false;
+    const size_t needed = batch->input_size + size;
+    if (needed > batch->input_capacity) {
+        size_t capacity = batch->input_capacity ? batch->input_capacity : 256;
+        while (capacity < needed) {
+            if (capacity > SIZE_MAX / 2) {
+                capacity = needed;
+                break;
+            }
+            capacity *= 2;
+        }
+        uint8_t *data = (uint8_t *)realloc(batch->input_data, capacity);
+        if (!data) return false;
+        batch->input_data = data;
+        batch->input_capacity = capacity;
+    }
+    *offset = batch->input_size;
+    memcpy(batch->input_data + batch->input_size, input, size);
+    batch->input_size = needed;
+    return true;
+}
+
+static bool ajm_ranges_overlap(const void *a, size_t a_size, const void *b, size_t b_size) {
+    if (!a || !b || !a_size || !b_size) return false;
+    const uintptr_t x = (uintptr_t)a, y = (uintptr_t)b;
+    return x <= y ? y - x < a_size : x - y < b_size;
+}
+
+static bool ajm_reads_prior_output(const AjmBatch *batch, const void *input, size_t size) {
+    for (size_t i = 0; i + 1 < batch->num_jobs; ++i) {
+        const AjmParsedJob *prior = &batch->jobs[i];
+        if (ajm_ranges_overlap(input, size, prior->control_out_buf, prior->control_out_size)) return true;
+        for (uint32_t j = 0; j < prior->num_outputs; ++j)
+            if (ajm_ranges_overlap(input, size, prior->output_bufs[j], prior->output_sizes[j])) return true;
+    }
+    return false;
+}
+
 void shim_sceAjmBatchStartBuffer(GuestContext *ctx) {
     uint32_t context_id = (uint32_t)ctx->rdi;
     uint64_t batch_gaddr = ctx->rsi;
@@ -1429,9 +1479,13 @@ void shim_sceAjmBatchStartBuffer(GuestContext *ctx) {
     AjmBatch *b = &g_ajm_batches[slot];
     AjmParsedJob *saved_jobs = b->jobs;
     size_t saved_cap = b->cap_jobs;
+    uint8_t *saved_input_data = b->input_data;
+    size_t saved_input_capacity = b->input_capacity;
     memset(b, 0, sizeof(*b));
     b->jobs = saved_jobs;
     b->cap_jobs = saved_cap;
+    b->input_data = saved_input_data;
+    b->input_capacity = saved_input_capacity;
     b->in_use = true;
     b->id = g_next_batch_id++;
     b->context_id = context_id;
@@ -1451,11 +1505,11 @@ void shim_sceAjmBatchStartBuffer(GuestContext *ctx) {
 
         if (b->num_jobs == b->cap_jobs) {
             size_t ncap = b->cap_jobs ? b->cap_jobs * 2 : 32;
+            if (ncap < b->cap_jobs || ncap > SIZE_MAX / sizeof(AjmParsedJob)) goto out_of_memory;
             AjmParsedJob *nj = (AjmParsedJob *)realloc(b->jobs, ncap * sizeof(AjmParsedJob));
-            if (nj) {
-                b->jobs = nj;
-                b->cap_jobs = ncap;
-            }
+            if (!nj) goto out_of_memory;
+            b->jobs = nj;
+            b->cap_jobs = ncap;
         }
         if (b->num_jobs < b->cap_jobs) {
             AjmParsedJob *pj = &b->jobs[b->num_jobs++];
@@ -1497,8 +1551,27 @@ void shim_sceAjmBatchStartBuffer(GuestContext *ctx) {
                     sub.cur += 4;
                 }
             }
+            // Preserve dependencies on earlier outputs while protecting independent inputs.
+            if (pj->control_in_buf && pj->control_in_size &&
+                !ajm_reads_prior_output(b, pj->control_in_buf, pj->control_in_size)) {
+                if (!ajm_copy_batch_input(b, pj->control_in_buf, pj->control_in_size,
+                                          &pj->control_in_offset)) goto out_of_memory;
+                pj->control_in_copied = true;
+            }
+            if (pj->input_buf && pj->input_size && !ajm_reads_prior_output(b, pj->input_buf, pj->input_size)) {
+                if (!ajm_copy_batch_input(b, pj->input_buf, pj->input_size, &pj->input_offset)) goto out_of_memory;
+                pj->input_copied = true;
+            }
         }
         stream_consume(&stream, job_chunk->size);
+    }
+
+    for (size_t i = 0; i < b->num_jobs; ++i) {
+        AjmParsedJob *pj = &b->jobs[i];
+        if (pj->control_in_copied)
+            pj->control_in_buf = b->input_data + pj->control_in_offset;
+        if (pj->input_copied)
+            pj->input_buf = b->input_data + pj->input_offset;
     }
 
     *p_out_batch_id = b->id;
@@ -1518,6 +1591,14 @@ void shim_sceAjmBatchStartBuffer(GuestContext *ctx) {
 
     pthread_mutex_unlock(&g_ajm_lock);
     ctx->rax = 0;
+    SHIM_RETURN();
+
+out_of_memory:
+    pthread_cond_destroy(&b->cond);
+    pthread_mutex_destroy(&b->mutex);
+    b->in_use = false;
+    pthread_mutex_unlock(&g_ajm_lock);
+    ctx->rax = ajm_start_fail(ctx, batch_err_gaddr, ORBIS_AJM_ERROR_OUT_OF_MEMORY);
     SHIM_RETURN();
 }
 
@@ -1820,6 +1901,9 @@ void ps4_ajm_destroy(void) {
             g_ajm_batches[i].jobs = NULL;
             g_ajm_batches[i].cap_jobs = 0;
         }
+        free(g_ajm_batches[i].input_data);
+        g_ajm_batches[i].input_data = NULL;
+        g_ajm_batches[i].input_capacity = 0;
     }
     pthread_mutex_unlock(&g_ajm_lock);
 }
