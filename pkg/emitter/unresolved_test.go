@@ -2,13 +2,14 @@ package emitter
 
 import (
 	"debug/elf"
-	"encoding/binary"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"ps4-recomp/pkg/disasm"
 	"ps4-recomp/pkg/elfloader"
+	"ps4-recomp/pkg/lifter"
 )
 
 // Guest addresses of the fake imports of unresolvedTestELF.
@@ -27,20 +28,24 @@ const (
 	ebootMax     = 0x600000
 )
 
-// unresolvedTestELF builds the image that elfloader.ResolveModuleRelocations leaves for three
-// imports: one nothing provides (its GOT slot points back at the PLT stub), one a host shim
-// serves, and one a companion module exports (its GOT slot holds the export address).
+func newTestAsmEmitter(loaded *elfloader.LoadedELF, d *disasm.Disassembler, l *lifter.Arm64Lifter) *AsmEmitter {
+	bindings := ResolveImports(loaded, nil)
+	elfloader.ApplyImportBindings(loaded, bindings)
+	return NewAsmEmitter(loaded, d, l, bindings)
+}
+
+func emitUnresolvedTestELF(loaded *elfloader.LoadedELF) *AsmEmitter {
+	modules := []GuestModule{{Exports: []elfloader.Symbol{{Name: "WxYzAbCdEfG#A#A", Address: linkedTarget}}}}
+	bindings := ResolveImports(loaded, modules)
+	elfloader.ApplyImportBindings(loaded, bindings)
+	return NewAsmEmitter(loaded, nil, nil, bindings)
+}
+
+// unresolvedTestELF has unresolved function and data imports, a shim and a PRX export.
 func unresolvedTestELF() *elfloader.LoadedELF {
-	img := make([]byte, 0x600000)
-	put := func(addr, v uint64) { binary.LittleEndian.PutUint64(img[addr:], v) }
-	put(unresGot, unresPlt)
-	put(unresGlobDat, unresGlobDat)
-	put(shimmedGot, shimmedPlt)
-	put(linkedGot, linkedTarget)
-	put(namedGot, namedPlt)
 	return &elfloader.LoadedELF{
 		FileName:    "eboot.bin",
-		MemoryImage: img,
+		MemoryImage: make([]byte, 0x600000),
 		MaxVAddr:    0x600000,
 		// The eboot's own segments (ELF program header flags) and one a merged companion module
 		// (libSceFios2) appended after OrigMaxVAddr, which module info must not report.
@@ -68,7 +73,7 @@ func unresolvedTestELF() *elfloader.LoadedELF {
 // reports it by name instead of jumping to its own PLT stub forever.
 func TestUnresolvedImportsAreBound(t *testing.T) {
 	loaded := unresolvedTestELF()
-	em := NewAsmEmitter(loaded, nil, nil)
+	em := emitUnresolvedTestELF(loaded)
 
 	for _, addr := range []uint64{unresPlt, unresGot, unresGlobDat} {
 		if got := em.shimMap[addr]; got != "shim_unresolved_stub" {

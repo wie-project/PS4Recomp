@@ -102,8 +102,9 @@ func AnalyzeBinarySeeded(path string, allSymbols bool) (*AnalysisReport, error) 
 		})
 	}
 
-	hle := emitter.NewHLEReport(loaded, modules)
-	syscallShims := emitter.ImportShimMap(loaded, "shim_syscall")
+	bindings := emitter.ResolveImports(loaded, modules)
+	hle := emitter.NewHLEReport(loaded, bindings)
+	syscallShims := emitter.ImportShimMap(loaded, bindings, "shim_syscall")
 
 	// Support means the lifter lowers the instruction to real code: the same call the emitter
 	// makes. A separate opcode whitelist drifts from it.

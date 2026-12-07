@@ -18,7 +18,6 @@
 #include "ps4_sfo.h"
 #include "ps4_system_service.h"
 #include "ps4_vfs.h"
-#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <removefile.h>
@@ -353,15 +352,8 @@ int32_t sceAppContentInitialize(const OrbisAppContentInitParam *initParam, Orbis
     return 0;
 }
 
-/* USER_DEFINED_PARAM_<n> lookup: env override PS4_APPPARAM_USER<n>, then the
- * app's param.sfo, then a small table of known values for titles whose dumps
- * commonly ship a wrong param.sfo (e.g. a DLC's sfo in place of the game's).
- *
- * The Last of Us Remastered (all SKUs CUSA00552..CUSA00560) reads
- * USER_DEFINED_PARAM_1 at boot and formats it as "CUSA%05d" to select its SKU
- * record (region + allowed-language mask). With 0 it falls back to the US SKU
- * CUSA00552, whose mask only allows English/French, so the system language
- * (e.g. Russian on the EU disc CUSA00557) is ignored. */
+// Match AppContent's SFO lookup and default for missing values. The user can
+// supply an explicit override when a dump has incomplete metadata.
 static int32_t user_defined_param(int32_t paramId) {
     char key[32];
     snprintf(key, sizeof(key), "PS4_APPPARAM_USER%d", paramId);
@@ -370,19 +362,8 @@ static int32_t user_defined_param(int32_t paramId) {
 
     int32_t v = 0;
     snprintf(key, sizeof(key), "USER_DEFINED_PARAM_%d", paramId);
-    if (ps4_sfo_get_int(&g_app_sfo, key, &v)) return v;
-
-    // Some titles store their own numeric title id in USER_DEFINED_PARAM_1 and pick
-    // their regional SKU from it (e.g. formatting it with "CUSA%05d"). Repacks whose
-    // param.sfo comes from a DLC lack the key; fall back to the digits of TITLE_ID.
-    if (paramId == ORBIS_APP_CONTENT_APPPARAM_ID_USER_DEFINED_PARAM_1 && strlen(g_title_id) == 9 &&
-        isalpha((unsigned char)g_title_id[0]) && isdigit((unsigned char)g_title_id[4])) {
-        v = (int32_t)strtol(g_title_id + 4, NULL, 10);
-        fprintf(stderr, "[ps4-appcontent] USER_DEFINED_PARAM_1 missing from param.sfo; using %d from %s\n", v,
-                g_title_id);
-        return v;
-    }
-    return 0;
+    ps4_sfo_get_int(&g_app_sfo, key, &v);
+    return v;
 }
 
 int32_t sceAppContentAppParamGetInt(int32_t paramId, int32_t *value) {

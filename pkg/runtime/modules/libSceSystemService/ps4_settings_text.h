@@ -23,6 +23,9 @@ typedef enum {
     ST_MENU_SETTINGS,
     ST_MENU_QUIT, // %@ is the application name
     ST_MENU_CLOSE,
+    ST_GFX_BACKEND,
+    ST_METAL3,
+    ST_METAL4,
     ST_COUNT
 } Ps4SettingsText;
 

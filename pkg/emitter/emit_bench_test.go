@@ -44,7 +44,9 @@ func newEmitter(loaded *elfloader.LoadedELF, d *disasm.Disassembler, funcs []dis
 	for _, f := range funcs {
 		known[f.Addr] = true
 	}
-	em := emitter.NewAsmEmitter(loaded, d, lifter.NewArm64Lifter(known))
+	bindings := emitter.ResolveImports(loaded, nil)
+	elfloader.ApplyImportBindings(loaded, bindings)
+	em := emitter.NewAsmEmitter(loaded, d, lifter.NewArm64Lifter(known), bindings)
 	em.Funcs = funcs
 	return em
 }

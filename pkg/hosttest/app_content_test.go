@@ -19,5 +19,5 @@ func TestAppContent(t *testing.T) {
 		"../runtime/modules/libSceMusicPlayerService/ps4_music_player_service.c",
 		"../runtime/modules/libSceMusicPlayerService/ps4_music_player_audio.c",
 	)
-	runHostCases(t, bin, []string{"not-initialized", "addcont", "temp-data"})
+	runHostCases(t, bin, []string{"not-initialized", "addcont", "app-parameters", "temp-data"})
 }

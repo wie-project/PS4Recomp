@@ -5,6 +5,8 @@ tools/
 /ps4recomp
 /bin/
 /build/
+/3rdparty/*
+.vscode/
 libgcn_recompiler.a
 pkg/thirdparty/assets/*
 !pkg/thirdparty/assets/.gitkeep
