@@ -265,6 +265,31 @@ int32_t sceFontGetCharGlyphMetrics(void *handle, uint32_t code, void *metrics) {
 int32_t sceFontGetHorizontalLayout(void *handle, void *layout) { (void)handle; (void)layout; return 0; }
 int32_t sceFontGetKerning(void *handle, uint32_t left, uint32_t right, void *kerning) { (void)handle; (void)left; (void)right; (void)kerning; return 0; }
 
+void shim_sceFontGenerateCharGlyph(GuestContext *ctx) {
+    fprintf(stderr, "[ps4-font] sceFontGenerateCharGlyph: glyph generation is not supported\n");
+    if (ctx->mem_base && ctx->rcx && ctx->rcx <= ctx->mem_size &&
+        sizeof(uint64_t) <= ctx->mem_size - ctx->rcx) {
+        uint64_t null_glyph = 0;
+        memcpy(ctx->mem_base + ctx->rcx, &null_glyph, sizeof(null_glyph));
+        ctx->rax = (uint64_t)(int64_t)ORBIS_FONT_ERROR_NO_SUPPORT_FUNCTION;
+    } else {
+        ctx->rax = (uint64_t)(int64_t)ORBIS_FONT_ERROR_INVALID_PARAMETER;
+    }
+    SHIM_RETURN();
+}
+
+void shim_sceFontDeleteGlyph(GuestContext *ctx) {
+    fprintf(stderr, "[ps4-font] sceFontDeleteGlyph: glyph deletion is not supported\n");
+    ctx->rax = (uint64_t)(int64_t)ORBIS_FONT_ERROR_NO_SUPPORT_FUNCTION;
+    SHIM_RETURN();
+}
+
+void shim_sceFontGlyphRefersOutline(GuestContext *ctx) {
+    fprintf(stderr, "[ps4-font] sceFontGlyphRefersOutline: glyph outlines are not supported\n");
+    ctx->rax = 0;
+    SHIM_RETURN();
+}
+
 // 1. sceFontMemoryInit
 void shim_sceFontMemoryInit(GuestContext *ctx) {
     uint64_t memGuest = ctx->rdi;

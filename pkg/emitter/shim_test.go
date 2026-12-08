@@ -170,6 +170,24 @@ func TestLookupShimByNID(t *testing.T) {
 	}
 }
 
+func TestReportedUnresolvedShims(t *testing.T) {
+	cases := []struct{ name, encoded string }{
+		{"sceFontGenerateCharGlyph", "C-4Qw5Srlyw#h#g"},
+		{"sceFontDeleteGlyph", "LHDoRWVFGqk#h#g"},
+		{"sceFontGlyphRefersOutline", "R1T4i+DOhNY#h#g"},
+		{"sceNpWebApiAddHttpRequestHeader", "joRjtRXTFoc#L#M"},
+		{"sceKernelMunlock", "xQIIfJ860sk#n#d"},
+	}
+	for _, tc := range cases {
+		for _, name := range []string{tc.name, tc.encoded} {
+			got, ok := LookupShim(name)
+			if want := "shim_" + tc.name; !ok || got != want {
+				t.Errorf("LookupShim(%q) = %q, %v; want %q", name, got, ok, want)
+			}
+		}
+	}
+}
+
 func TestPRXDynsymBindsMemcpyShim(t *testing.T) {
 	path := "../../tools/OpenOrbis/PS4Toolchain/samples/using_library/sce_module/libExample.prx"
 	if _, err := os.Stat(path); err != nil {

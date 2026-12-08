@@ -56,6 +56,7 @@ void shim_sceKernelRmdir(GuestContext *ctx);
 void shim_rename(GuestContext *ctx);
 void shim_truncate(GuestContext *ctx);
 void shim_mlock(GuestContext *ctx);
+void shim_sceKernelMunlock(GuestContext *ctx);
 void shim_getdents(GuestContext *ctx);
 void shim_getdirentries(GuestContext *ctx);
 void shim_sceKernelGetdirentries(GuestContext *ctx);

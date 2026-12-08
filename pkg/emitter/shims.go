@@ -314,6 +314,7 @@ var shimAliases = map[string]string{
 	"sceKernelUnlink":   "shim_unlink",
 	"sceKernelTruncate": "shim_truncate",
 	"sceKernelMlock":    "shim_mlock",
+	"sceKernelMunlock":  "shim_sceKernelMunlock",
 	// libkernel & POSIX Pthread / Synchronization NIDs
 	"yOfGg-I1ZII": "shim_scePthreadRwlockattrInit",
 	"h-OifiouBd8": "shim_scePthreadRwlockattrSettype",
@@ -358,6 +359,7 @@ var shimAliases = map[string]string{
 	"AUXVxWeJU-A": "shim_unlink",
 	"WlyEA-sLDf0": "shim_truncate",
 	"3k6kx-zOOSQ": "shim_mlock",
+	"xQIIfJ860sk": "shim_sceKernelMunlock",
 	// libkernel RTLD, Atexit & Memory NIDs
 	"PGhQHd-dzv8": "shim_sceKernelMmap",
 	"kbw4UHHSYy0": "shim___pthread_cxa_finalize",
@@ -706,6 +708,7 @@ var shimAliases = map[string]string{
 	"lylvdXiq1UE": "shim_Func_97296F7578AAD541",
 	"4N85o28Ifbk": "shim_Func_E0DF39A36F087DB9",
 	// libSceNpWebApi NIDs
+	"joRjtRXTFoc": "shim_sceNpWebApiAddHttpRequestHeader",
 	"PfSTDCgNMgc": "shim_sceNpWebApiRegisterPushEventCallback",
 	"qK4o2656W4w": "shim_sceNpWebApiUnregisterPushEventCallback",
 	"y5Ta5JCzQHY": "shim_sceNpWebApiCreatePushEventFilter",
@@ -1050,6 +1053,9 @@ var shimAliases = map[string]string{
 	"Xx974EW-QFY": "shim_sceFontSelectRendererFt",
 	"oM+XCzVG3oM": "shim_sceFontSelectLibraryFt",
 	// libSceFont
+	"C-4Qw5Srlyw": "shim_sceFontGenerateCharGlyph",
+	"LHDoRWVFGqk": "shim_sceFontDeleteGlyph",
+	"R1T4i+DOhNY": "shim_sceFontGlyphRefersOutline",
 	"whrS4oksXc4": "shim_sceFontMemoryInit",
 	"h6hIgxXEiEc": "shim_sceFontMemoryTerm",
 	"n590hj5Oe-k": "shim_sceFontCreateLibraryWithEdition",
@@ -2077,6 +2083,9 @@ var knownDirectShims = []string{
 	"sceFontSelectRendererFt",
 	"sceFontSelectLibraryFt",
 	// libSceFont (libSceFont/ps4_font.c)
+	"sceFontGenerateCharGlyph",
+	"sceFontDeleteGlyph",
+	"sceFontGlyphRefersOutline",
 	"sceFontMemoryInit",
 	"sceFontMemoryTerm",
 	"sceFontCreateLibraryWithEdition",
@@ -4928,6 +4937,7 @@ var knownDirectShims = []string{
 	"sceNpWebApiCreateContextA",
 	"sceNpWebApiDeleteContext",
 	"sceNpWebApiCreateRequest",
+	"sceNpWebApiAddHttpRequestHeader",
 	"sceNpWebApiSendRequest",
 	"sceNpWebApiSendRequest2",
 	"sceNpWebApiDeleteRequest",

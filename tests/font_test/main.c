@@ -69,6 +69,19 @@ int main(void) {
     ctx.xmm[1].f32[0] = SCALE;
     assert(call(&ctx, shim_sceFontSetScalePixel, font, 0, 0, 0, 0) == 0);
 
+    // Unsupported glyph creation must clear its output, not report a usable glyph.
+    *(uint64_t *)(ctx.mem_base + kOut) = UINT64_MAX;
+    assert(call(&ctx, shim_sceFontGenerateCharGlyph, font, 'A', 0, kOut, 0) ==
+           ORBIS_FONT_ERROR_NO_SUPPORT_FUNCTION);
+    assert(*(uint64_t *)(ctx.mem_base + kOut) == 0);
+    assert(call(&ctx, shim_sceFontGenerateCharGlyph, font, 'A', 0, 0, 0) ==
+           ORBIS_FONT_ERROR_INVALID_PARAMETER);
+    assert(call(&ctx, shim_sceFontGenerateCharGlyph, font, 'A', 0, ctx.mem_size - 1, 0) ==
+           ORBIS_FONT_ERROR_INVALID_PARAMETER);
+    assert(call(&ctx, shim_sceFontDeleteGlyph, 0, kOut, 0, 0, 0) ==
+           ORBIS_FONT_ERROR_NO_SUPPORT_FUNCTION);
+    assert(call(&ctx, shim_sceFontGlyphRefersOutline, 0, 0, 0, 0, 0) == 0);
+
     // sceFontGetCharGlyphMetrics
     const OrbisFontGlyphMetrics *m = (const OrbisFontGlyphMetrics *)(ctx.mem_base + kOut);
     assert(call(&ctx, shim_sceFontGetCharGlyphMetrics, font, 'A', kOut, 0, 0) == 0);

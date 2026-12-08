@@ -59,13 +59,44 @@ static inline void read_timespec(GuestContext *ctx, uint64_t addr, struct timesp
 // is given one on first use.
 static pthread_mutex_t g_sync_handle_lock = PTHREAD_MUTEX_INITIALIZER;
 
+// Misaligned handle accesses are serialized with other shim accesses. Guest code accessing
+// the same bytes directly does not participate in this lock.
+static bool sync_handle_aligned(const void *p) {
+  return ((uintptr_t)p & (sizeof(uint64_t) - 1)) == 0;
+}
+
+// The caller holds g_sync_handle_lock when p is unaligned.
+static uint64_t sync_handle_read_locked(const void *p) {
+  uint64_t v;
+  if (sync_handle_aligned(p)) return __atomic_load_n((const uint64_t *)p, __ATOMIC_ACQUIRE);
+  memcpy(&v, p, sizeof(v));
+  return v;
+}
+
+static void sync_handle_write_locked(void *p, uint64_t v) {
+  if (sync_handle_aligned(p))
+    __atomic_store_n((uint64_t *)p, v, __ATOMIC_RELEASE);
+  else
+    memcpy(p, &v, sizeof(v));
+}
+
+static uint64_t sync_handle_read(GuestContext *ctx, uint64_t addr) {
+  if (!addr) return 0;
+  void *p = ctx->mem_base + addr;
+  if (sync_handle_aligned(p)) return sync_handle_read_locked(p);
+  pthread_mutex_lock(&g_sync_handle_lock);
+  uint64_t v = sync_handle_read_locked(p);
+  pthread_mutex_unlock(&g_sync_handle_lock);
+  return v;
+}
+
 static uint64_t sync_handle(GuestContext *ctx, uint64_t addr, int fresh) {
   if (!addr) return 0;
-  uint64_t *p = (uint64_t *)(ctx->mem_base + addr);
-  uint64_t v = __atomic_load_n(p, __ATOMIC_ACQUIRE);
+  void *p = ctx->mem_base + addr;
+  uint64_t v = fresh ? 0 : sync_handle_read(ctx, addr);
   if (!fresh && sync_obj_slot(v) >= 0) return v;
   pthread_mutex_lock(&g_sync_handle_lock);
-  v = *p;
+  v = sync_handle_read_locked(p);
   if (fresh || sync_obj_slot(v) < 0) {
     uint64_t prev = v;
     v = sync_obj_alloc(ctx);
@@ -79,7 +110,7 @@ static uint64_t sync_handle(GuestContext *ctx, uint64_t addr, int fresh) {
       init_type = 4; // PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP -> ADAPTIVE_NP
     }
     *(uint32_t *)(ctx->mem_base + v + SYNC_OBJ_MUTEX_FLAGS) = (uint32_t)init_type & 0xff;
-    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+    sync_handle_write_locked(p, v);
   }
   pthread_mutex_unlock(&g_sync_handle_lock);
   return v;
@@ -88,8 +119,16 @@ static uint64_t sync_handle(GuestContext *ctx, uint64_t addr, int fresh) {
 // Returns the object held by the guest variable (0 if none) and clears the variable.
 static uint64_t sync_handle_take(GuestContext *ctx, uint64_t addr) {
   if (!addr) return 0;
-  uint64_t *p = (uint64_t *)(ctx->mem_base + addr);
-  uint64_t v = __atomic_exchange_n(p, 0, __ATOMIC_ACQ_REL);
+  void *p = ctx->mem_base + addr;
+  uint64_t v;
+  if (sync_handle_aligned(p)) {
+    v = __atomic_exchange_n((uint64_t *)p, 0, __ATOMIC_ACQ_REL);
+  } else {
+    pthread_mutex_lock(&g_sync_handle_lock);
+    v = sync_handle_read_locked(p);
+    sync_handle_write_locked(p, 0);
+    pthread_mutex_unlock(&g_sync_handle_lock);
+  }
   return sync_obj_slot(v) >= 0 ? v : 0;
 }
 
@@ -745,8 +784,7 @@ void shim_pthread_mutex_isowned_np(GuestContext *ctx) {
     ctx->rax = 0;
     SHIM_RETURN();
   }
-  uint64_t *p = (uint64_t *)(ctx->mem_base + mtx_addr);
-  uint64_t v = __atomic_load_n(p, __ATOMIC_ACQUIRE);
+  uint64_t v = sync_handle_read(ctx, mtx_addr);
   if (sync_obj_slot(v) < 0) {
     ctx->rax = 0;
     SHIM_RETURN();
@@ -760,8 +798,7 @@ void shim_pthread_mutex_isowned_np(GuestContext *ctx) {
 
 int ps4_guest_mutex_destroy(GuestContext *ctx, uint64_t addr) {
   // shadPS4 posix_pthread_mutex_destroy: a locked mutex is EBUSY and stays.
-  const uint64_t *var = (const uint64_t *)gptr(ctx, addr);
-  if (var && sync_obj_slot(*var) >= 0) {
+  if (addr && sync_obj_slot(sync_handle_read(ctx, addr)) >= 0) {
     GuestMutex *m = gm_lookup(ctx, addr);
     if (m && GM_OWNER(m) != 0) return EBUSY;
   }
@@ -1071,8 +1108,7 @@ SYNC_SHIMS(mutex_setyieldloops_np, MutexSetyieldloops, mutex_setyieldloops)
 // mutex is left alone.
 void shim_pthread_mutex_setname_np(GuestContext *ctx) {
   const char *name = ctx->rsi && ctx->rsi < ctx->mem_size ? (const char *)(ctx->mem_base + ctx->rsi) : NULL;
-  const uint64_t *var = (const uint64_t *)gptr(ctx, ctx->rdi);
-  if (var && sync_obj_slot(*var) >= 0) {
+  if (ctx->rdi && sync_obj_slot(sync_handle_read(ctx, ctx->rdi)) >= 0) {
     snprintf(gm_lookup(ctx, ctx->rdi)->name, sizeof(((GuestMutex *)0)->name), "%s", name ? name : "SceNoNameMutex");
   }
   RET_POSIX(0);

@@ -40,7 +40,7 @@ A macOS Apple Silicon ahead-of-time (AOT) static recompiler that translates Play
 | **Wipeout Omega Collection** | `CUSA07671` | Clever Beans / EPOS | **In-Game** | Menus, sound and the first race. Other tracks untested |
 | **inFamous First Light** | `CUSA00575` | in-house 3D engine | **In-Game** | Menus, sound and the first level. Other levels untested |
 | **inFamous Second Son** | `CUSA00004` | in-house 3D engine | **In-Game** | Menus, sound and the first level. Other levels untested |
-
+| **Killzone: Shadow Fall** | `CUSA00190` | Decima Engine | **In-Game** | Menus, sound and the first level. Other levels untested |
 ---
 
 ## Quick Start
@@ -233,6 +233,10 @@ The NP handler probes the server, signs the user in when the game first uses `li
 ### Invitation and profile dialogs
 
 `libSceInvitationDialog` and `libSceNpProfileDialog` open native windows like shadPS4's. They do not use the shadNet session yet, so these windows show what shadPS4 shows without a shadNet sign-in. The invitation dialog has no friends to pick and no pending invitations, and its Send delivers nothing. The profile dialog shows the target player with "This player's profile could not be loaded." and a Close button.
+
+### HLE limitations
+
+The font glyph generation, deletion and outline shims are unsupported; they report an error or return a null outline. The NP Web API request-header shim reports that it is not implemented. `sceKernelMunlock` unlocks host pages, but the existing `sceKernelMlock` shim does not yet lock them.
 
 ---
 

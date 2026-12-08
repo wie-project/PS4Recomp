@@ -638,6 +638,64 @@ static void test_mutex(void) {
     puts("PASS mutex");
 }
 
+static void entry_unaligned_mutex(GuestContext *c) {
+    const uint64_t d = c->rdi;
+    __atomic_fetch_add(u64p(d + 72), 1, __ATOMIC_RELEASE);
+    wait_flag(d + 64);
+    for (int i = 0; i < 1000; i++) {
+        CHECK(ps4_guest_mutex_lock(c, d + 12) == 0);
+        ++*u64p(d + 32);
+        CHECK(ps4_guest_mutex_unlock(c, d + 12) == 0);
+    }
+    GUEST_RET(c, 0);
+}
+
+static void test_unaligned_sync(void) {
+    GuestContext *m = g_proc;
+    const uint64_t d = galloc(80), mx = d + 12, cv = d + 28, rw = d + 44;
+    uint64_t handle;
+    CHECK(R32(m, shim_scePthreadMutexInit, mx, 0, 0) == 0);
+    memcpy(&handle, mem + mx, sizeof(handle));
+    CHECK(handle != 0);
+    CHECK(CALL(m, shim_pthread_mutex_lock, mx) == 0);
+    CHECK(CALL(m, shim_pthread_mutex_isowned_np, mx) == 1);
+    const uint64_t copy = galloc(8);
+    memcpy(mem + copy, mem + mx, sizeof(handle));
+    CHECK(CALL(m, shim_pthread_mutex_isowned_np, copy) == 1);
+    CHECK(CALL(m, shim_pthread_mutex_setname_np, mx, 0) == 0);
+    CHECK(CALL(m, shim_pthread_mutex_destroy, mx) == EBUSY);
+    CHECK(CALL(m, shim_pthread_mutex_unlock, mx) == 0);
+    CHECK(CALL(m, shim_pthread_mutex_destroy, mx) == 0);
+    memcpy(&handle, mem + mx, sizeof(handle));
+    CHECK(handle == 0);
+
+    for (uint64_t offset = 1; offset <= 4; offset += 3) {
+        const uint64_t other = galloc(32) + offset;
+        CHECK(CALL(m, shim_pthread_mutex_init, other, 0) == 0);
+        CHECK(CALL(m, shim_pthread_mutex_lock, other) == 0);
+        CHECK(CALL(m, shim_pthread_mutex_unlock, other) == 0);
+        CHECK(CALL(m, shim_pthread_mutex_destroy, other) == 0);
+    }
+
+    // Race lazy initialization on a crossing handle, then exercise it under contention.
+    uint64_t threads[4];
+    for (int i = 0; i < 4; i++) threads[i] = spawn(entry_unaligned_mutex, d);
+    while (__atomic_load_n(u64p(d + 72), __ATOMIC_ACQUIRE) != 4) sched_yield();
+    set_flag(d + 64, 1);
+    for (int i = 0; i < 4; i++) join(threads[i]);
+    CHECK(*u64p(d + 32) == 4000);
+    CHECK(CALL(m, shim_pthread_mutex_destroy, mx) == 0);
+
+    CHECK(CALL(m, shim_pthread_cond_init, cv, 0) == 0);
+    CHECK(CALL(m, shim_pthread_cond_signal, cv) == 0);
+    CHECK(CALL(m, shim_pthread_cond_destroy, cv) == 0);
+    CHECK(CALL(m, shim_pthread_rwlock_init, rw, 0) == 0);
+    CHECK(CALL(m, shim_pthread_rwlock_rdlock, rw) == 0);
+    CHECK(CALL(m, shim_pthread_rwlock_unlock, rw) == 0);
+    CHECK(CALL(m, shim_pthread_rwlock_destroy, rw) == 0);
+    puts("PASS unaligned-sync");
+}
+
 // ---- cond: attribute clocks, timed waits on the condition's clock, reltimed waits,
 // signalto_np.
 
@@ -1104,6 +1162,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(c, "keys")) test_keys();
     else if (!strcmp(c, "cancel")) test_cancel();
     else if (!strcmp(c, "mutex")) test_mutex();
+    else if (!strcmp(c, "unaligned-sync")) test_unaligned_sync();
     else if (!strcmp(c, "cond")) test_cond();
     else if (!strcmp(c, "rwlock")) test_rwlock();
     else if (!strcmp(c, "barrier")) test_barrier();

@@ -335,6 +335,14 @@ void shim_sceNpWebApiCreateRequest(GuestContext *ctx) {
     SHIM_RETURN();
 }
 
+void shim_sceNpWebApiAddHttpRequestHeader(GuestContext *ctx) {
+    NP_LOG("sceNpWebApiAddHttpRequestHeader: request headers are not supported");
+    int32_t ret = (!ctx->rsi || !ctx->rdx) ? ORBIS_NP_WEBAPI_ERROR_INVALID_ARGUMENT
+                                             : (int32_t)0x8002004e; // ORBIS_KERNEL_ERROR_ENOSYS
+    ctx->rax = (uint64_t)(int64_t)ret;
+    SHIM_RETURN();
+}
+
 void shim_sceNpWebApiSendRequest(GuestContext *ctx) {
     ctx->rax = (uint64_t)sceNpWebApiSendRequest((int64_t)ctx->rdi, (const void*)NP_GPTR(ctx, ctx->rsi), (uint64_t)ctx->rdx);
     SHIM_RETURN();
