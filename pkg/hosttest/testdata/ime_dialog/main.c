@@ -405,8 +405,7 @@ static void test_shims(void) {
     ctx.rsp = rsp;
     shim_sceImeDialogForceClose(&ctx);
     CHECK((int32_t)ctx.rax == 0);
-    // InitInternal accepts the internal types 0x100 / 0x101 and reports a bad user id as
-    // CONNECTION_FAILED; Internal2 gives the user id error itself.
+    // InitInternal accepts the internal types 0x100 / 0x101.
     fresh_param("");
     param()->type = 0x100;
     ctx.rsp = rsp, ctx.rdi = PARAM, ctx.rsi = 0;

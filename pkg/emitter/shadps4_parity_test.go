@@ -111,14 +111,13 @@ var auditedShadPS4Libraries = []string{
 	"zlib",
 }
 
-var libFunctionRe = regexp.MustCompile(`LIB_FUNCTION\(\s*"([^"]+)",\s*"([^"]+)",\s*\d+,\s*"[^"]+",\s*([A-Za-z0-9_]+)`)
+// libExportRe matches a shadPS4 export, lib.Export<&target>("nid") or ExportOrbis. The target
+// is a function or a data object.
+var libExportRe = regexp.MustCompile(`\.Export(?:Orbis)?<\s*&?\s*([^>]+?)\s*>\(\s*"([^"]+)"`)
 
-// libObjRe matches a data export (LIB_OBJ): those are served by the host data page.
-var libObjRe = regexp.MustCompile(`LIB_OBJ\(\s*"([^"]+)",\s*"([^"]+)",\s*\d+,\s*"[^"]+",\s*&?([A-Za-z0-9_]+)`)
-
-// TestAuditedLibrariesCoverShadPS4 reads the LIB_FUNCTION registrations of the audited
-// shadPS4 libraries and checks that each NID resolves to a runtime shim, and that each LIB_OBJ
-// data export is in the host data page (elfloader/hostdata.go).
+// TestAuditedLibrariesCoverShadPS4 reads the export registrations of the audited shadPS4
+// libraries and checks that each NID resolves to a runtime shim, or is a data export in the
+// host data page (elfloader/hostdata.go).
 func TestAuditedLibrariesCoverShadPS4(t *testing.T) {
 	if _, err := os.Stat(shadps4Libraries); err != nil {
 		t.Skipf("shadPS4 reference tree not present: %v", err)
@@ -138,21 +137,49 @@ func TestAuditedLibrariesCoverShadPS4(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, m := range libFunctionRe.FindAllSubmatch(src, -1) {
+			for _, m := range libExportRe.FindAllSubmatch(src, -1) {
 				registered++
-				nid := string(m[1])
-				if _, ok := LookupShim(nid + "#A#A"); !ok {
-					t.Errorf("%s: %s (%s, %s) has no shim", lib, m[3], nid, m[2])
-				}
-			}
-			for _, m := range libObjRe.FindAllSubmatch(src, -1) {
-				if nid := string(m[1]); !elfloader.IsHostDataSymbol(nid + "#A#A") {
-					t.Errorf("%s: data export %s (%s, %s) is not in the host data page", lib, m[3], nid, m[2])
+				nid := string(m[2])
+				if _, ok := LookupShim(nid + "#A#A"); !ok && !elfloader.IsHostDataSymbol(nid+"#A#A") {
+					t.Errorf("%s: %s (%s) has no shim", lib, m[1], nid)
 				}
 			}
 		}
 		if registered == 0 {
-			t.Errorf("%s: no LIB_FUNCTION registrations found", lib)
+			t.Errorf("%s: no export registrations found", lib)
+		}
+	}
+}
+
+// aerolibStubbedPrefixes are the function prefixes of libraries shadPS4 does not implement:
+// its linker binds their imports to the generic stub (core/aerolib/stubs.cpp), so the runtime
+// stubs them as well.
+var aerolibStubbedPrefixes = []string{"sceBluetoothHid", "sceDeviceService", "sceTextToSpeech"}
+
+var aerolibEntryRe = regexp.MustCompile(`STUB\("([^"]+)",\s*([A-Za-z0-9_]+)\)`)
+
+// TestAerolibStubbedLibrariesHaveShims checks that every aerolib.inl name of those libraries
+// resolves to its shim, so that calling it does not abort in shim_unresolved_stub.
+func TestAerolibStubbedLibrariesHaveShims(t *testing.T) {
+	src, err := os.ReadFile("../../tools/shadps4/src/core/aerolib/aerolib.inl")
+	if err != nil {
+		t.Skipf("shadPS4 reference tree not present: %v", err)
+	}
+	entries := aerolibEntryRe.FindAllSubmatch(src, -1)
+	for _, prefix := range aerolibStubbedPrefixes {
+		found := 0
+		for _, m := range entries {
+			nid, name := string(m[1]), string(m[2])
+			if !strings.HasPrefix(name, prefix) {
+				continue
+			}
+			found++
+			if shim, ok := LookupShim(nid + "#A#A"); !ok || shim != "shim_"+name {
+				t.Errorf("%s (%s): shim %q, want shim_%s", name, nid, shim, name)
+			}
+		}
+		if found == 0 {
+			t.Errorf("%s: no aerolib.inl entries", prefix)
 		}
 	}
 }
