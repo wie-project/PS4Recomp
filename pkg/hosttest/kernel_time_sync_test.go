@@ -55,6 +55,6 @@ func TestKernelThreads(t *testing.T) {
 		"../runtime/kernel/sync/ps4_semaphore.c",
 		"../runtime/modules/libkernel/ps4_kernel_time.c",
 	)
-	runHostCases(t, bin, []string{"attr", "create", "join", "keys", "cancel", "mutex", "cond", "rwlock",
+	runHostCases(t, bin, []string{"attr", "create", "join", "keys", "cancel", "mutex", "unaligned-sync", "cond", "rwlock",
 		"barrier", "once", "suspend", "signals"})
 }

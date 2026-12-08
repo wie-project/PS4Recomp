@@ -49,6 +49,7 @@ extern "C" {
 #define ORBIS_NP_WEBAPI_ERROR_NOT_SIGNED_IN      0x80552907
 #define ORBIS_NP_WEBAPI_ERROR_LIB_CONTEXT_NOT_FOUND 0x80552904
 #define ORBIS_NP_WEBAPI_ERROR_USER_CONTEXT_NOT_FOUND 0x80552905
+#define ORBIS_NP_WEBAPI_ERROR_INVALID_ARGUMENT   ((int32_t)0x80552902)
 
 #define ORBIS_NP_ONLINEID_MAX_LENGTH 16
 
@@ -156,6 +157,7 @@ void shim_sceNpWebApiCreateContext(GuestContext *ctx);
 void shim_sceNpWebApiCreateContextA(GuestContext *ctx);
 void shim_sceNpWebApiDeleteContext(GuestContext *ctx);
 void shim_sceNpWebApiCreateRequest(GuestContext *ctx);
+void shim_sceNpWebApiAddHttpRequestHeader(GuestContext *ctx);
 void shim_sceNpWebApiSendRequest(GuestContext *ctx);
 void shim_sceNpWebApiSendRequest2(GuestContext *ctx);
 void shim_sceNpWebApiDeleteRequest(GuestContext *ctx);

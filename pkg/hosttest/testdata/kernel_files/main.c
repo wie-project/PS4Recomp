@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -115,10 +116,25 @@ static void futimes_case(void) {
     CHECK(call(shim_futimes, (uint64_t)fd, 0) == -1 && guest_errno() == 9);
 }
 
+static void munlock_case(void) {
+    size_t page = (size_t)getpagesize();
+    void *p = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    CHECK(p != MAP_FAILED);
+    CHECK(mlock(p, page) == 0);
+    CHECK(call(shim_sceKernelMunlock, A(p), page) == 0);
+    CHECK(call(shim_sceKernelMunlock, 0, page) == (int64_t)(int32_t)0x80020016);
+    CHECK(call(shim_sceKernelMunlock, A(p), 0) == (int64_t)(int32_t)0x80020016);
+    CHECK(call(shim_sceKernelMunlock, A(p), UINT64_MAX) == (int64_t)(int32_t)0x80020016);
+    CHECK(munmap(p, page) == 0);
+    CHECK(call(shim_sceKernelMunlock, A(p), page) != 0);
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     if (!strcmp(argv[1], "futimes")) {
         futimes_case();
+    } else if (!strcmp(argv[1], "munlock")) {
+        munlock_case();
     } else {
         return 2;
     }

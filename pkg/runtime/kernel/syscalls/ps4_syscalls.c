@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -1251,6 +1252,19 @@ void shim_truncate(GuestContext *ctx) {
 // mlock
 void shim_mlock(GuestContext *ctx) {
   ctx->rax = 0;
+  SHIM_RETURN();
+}
+
+void shim_sceKernelMunlock(GuestContext *ctx) {
+  uint64_t addr = ctx->rdi;
+  uint64_t len = ctx->rsi;
+  if (!addr || !len || addr >= ctx->mem_size || len > ctx->mem_size - addr) {
+    ctx->rax = sce_kernel_error(EINVAL);
+  } else if (munlock(ctx->mem_base + addr, (size_t)len) != 0) {
+    ctx->rax = sce_kernel_error(errno);
+  } else {
+    ctx->rax = 0;
+  }
   SHIM_RETURN();
 }
 

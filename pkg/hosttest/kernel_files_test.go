@@ -16,5 +16,5 @@ func TestKernelFiles(t *testing.T) {
 		"../runtime/kernel/vfs/ps4_pak.c",
 		"../runtime/kernel/vfs/ps4_datx.c",
 	)
-	runHostCases(t, bin, []string{"futimes"})
+	runHostCases(t, bin, []string{"futimes", "munlock"})
 }

@@ -303,6 +303,9 @@ int32_t sceFontGetKerning(void *handle, uint32_t left, uint32_t right, void *ker
 
 // Guest ABI shims for libSceFont
 void shim_sceFontMemoryInit(GuestContext *ctx);
+void shim_sceFontGenerateCharGlyph(GuestContext *ctx);
+void shim_sceFontDeleteGlyph(GuestContext *ctx);
+void shim_sceFontGlyphRefersOutline(GuestContext *ctx);
 void shim_sceFontMemoryTerm(GuestContext *ctx);
 void shim_sceFontCreateLibraryWithEdition(GuestContext *ctx);
 void shim_sceFontDestroyLibrary(GuestContext *ctx);

@@ -234,6 +234,10 @@ The NP handler probes the server, signs the user in when the game first uses `li
 
 `libSceInvitationDialog` and `libSceNpProfileDialog` open native windows like shadPS4's. They do not use the shadNet session yet, so these windows show what shadPS4 shows without a shadNet sign-in. The invitation dialog has no friends to pick and no pending invitations, and its Send delivers nothing. The profile dialog shows the target player with "This player's profile could not be loaded." and a Close button.
 
+### HLE limitations
+
+The font glyph generation, deletion and outline shims are unsupported; they report an error or return a null outline. The NP Web API request-header shim reports that it is not implemented. `sceKernelMunlock` unlocks host pages, but the existing `sceKernelMlock` shim does not yet lock them.
+
 ---
 
 ## Project Structure

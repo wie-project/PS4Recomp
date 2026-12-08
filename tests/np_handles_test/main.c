@@ -2,6 +2,7 @@
 // Build and run (from the repository root):
 //   clang -std=gnu11 -I pkg/runtime/core -I pkg/runtime/modules/libSceNp -Wl,-undefined,dynamic_lookup \
 //     tests/np_handles_test/main.c pkg/runtime/modules/libSceNp/ps4_np_extras.c \
+//     pkg/runtime/modules/libSceNp/ps4_np.c \
 //     -o /tmp/np_handles_test && /tmp/np_handles_test
 
 #include <assert.h>
@@ -81,6 +82,13 @@ int main(void) {
     g_ctx.mem_size = kMem;
     g_ctx.mem_base = calloc(1, kMem);
     assert(g_ctx.mem_base);
+
+    assert(call(shim_sceNpWebApiAddHttpRequestHeader, 1, 0, 1, 0) ==
+           ORBIS_NP_WEBAPI_ERROR_INVALID_ARGUMENT);
+    assert(call(shim_sceNpWebApiAddHttpRequestHeader, 1, 1, 0, 0) ==
+           ORBIS_NP_WEBAPI_ERROR_INVALID_ARGUMENT);
+    assert(call(shim_sceNpWebApiAddHttpRequestHeader, 1, 1, 2, 0) ==
+           (int32_t)0x8002004e);
 
     check_lifecycle(shim_sceNpWebApiCreateHandle, shim_sceNpWebApiDeleteHandle, WEBAPI_HANDLE_NOT_FOUND,
                     WEBAPI_OUT_OF_MEMORY, 0);
