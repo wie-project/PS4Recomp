@@ -6,10 +6,15 @@
 // Sampler voices (rack 0x1000) decode PCM16 (0x12), PCM24 (0x14) or ATRAC9 (0x40, libatrac9)
 // waveform blocks into a small FIFO, resample it linearly to the system rate and send it through
 // their patched ports (volume, matrix) to submixer (0x2000) or mastering (0x3000) voices.
-// Submixer voices sum their inputs and send them on; their effects are not modelled. Mastering
-// voices apply their gain and limiter and write the render buffer of their output param. Reverb
-// racks (0x2001) are not modelled: what is sent to them is dropped. Params without a model here
-// are logged once per id.
+// Submixer voices sum their inputs and send them on. Custom samplers support multiple voices with
+// partitioned resources, up to eight buffers, and gain modules with bounded routing, distortion,
+// in-place peak meters, a subset of filters, and guest FX2 callbacks. Custom submixers support
+// multiple inputs and buffers, gains, filters, guest FX2 callbacks and a preallocated reverb model,
+// with input channel counts no larger than their output channel counts.
+// Mastering voices apply their gain and limiter and write the render buffer of their output param.
+// Standalone reverb racks (0x2001) are not modelled: what is sent to them is dropped. Custom FX2
+// and reverb behavior is based provisionally on a public PS5 implementation, not verified as
+// equivalent to PS4. Params without a model here are logged once per id.
 //
 // Sampler voice semantics follow a game sound library (SNDX): every waveform blocks param queues
 // after the pending blocks; a list without the queue flag and without blocks ends the voice's
@@ -24,14 +29,19 @@
 #include "ps4_ngs2.h"
 #include "../../core/recomp_runtime.h"
 #include "../../core/recomp_context.h"
+#include "../../core/ps4_atrac9_lock.h"
 
 #include "libatrac9.h"
 // Atrac9Handle: a voice resets its decoder in place, without reallocating it.
 #include "structures.h"
+extern "C" {
+#include "tables.h"
+}
 
 #include <algorithm>
 #include <cstdarg>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <mutex>
@@ -55,6 +65,26 @@ static_assert(sizeof(OrbisNgs2SamplerVoiceSetupParam) == 40);
 static_assert(sizeof(OrbisNgs2SamplerVoiceWaveformBlocksParam) == 32);
 static_assert(sizeof(OrbisNgs2SamplerVoicePitchParam) == 16);
 static_assert(sizeof(OrbisNgs2SamplerVoiceState) == 48);
+static_assert(sizeof(OrbisNgs2CustomSubmixerRackOption) == 0x4d8);
+static_assert(sizeof(OrbisNgs2CustomSamplerRackOption) == 0x4e8);
+static_assert(sizeof(OrbisNgs2CustomSamplerVoiceState) == 48);
+static_assert(sizeof(OrbisNgs2CustomSubmixerVoiceSetupParam) == 24);
+static_assert(sizeof(OrbisNgs2CustomVoiceGainParam) == 40);
+static_assert(sizeof(OrbisNgs2CustomFx2ModuleOption) == 72);
+static_assert(sizeof(OrbisNgs2CustomFx2SetupContext) == 72);
+static_assert(sizeof(OrbisNgs2CustomFx2ProcessContext) == 104);
+static_assert(sizeof(OrbisNgs2CustomReverbModuleOption) == 12);
+static_assert(sizeof(OrbisNgs2CustomReverbParam) == 88);
+static_assert(sizeof(OrbisNgs2CustomVoiceReverbParam) == 96);
+static_assert(sizeof(OrbisNgs2CustomVoiceFx2Param) == 24);
+static_assert(sizeof(OrbisNgs2EnvelopePoint) == 12);
+static_assert(sizeof(OrbisNgs2CustomVoiceEnvelopeParam) == 24);
+static_assert(sizeof(OrbisNgs2CustomEnvelopeModuleState) == 8);
+static_assert(sizeof(OrbisNgs2CustomVoiceDistortionParam) == 40);
+static_assert(sizeof(OrbisNgs2CustomVoiceFilterParam) == 40);
+static_assert(sizeof(OrbisNgs2CustomPeakMeterModuleOption) == 12);
+static_assert(sizeof(OrbisNgs2CustomVoicePeakMeterParam) == 16);
+static_assert(sizeof(OrbisNgs2CustomPeakMeterModuleState) == 40);
 
 constexpr uint32_t MinGrainSamples = 64;
 constexpr uint32_t MaxGrainSamples = 1024;
@@ -66,13 +96,16 @@ constexpr uint32_t StateEmpty = ORBIS_NGS2_VOICE_STATE_FLAG_EMPTY;
 
 constexpr uint32_t MaxChannels = 8;   // PS4 order: L R C LFE SL SR BL BR
 constexpr uint32_t LfeChannel = 3;
-constexpr uint32_t MaxPorts = 8;
+constexpr uint32_t MaxPorts = 16;
 constexpr uint32_t MaxMatrices = 4;
 constexpr uint32_t MaxMatrixLevels = MaxChannels * MaxChannels;
 constexpr uint32_t MaxQueuedBlocks = 32;
 constexpr uint32_t DecodeChunk = 256;             // samples per decode step: one ATRAC9 frame at most
 constexpr uint32_t FifoFrames = 2 * DecodeChunk;  // a step only runs with fewer than 2 samples held
 constexpr uint32_t MaxParams = 64;                // params followed per sceNgs2VoiceControl call
+constexpr uint32_t MaxCustomModules = 24;
+constexpr uint32_t MaxCustomBuffers = 8;
+constexpr uint32_t MaxEnvelopePoints = 32;
 constexpr uint32_t MaxMixerPasses = 16;           // depth of submixer chains
 constexpr uint64_t PerfWindowUs = 5000000;        // a perf line every 5 s of renders
 
@@ -104,8 +137,18 @@ enum class Decoder {
 struct Rack;
 struct Voice;
 
+struct ContextBuffer {
+    uint64_t addr = 0;
+    uint64_t size = 0;
+    uint32_t error = ORBIS_NGS2_ERROR_FAIL;
+    OrbisNgs2ContextBufferInfo info{};
+    uint64_t free_handler = 0;
+    bool vm_owned = false;
+};
+
 struct Port {
     Voice* dest = nullptr;
+    uint32_t dest_input = 0;
     float volume = 1.0f;
     int32_t matrix = -1;
 };
@@ -134,6 +177,7 @@ struct Sampler {
     Atrac9CodecInfo at9_info{};
     uint32_t at9_frames = 0;
     uint32_t at9_left = 0;
+    uint32_t atrac9_channel_works = 0;
     // Decoded samples (MaxChannels floats each); the resampler sits between the first two.
     float* fifo = nullptr;
     uint32_t fifo_read = 0;
@@ -142,6 +186,117 @@ struct Sampler {
     uint64_t decoded_samples = 0; // input samples played since setup
     uint64_t decoded_bytes = 0;   // data bytes decoded since setup
     float peak = 0.0f;            // of the last render
+    bool trace_active = false;
+    float trace_source_peak = 0.0f;
+    float trace_send_peak = 0.0f;
+    float trace_module_peaks[MaxCustomModules] = {};
+};
+
+struct CustomGain {
+    float target[MaxChannels] = {1, 1, 1, 1, 1, 1, 1, 1};
+    float current[MaxChannels] = {};
+    bool first = true;
+    bool configured = false;
+};
+
+struct CustomPeakMeter {
+    float* history = nullptr;
+    OrbisNgs2CustomPeakMeterModuleState state{};
+    uint32_t mode = 0;
+    uint32_t cursor = 0;
+    uint32_t count = 0;
+    bool reset = true;
+};
+
+struct CustomFilter {
+    float params[5] = {};
+    float coefficients[5] = {};
+    float history[MaxChannels][4] = {};
+    uint32_t type = 0;
+    uint32_t channel_mask = 0;
+    bool reset = true;
+    bool unsupported = false;
+};
+
+struct CustomDistortion {
+    uint32_t flags = 0;
+    float a = 0.0f;
+    float b = 0.0f;
+    float clip = 0.0f;
+    float gate = 0.0f;
+    float wet = 0.0f;
+    float dry = 0.0f;
+};
+
+struct CustomEnvelope {
+    OrbisNgs2EnvelopePoint points[MaxEnvelopePoints] = {};
+    uint32_t forward = 0;
+    uint32_t release = 0;
+    uint32_t index = 0;
+    uint32_t elapsed = 0;
+    float start = 1.0f;
+    float height = 1.0f;
+    bool first = true;
+    bool releasing = false;
+};
+
+struct ReverbComb {
+    std::vector<float> buffer;
+    uint32_t cursor = 0;
+    uint32_t active_length = 0;
+    float feedback = 0.0f;
+    float lowpass = 0.0f;
+    float lowpass_in = 0.0f;
+};
+
+struct ReverbAllpass {
+    std::vector<float> buffer;
+    uint32_t cursor = 0;
+};
+
+constexpr uint32_t ReverbCombCount = 8;
+
+struct CustomReverb {
+    OrbisNgs2CustomReverbParam params{};
+    std::vector<float> ring;
+    uint32_t ring_cursor = 0;
+    std::array<std::array<ReverbComb, ReverbCombCount>, MaxChannels> combs;
+    std::array<std::array<ReverbAllpass, 4>, MaxChannels> allpasses;
+    float wet = 0.0f;
+    float dry = 1.0f;
+    bool active = false;
+    bool reset = true;
+};
+
+struct Fx2ModuleModel {
+    uint64_t setup_handler = 0;
+    uint64_t cleanup_handler = 0;
+    uint64_t control_handler = 0;
+    uint64_t process_handler = 0;
+    uint64_t common_size = 0;
+    uint64_t param_size = 0;
+    uint64_t work_size = 0;
+    uint64_t user_data = 0;
+    uint32_t state_size = 0;
+};
+
+struct Fx2VoiceRuntime {
+    uint64_t param_addr = 0;
+    uint64_t work_addr = 0;
+    uint64_t state_addr = 0;
+    uint64_t setup_context_addr = 0;
+    uint64_t control_context_addr = 0;
+    uint32_t flags = 1;
+    bool active = false;
+    bool configured = false;
+    bool setup_complete = false;
+};
+
+struct Fx2ModuleRuntime {
+    Fx2ModuleModel model;
+    uint64_t common_addr = 0;
+    uint64_t initial_param_addr = 0;
+    std::vector<Fx2VoiceRuntime> voices;
 };
 
 struct Voice {
@@ -150,6 +305,16 @@ struct Voice {
     uint32_t voice_index = 0;
     uint32_t state = 0;
     uint32_t channels = 2;
+    uint32_t input_channels = 2;
+    bool custom_mixer_ready = false;
+    CustomGain* custom_gains = nullptr;
+    CustomPeakMeter* custom_meters = nullptr;
+    CustomFilter* custom_filters = nullptr;
+    CustomDistortion* custom_distortions = nullptr;
+    CustomEnvelope* custom_envelopes = nullptr;
+    CustomReverb* custom_reverbs = nullptr;
+    bool envelope_finished = false;
+    float* custom_sampler_samples = nullptr;
     Port ports[MaxPorts];
     uint32_t matrix_levels[MaxMatrices] = {};
     float matrix[MaxMatrices][MaxMatrixLevels] = {};
@@ -171,12 +336,45 @@ struct Rack {
     OrbisNgs2Handle system_handle = 0;
     uint32_t rack_id = 0;
     RackKind kind = RackKind::Unknown;
+    uint32_t max_channels = MaxChannels;
+    uint32_t max_blocks = MaxQueuedBlocks;
+    uint32_t sample_rate = 0;
+    uint32_t max_atrac9_decoders = UINT32_MAX;
+    uint32_t max_atrac9_channel_works = UINT32_MAX;
+    uint32_t active_atrac9_decoders = 0;
+    uint32_t active_atrac9_channel_works = 0;
+    uint32_t num_custom_gains = 0;
+    uint32_t num_custom_buffers = 1;
+    uint32_t max_custom_inputs = 1;
+    uint8_t gain_source[MaxCustomModules] = {};
+    uint8_t gain_dest[MaxCustomModules] = {};
+    uint8_t module_id[MaxCustomModules] = {};
+    uint16_t meter_blocks[MaxCustomModules] = {};
+    uint32_t meter_state_offset[MaxCustomModules] = {};
+    uint32_t envelope_state_offset[MaxCustomModules] = {};
+    uint8_t envelope_max_points[MaxCustomModules] = {};
+    uint32_t meter_history_per_voice = 0;
+    bool has_custom_filters = false;
+    bool has_custom_distortions = false;
+    bool has_custom_envelopes = false;
+    uint8_t port_buffer[MaxPorts] = {};
     OrbisNgs2RackOption option{};
     uint64_t buffer_addr = 0;
     uint64_t buffer_size = 0;
+    ContextBuffer context_buffer;
     uint64_t user_data = 0;
     std::vector<Voice> voices;
     std::vector<float> storage; // sampler FIFOs or mixer inputs of the voices
+    std::vector<CustomGain> gains;
+    std::vector<CustomPeakMeter> meters;
+    std::vector<CustomFilter> filters;
+    std::vector<CustomDistortion> distortions;
+    std::vector<CustomEnvelope> envelopes;
+    std::vector<CustomReverb> reverbs;
+    std::array<Fx2ModuleRuntime, MaxCustomModules> fx2_modules;
+    std::vector<float> meter_history;
+    bool initializing = false;
+    bool destroying = false;
 };
 
 struct System {
@@ -184,8 +382,11 @@ struct System {
     OrbisNgs2SystemOption option{};
     uint64_t buffer_addr = 0;
     uint64_t buffer_size = 0;
+    ContextBuffer context_buffer;
     uint64_t user_data = 0;
     uint32_t uid = 0;
+    uint32_t pending_rack_creates = 0;
+    bool rendering = false;
     int64_t render_count = 0;
     bool render_logged = false;
     std::vector<Rack*> racks;
@@ -217,6 +418,14 @@ struct Registry {
 
 static Registry g_ngs2;
 
+static bool SamplerTraceEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("PS4_NGS2_TRACE");
+        return value && strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
 static uint64_t MonotonicUs() {
     timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -231,7 +440,7 @@ static inline size_t SystemBufferSize(const OrbisNgs2SystemOption& option) {
     return sizeof(OrbisNgs2SystemInfo) + (32 * option.maxGrainSamples * sizeof(float));
 }
 
-static inline size_t RackBufferSize(const OrbisNgs2RackOption& option) {
+static inline size_t RackBufferBaseSize(const OrbisNgs2RackOption& option) {
     return sizeof(OrbisNgs2RackInfo) + (option.maxVoices * sizeof(uint64_t) * 2);
 }
 
@@ -251,7 +460,365 @@ static uint8_t* GuestRange(const GuestContext* ctx, uint64_t addr, uint64_t size
     return ctx->mem_base + addr;
 }
 
+struct RackModel {
+    RackKind kind;
+    uint32_t max_channels;
+    uint32_t max_blocks = MaxQueuedBlocks;
+    uint32_t num_custom_gains = 0;
+    uint32_t num_custom_buffers = 1;
+    uint32_t max_custom_inputs = 1;
+    uint32_t max_atrac9_decoders = UINT32_MAX;
+    uint32_t max_atrac9_channel_works = UINT32_MAX;
+    uint8_t gain_source[MaxCustomModules] = {};
+    uint8_t gain_dest[MaxCustomModules] = {};
+    uint8_t module_id[MaxCustomModules] = {};
+    uint16_t meter_blocks[MaxCustomModules] = {};
+    uint32_t meter_state_offset[MaxCustomModules] = {};
+    uint32_t envelope_state_offset[MaxCustomModules] = {};
+    uint8_t envelope_max_points[MaxCustomModules] = {};
+    uint8_t reverb_size[MaxCustomModules] = {};
+    Fx2ModuleModel fx2_modules[MaxCustomModules] = {};
+    size_t fx2_storage_size = 0;
+    uint32_t meter_history_per_voice = 0;
+    bool has_custom_filters = false;
+    bool has_custom_distortions = false;
+    bool has_custom_envelopes = false;
+    uint8_t port_buffer[MaxPorts] = {};
+};
+
+static bool AddAlignedBufferSize(size_t* total, uint64_t size) {
+    constexpr size_t alignment = 16;
+    if (size > SIZE_MAX - (alignment - 1)) return false;
+    const size_t aligned = ((size_t)size + alignment - 1) & ~(alignment - 1);
+    if (*total > SIZE_MAX - aligned) return false;
+    *total += aligned;
+    return true;
+}
+
+static size_t RackBufferSize(const OrbisNgs2RackOption& option, const RackModel& model) {
+    size_t size = RackBufferBaseSize(option);
+    size = (size + 15) & ~(size_t)15;
+    const size_t alignment_slack = model.fx2_storage_size ? 15 : 0;
+    if (size > SIZE_MAX - model.fx2_storage_size ||
+        size + model.fx2_storage_size > SIZE_MAX - alignment_slack) return 0;
+    return size + model.fx2_storage_size + alignment_slack;
+}
+
+static bool EmptyModuleOptionSupported(const GuestContext* ctx, uint64_t address) {
+    if (!address) return true;
+    const uint8_t* bytes = GuestRange(ctx, address, sizeof(uint32_t));
+    if (!bytes) return false;
+    uint32_t size;
+    memcpy(&size, bytes, sizeof(size));
+    return size == sizeof(uint32_t);
+}
+
+static bool ConfigureFx2Module(const GuestContext* ctx, const OrbisNgs2CustomRackModuleInfo& module,
+                              uint32_t index, uint32_t voices, RackModel* model) {
+    const uint8_t* bytes = GuestRange(ctx, module.option, sizeof(OrbisNgs2CustomFx2ModuleOption));
+    if (!bytes) return false;
+    OrbisNgs2CustomFx2ModuleOption option{};
+    memcpy(&option, bytes, sizeof(option));
+    if (option.size != sizeof(option) || option.reserved != 0 || !option.processHandler || option.controlHandler ||
+        option.commonSize > ctx->mem_size || option.paramSize > ctx->mem_size ||
+        option.workSize > ctx->mem_size || module.stateSize > ctx->mem_size) {
+        return false;
+    }
+
+    Fx2ModuleModel fx2{};
+    fx2.setup_handler = option.setupHandler;
+    fx2.cleanup_handler = option.cleanupHandler;
+    fx2.process_handler = option.processHandler;
+    fx2.common_size = option.commonSize;
+    fx2.param_size = option.paramSize;
+    fx2.work_size = option.workSize;
+    fx2.user_data = option.userData;
+    fx2.state_size = module.stateSize;
+    model->fx2_modules[index] = fx2;
+
+    size_t storage_size = model->fx2_storage_size;
+    if (!AddAlignedBufferSize(&storage_size, fx2.common_size) ||
+        !AddAlignedBufferSize(&storage_size, fx2.param_size)) {
+        return false;
+    }
+    for (uint32_t voice = 0; voice < voices; ++voice) {
+        if (!AddAlignedBufferSize(&storage_size, fx2.param_size) ||
+            !AddAlignedBufferSize(&storage_size, fx2.work_size) ||
+            !AddAlignedBufferSize(&storage_size, fx2.state_size) ||
+            !AddAlignedBufferSize(&storage_size, sizeof(OrbisNgs2CustomFx2SetupContext))) {
+            return false;
+        }
+    }
+    model->fx2_storage_size = storage_size;
+    return true;
+}
+
+static bool ConfigureReverbModule(const GuestContext* ctx, const OrbisNgs2CustomRackModuleInfo& module,
+                                  uint32_t index, RackModel* model) {
+    OrbisNgs2CustomReverbModuleOption option{sizeof(option), 1, 0};
+    if (module.option) {
+        const uint8_t* bytes = GuestRange(ctx, module.option, sizeof(option));
+        if (!bytes) return false;
+        memcpy(&option, bytes, sizeof(option));
+    }
+    if (option.size != sizeof(option) || option.reverbSize > 1 || option.reserved != 0 ||
+        module.stateOffset != 0 || module.stateSize != 0) {
+        return false;
+    }
+    model->reverb_size[index] = (uint8_t)option.reverbSize;
+    return true;
+}
+
+static RackModel IdentifyRack(const GuestContext* ctx, uint32_t rack_id, uint64_t option_addr) {
+    if (rack_id == ORBIS_NGS2_RACK_ID_CUSTOM_SAMPLER) {
+        const uint8_t* size_bytes = GuestRange(ctx, option_addr, sizeof(uint64_t));
+        uint64_t size = 0;
+        if (size_bytes) memcpy(&size, size_bytes, sizeof(size));
+        const uint8_t* bytes = size >= sizeof(OrbisNgs2CustomSamplerRackOption)
+                                   ? GuestRange(ctx, option_addr, sizeof(OrbisNgs2CustomSamplerRackOption))
+                                   : nullptr;
+        OrbisNgs2CustomSamplerRackOption option{};
+        if (bytes) memcpy(&option, bytes, sizeof(option));
+        if (!bytes || option.rackOption.flags != 0 ||
+            option.rackOption.maxVoices == 0 || option.rackOption.maxVoices > 256 ||
+            option.rackOption.maxInputDelayBlocks != 0 ||
+            option.rackOption.maxPorts == 0 || option.rackOption.maxPorts > MaxPorts ||
+            option.rackOption.maxMatrices == 0 || option.rackOption.maxMatrices > MaxMatrices ||
+            option.numBuffers == 0 || option.numBuffers > MaxCustomBuffers || option.numModules > MaxCustomModules ||
+            option.maxChannelWorks < option.rackOption.maxVoices ||
+            option.maxChannelWorks > option.rackOption.maxVoices * MaxChannels ||
+            option.maxWaveformBlocks == 0 || option.maxWaveformBlocks > MaxQueuedBlocks) {
+            NGS2_WARN(16, "custom sampler: unsupported rack configuration "
+                          "(size=%llu flags=0x%x voices=%u delay=%u ports=%u matrices=%u "
+                          "buffers=%u modules=%u channel_works=%u blocks=%u)\n",
+                      (unsigned long long)size, option.rackOption.flags, option.rackOption.maxVoices,
+                      option.rackOption.maxInputDelayBlocks, option.rackOption.maxPorts,
+                      option.rackOption.maxMatrices, option.numBuffers, option.numModules,
+                      option.maxChannelWorks, option.maxWaveformBlocks);
+            return {RackKind::Unknown, MaxChannels};
+        }
+        const uint32_t voices = option.rackOption.maxVoices;
+        const uint32_t channels_per_voice = std::min(MaxChannels, option.maxChannelWorks / voices);
+        const uint32_t blocks_per_voice = option.maxWaveformBlocks;
+        if (voices > 1)
+            NGS2_WARN(16, "custom sampler: partitioning resources across %u voices "
+                          "(%u channels each; %u waveform blocks per voice; ATRAC9 pool %u decoders, "
+                          "%u channel works)\n",
+                      voices, channels_per_voice, blocks_per_voice, option.maxAtrac9Decoders,
+                      option.maxAtrac9ChannelWorks);
+        RackModel model{RackKind::Sampler, channels_per_voice, blocks_per_voice,
+                        option.numModules, option.numBuffers};
+        model.max_atrac9_decoders = option.maxAtrac9Decoders;
+        model.max_atrac9_channel_works = option.maxAtrac9ChannelWorks;
+        bool possible[1u << MaxCustomBuffers] = {};
+        possible[1] = true;
+        for (uint32_t i = 0; i < option.numModules; ++i) {
+            const auto& module = option.modules[i];
+            if (module.sourceBufferId >= option.numBuffers || module.destBufferId >= option.numBuffers) {
+                NGS2_WARN(16, "custom sampler: module %u (id 0x%x) or its routing is not modelled\n",
+                          i, module.moduleId);
+                return {RackKind::Unknown, MaxChannels};
+            }
+            if (module.moduleId == ORBIS_NGS2_CUSTOM_MODULE_ID_ENVELOPE) {
+                OrbisNgs2CustomEnvelopeModuleOption envelope{sizeof(envelope), 8, 0};
+                if (module.option) {
+                    const uint8_t* option_bytes = GuestRange(ctx, module.option, sizeof(envelope));
+                    if (!option_bytes) {
+                        NGS2_WARN(16, "custom sampler: envelope %u has an invalid option address\n", i);
+                        return {RackKind::Unknown, MaxChannels};
+                    }
+                    memcpy(&envelope, option_bytes, sizeof(envelope));
+                }
+                if (envelope.size != sizeof(envelope) || envelope.maxPoints > MaxEnvelopePoints ||
+                    (module.stateOffset == 0 ? module.stateSize != 0 :
+                     module.stateOffset < sizeof(OrbisNgs2CustomSamplerVoiceState) ||
+                     module.stateSize != sizeof(OrbisNgs2CustomEnvelopeModuleState) ||
+                     module.stateOffset > option.stateSize ||
+                     module.stateSize > option.stateSize - module.stateOffset)) {
+                    NGS2_WARN(16, "custom sampler: envelope %u has unsupported options or state "
+                                  "(option_size=%u points=%u state_offset=%u state_size=%u rack_state_size=%u)\n",
+                              i, envelope.size, envelope.maxPoints, module.stateOffset, module.stateSize,
+                              option.stateSize);
+                    return {RackKind::Unknown, MaxChannels};
+                }
+                for (uint32_t j = 0; j < i; ++j) {
+                    const auto& prior = option.modules[j];
+                    if (module.stateOffset && prior.stateOffset && prior.stateSize &&
+                        module.stateOffset < prior.stateOffset + prior.stateSize &&
+                        prior.stateOffset < module.stateOffset + module.stateSize) {
+                        NGS2_WARN(16, "custom sampler: envelope %u has overlapping state\n", i);
+                        return {RackKind::Unknown, MaxChannels};
+                    }
+                }
+                model.envelope_max_points[i] = (uint8_t)envelope.maxPoints;
+                model.envelope_state_offset[i] = module.stateOffset;
+                model.has_custom_envelopes = true;
+            } else if (module.moduleId == ORBIS_NGS2_CUSTOM_MODULE_ID_GAIN) {
+                if (module.option != 0 || module.stateOffset != 0 || module.stateSize != 0) {
+                    NGS2_WARN(16, "custom sampler: gain module %u has unsupported options or state\n", i);
+                    return {RackKind::Unknown, MaxChannels};
+                }
+            } else if (module.moduleId == ORBIS_NGS2_CUSTOM_MODULE_ID_FILTER) {
+                if (!EmptyModuleOptionSupported(ctx, module.option) || module.stateOffset != 0 || module.stateSize != 0) {
+                    NGS2_WARN(16, "custom sampler: filter %u has unsupported options or state\n", i);
+                    return {RackKind::Unknown, MaxChannels};
+                }
+                model.has_custom_filters = true;
+            } else if (module.moduleId == ORBIS_NGS2_CUSTOM_MODULE_ID_DISTORTION) {
+                if (!EmptyModuleOptionSupported(ctx, module.option) || module.stateOffset != 0 || module.stateSize != 0) {
+                    NGS2_WARN(16, "custom sampler: distortion %u has unsupported options or state\n", i);
+                    return {RackKind::Unknown, MaxChannels};
+                }
+                model.has_custom_distortions = true;
+            } else if (module.moduleId == ORBIS_NGS2_CUSTOM_MODULE_ID_PEAK_METER) {
+                OrbisNgs2CustomPeakMeterModuleOption meter{sizeof(meter), 8, 0};
+                if (module.option) {
+                    const uint8_t* meter_bytes = GuestRange(ctx, module.option, sizeof(meter));
+                    if (!meter_bytes) {
+                        NGS2_WARN(16, "custom sampler: peak meter %u has an invalid option address\n", i);
+                        return {RackKind::Unknown, MaxChannels};
+                    }
+                    memcpy(&meter, meter_bytes, sizeof(meter));
+                }
+                if (meter.size != sizeof(meter) || meter.numBlocks == 0 || meter.numBlocks > 255 ||
+                    module.sourceBufferId != module.destBufferId ||
+                    (module.stateOffset == 0 ? module.stateSize != 0 :
+                     module.stateOffset < sizeof(OrbisNgs2CustomSamplerVoiceState) ||
+                     module.stateSize != sizeof(OrbisNgs2CustomPeakMeterModuleState) ||
+                     module.stateOffset > option.stateSize ||
+                     module.stateSize > option.stateSize - module.stateOffset)) {
+                    NGS2_WARN(16, "custom sampler: peak meter %u has unsupported options, routing or state\n", i);
+                    return {RackKind::Unknown, MaxChannels};
+                }
+                for (uint32_t j = 0; j < i; ++j) {
+                    const auto& prior = option.modules[j];
+                    if (prior.stateOffset && prior.stateSize && module.stateOffset &&
+                        module.stateOffset < prior.stateOffset + prior.stateSize &&
+                        prior.stateOffset < module.stateOffset + module.stateSize) {
+                        NGS2_WARN(16, "custom sampler: peak meter %u has overlapping state\n", i);
+                        return {RackKind::Unknown, MaxChannels};
+                    }
+                }
+                model.meter_blocks[i] = (uint16_t)meter.numBlocks;
+                model.meter_state_offset[i] = module.stateOffset;
+                model.meter_history_per_voice += meter.numBlocks * MaxChannels;
+            } else if (module.moduleId == ORBIS_NGS2_CUSTOM_MODULE_ID_USER_FX2) {
+                if (!ConfigureFx2Module(ctx, module, i, voices, &model)) {
+                    NGS2_WARN(16, "custom sampler: FX2 module %u has an unsupported option or state size\n", i);
+                    return {RackKind::Unknown, MaxChannels};
+                }
+            } else {
+                NGS2_WARN(16, "custom sampler: module %u (id 0x%x%s) is not modelled\n", i,
+                          module.moduleId,
+                          module.moduleId == ORBIS_NGS2_CUSTOM_MODULE_ID_USER_FX2 ? ", user FX2" : "");
+                return {RackKind::Unknown, MaxChannels};
+            }
+            model.module_id[i] = (uint8_t)module.moduleId;
+            const uint32_t source_bit = 1u << module.sourceBufferId;
+            const uint32_t dest_bit = 1u << module.destBufferId;
+            bool next[1u << MaxCustomBuffers] = {};
+            for (uint32_t mask = 0; mask < (1u << option.numBuffers); ++mask) {
+                if (!possible[mask]) continue;
+                if (source_bit != dest_bit && !(mask & source_bit) && (mask & dest_bit)) {
+                    NGS2_WARN(16, "custom sampler: module %u can bypass an unwritten source into a written buffer\n", i);
+                    return {RackKind::Unknown, MaxChannels};
+                }
+                next[mask] = true;
+                next[mask | dest_bit] = true;
+            }
+            std::copy_n(next, 1u << MaxCustomBuffers, possible);
+            model.gain_source[i] = (uint8_t)module.sourceBufferId;
+            model.gain_dest[i] = (uint8_t)module.destBufferId;
+        }
+        for (uint32_t i = 0; i < option.rackOption.maxPorts; ++i) {
+            if (option.ports[i].sourceBufferId >= option.numBuffers) {
+                NGS2_WARN(16, "custom sampler: port %u selects an unsupported buffer\n", i);
+                return {RackKind::Unknown, MaxChannels};
+            }
+            model.port_buffer[i] = (uint8_t)option.ports[i].sourceBufferId;
+        }
+        return model;
+    }
+    if (rack_id != ORBIS_NGS2_RACK_ID_CUSTOM_SUBMIXER) return {KindOfRack(rack_id), MaxChannels};
+
+    const uint8_t* size_bytes = GuestRange(ctx, option_addr, sizeof(uint64_t));
+    uint64_t size = 0;
+    if (size_bytes) memcpy(&size, size_bytes, sizeof(size));
+    const uint8_t* bytes = size >= sizeof(OrbisNgs2CustomSubmixerRackOption)
+                               ? GuestRange(ctx, option_addr, sizeof(OrbisNgs2CustomSubmixerRackOption))
+                               : nullptr;
+    OrbisNgs2CustomSubmixerRackOption option{};
+    if (bytes) memcpy(&option, bytes, sizeof(option));
+    if (!bytes || option.rackOption.flags != 0 ||
+        option.rackOption.maxPorts == 0 || option.rackOption.maxPorts > MaxPorts ||
+        option.rackOption.maxMatrices == 0 || option.rackOption.maxMatrices > MaxMatrices ||
+        option.numBuffers == 0 || option.numBuffers > MaxCustomBuffers || option.numModules > MaxCustomModules ||
+        option.maxInputs == 0 || option.maxInputs > option.numBuffers ||
+        option.maxChannels == 0 || option.maxChannels > MaxChannels) {
+        NGS2_WARN(16, "custom submixer: unsupported rack configuration\n");
+        return {RackKind::Unknown, MaxChannels};
+    }
+    RackModel model{RackKind::Submixer, option.maxChannels, MaxQueuedBlocks, option.numModules,
+                    option.numBuffers, option.maxInputs};
+    for (uint32_t i = 0; i < option.numModules; ++i) {
+        const auto& module = option.modules[i];
+        if (module.sourceBufferId >= option.numBuffers || module.destBufferId >= option.numBuffers ||
+            module.extraBufferId >= option.numBuffers) {
+            NGS2_WARN(16, "custom submixer: module %u (id 0x%x) or its routing is not modelled\n", i,
+                      module.moduleId);
+            return {RackKind::Unknown, MaxChannels};
+        }
+        if (module.moduleId == ORBIS_NGS2_CUSTOM_MODULE_ID_GAIN && module.option == 0 &&
+            module.stateOffset == 0 && module.stateSize == 0) {
+            model.module_id[i] = ORBIS_NGS2_CUSTOM_MODULE_ID_GAIN;
+        } else if (module.moduleId == ORBIS_NGS2_CUSTOM_MODULE_ID_FILTER &&
+                   module.stateOffset == 0 && module.stateSize == 0 &&
+                   EmptyModuleOptionSupported(ctx, module.option)) {
+            model.module_id[i] = ORBIS_NGS2_CUSTOM_MODULE_ID_FILTER;
+            model.has_custom_filters = true;
+        } else if (module.moduleId == ORBIS_NGS2_CUSTOM_MODULE_ID_REVERB &&
+                   ConfigureReverbModule(ctx, module, i, &model)) {
+            model.module_id[i] = ORBIS_NGS2_CUSTOM_MODULE_ID_REVERB;
+        } else if (module.moduleId == ORBIS_NGS2_CUSTOM_MODULE_ID_USER_FX2 &&
+                   ConfigureFx2Module(ctx, module, i, option.rackOption.maxVoices, &model)) {
+            model.module_id[i] = ORBIS_NGS2_CUSTOM_MODULE_ID_USER_FX2;
+        } else {
+            NGS2_WARN(16, "custom submixer: module %u (id 0x%x) or its options are not modelled\n", i,
+                      module.moduleId);
+            return {RackKind::Unknown, MaxChannels};
+        }
+        model.gain_source[i] = (uint8_t)module.sourceBufferId;
+        model.gain_dest[i] = (uint8_t)module.destBufferId;
+    }
+    for (uint32_t i = 0; i < option.rackOption.maxPorts; ++i) {
+        if (option.ports[i].sourceBufferId >= option.numBuffers) {
+            NGS2_WARN(16, "custom submixer: port %u selects an unsupported buffer\n", i);
+            return {RackKind::Unknown, MaxChannels};
+        }
+        model.port_buffer[i] = (uint8_t)option.ports[i].sourceBufferId;
+    }
+    return model;
+}
+
 // ---- Sampler voices ----
+
+static void TraceSampler(const Voice& v, const char* reason) {
+    const Sampler& s = v.sampler;
+    if (!s.trace_active) return;
+    fprintf(stderr, "[ngs2-trace] voice 0x%llx rack 0x%llx %s: decoder=%u channels=%u "
+                    "samples=%llu bytes=%llu queued=%u source_peak=%.7g send_peak=%.7g\n",
+            (unsigned long long)v.handle, (unsigned long long)v.rack->handle, reason, (unsigned)s.decoder,
+            v.channels, (unsigned long long)s.decoded_samples, (unsigned long long)s.decoded_bytes, s.count,
+            (double)s.trace_source_peak, (double)s.trace_send_peak);
+    for (uint32_t m = 0; m < v.rack->num_custom_gains; ++m) {
+        const bool active = v.rack->module_id[m] == ORBIS_NGS2_CUSTOM_MODULE_ID_USER_FX2
+                                ? v.rack->fx2_modules[m].voices[v.voice_index].active
+                                : v.custom_gains[m].configured;
+        fprintf(stderr, "[ngs2-trace]   module %u id=0x%x %u->%u active=%u peak=%.7g\n", m,
+                v.rack->module_id[m], v.rack->gain_source[m], v.rack->gain_dest[m], active ? 1u : 0u,
+                (double)s.trace_module_peaks[m]);
+    }
+}
 
 static void ClearQueue(Sampler& s) {
     s.head = s.count = 0;
@@ -264,8 +831,24 @@ static void ClearQueue(Sampler& s) {
 
 // Stop, kill and the end of a voice's data: not in use any more, queue dropped.
 static void EndVoice(Voice& v) {
+    if (v.rack->kind == RackKind::Sampler) TraceSampler(v, "end");
+    v.sampler.trace_active = false;
     v.state = 0;
+    v.envelope_finished = false;
     ClearQueue(v.sampler);
+    for (uint32_t i = 0; i < v.rack->num_custom_gains; ++i) v.custom_gains[i].first = true;
+    if (v.custom_meters) {
+        for (uint32_t i = 0; i < v.rack->num_custom_gains; ++i) v.custom_meters[i].reset = true;
+    }
+    if (v.custom_filters) {
+        for (uint32_t i = 0; i < v.rack->num_custom_gains; ++i) v.custom_filters[i].reset = true;
+    }
+    if (v.custom_envelopes) {
+        for (uint32_t i = 0; i < v.rack->num_custom_gains; ++i) {
+            v.custom_envelopes[i].first = true;
+            v.custom_envelopes[i].releasing = false;
+        }
+    }
 }
 
 // A fresh ATRAC9 decoder for config word `config` (its bytes, most significant first, are the
@@ -285,10 +868,11 @@ static bool SetupAtrac9(Voice& v, uint32_t config) {
         return false;
     }
     memset(s.at9, 0, sizeof(*s.at9)); // what Atrac9GetHandle returns: no state of the last waveform
-    // Atrac9InitDecoder also rewrites libatrac9's global tables (with the same values every
-    // time), which libSceAjm's worker may be reading under its own lock.
     Atrac9CodecInfo info{};
-    if (Atrac9InitDecoder(s.at9, cfg) != 0 || Atrac9GetCodecInfo(s.at9, &info) != 0 || info.channels <= 0 ||
+    pthread_mutex_lock(&ps4_atrac9_lock);
+    const int init_result = Atrac9InitDecoder(s.at9, cfg);
+    pthread_mutex_unlock(&ps4_atrac9_lock);
+    if (init_result != 0 || Atrac9GetCodecInfo(s.at9, &info) != 0 || info.channels <= 0 ||
         (uint32_t)info.channels > MaxChannels || info.frameSamples <= 0 ||
         (uint32_t)info.frameSamples > DecodeChunk || info.framesInSuperframe <= 0 || info.superframeSize <= 0) {
         NGS2_WARN(16, "voice 0x%llx: ATRAC9 config 0x%08x rejected by libatrac9; voice is silent\n",
@@ -298,15 +882,48 @@ static bool SetupAtrac9(Voice& v, uint32_t config) {
     if ((uint32_t)info.channels != v.channels) {
         NGS2_WARN(16, "voice 0x%llx: ATRAC9 config has %d channels, the waveform format %u; using the config's\n",
                   (unsigned long long)v.handle, info.channels, v.channels);
-        v.channels = (uint32_t)info.channels;
+        v.input_channels = v.channels = (uint32_t)info.channels;
     }
     s.at9_info = info;
+    return true;
+}
+
+static void ReleaseAtrac9(Voice& v) {
+    Sampler& s = v.sampler;
+    if (s.at9) {
+        Atrac9ReleaseHandle(s.at9);
+        s.at9 = nullptr;
+    }
+    if (s.atrac9_channel_works) {
+        --v.rack->active_atrac9_decoders;
+        v.rack->active_atrac9_channel_works -= s.atrac9_channel_works;
+        s.atrac9_channel_works = 0;
+    }
+}
+
+static bool ReserveAtrac9(Voice& v, uint32_t channel_works) {
+    Rack& rack = *v.rack;
+    if (rack.active_atrac9_decoders >= rack.max_atrac9_decoders ||
+        rack.active_atrac9_channel_works > rack.max_atrac9_channel_works ||
+        channel_works > rack.max_atrac9_channel_works - rack.active_atrac9_channel_works) {
+        NGS2_WARN(16, "custom sampler voice 0x%llx: ATRAC9 pool exhausted "
+                      "(%u/%u decoders, %u/%u channel works)\n",
+                  (unsigned long long)v.handle, rack.active_atrac9_decoders, rack.max_atrac9_decoders,
+                  rack.active_atrac9_channel_works, rack.max_atrac9_channel_works);
+        return false;
+    }
+    ++rack.active_atrac9_decoders;
+    rack.active_atrac9_channel_works += channel_works;
+    v.sampler.atrac9_channel_works = channel_works;
     return true;
 }
 
 static void SetupSampler(Voice& v, const OrbisNgs2WaveformFormat& format) {
     EndVoice(v);
     Sampler& s = v.sampler;
+    const bool custom_sampler = v.rack->rack_id == ORBIS_NGS2_RACK_ID_CUSTOM_SAMPLER;
+    if (custom_sampler || format.waveformType != ORBIS_NGS2_WAVEFORM_TYPE_ATRAC9)
+        ReleaseAtrac9(v);
     s.decoder = Decoder::None;
     s.sample_rate = format.sampleRate;
     s.decoded_samples = s.decoded_bytes = 0;
@@ -316,18 +933,29 @@ static void SetupSampler(Voice& v, const OrbisNgs2WaveformFormat& format) {
                   format.numChannels);
         return;
     }
-    v.channels = format.numChannels;
+    v.input_channels = v.channels = format.numChannels;
     switch (format.waveformType) {
     case ORBIS_NGS2_WAVEFORM_TYPE_PCM_I16L: s.decoder = Decoder::Pcm16; break;
     case ORBIS_NGS2_WAVEFORM_TYPE_PCM_I24L: s.decoder = Decoder::Pcm24; break;
     case ORBIS_NGS2_WAVEFORM_TYPE_ATRAC9:
+        if (custom_sampler) {
+            const uint32_t config_index = (format.configData >> 17) & 7;
+            if (config_index >= 6 ||
+                !ReserveAtrac9(v, (uint32_t)ChannelConfigs[config_index].ChannelCount))
+                return;
+        }
         if (SetupAtrac9(v, format.configData)) s.decoder = Decoder::Atrac9;
+        else if (custom_sampler) ReleaseAtrac9(v);
         break;
     default:
         NGS2_WARN(16, "voice 0x%llx: waveform type 0x%x is not supported; voice is silent\n",
                   (unsigned long long)v.handle, format.waveformType);
         break;
     }
+    if (SamplerTraceEnabled())
+        fprintf(stderr, "[ngs2-trace] voice 0x%llx setup: type=0x%x channels=%u rate=%u config=0x%x decoder=%u\n",
+                (unsigned long long)v.handle, format.waveformType, format.numChannels, format.sampleRate,
+                format.configData, (unsigned)s.decoder);
 }
 
 static void QueueBlocks(GuestContext* ctx, Voice& v, const OrbisNgs2SamplerVoiceWaveformBlocksParam& p) {
@@ -344,16 +972,20 @@ static void QueueBlocks(GuestContext* ctx, Voice& v, const OrbisNgs2SamplerVoice
         return;
     }
     uint32_t added = 0;
-    for (; added < p.numBlocks && s.count < MaxQueuedBlocks; ++added) {
+    for (; added < p.numBlocks && s.count < v.rack->max_blocks; ++added) {
         QueuedBlock& q = s.queue[(s.head + s.count++) % MaxQueuedBlocks];
         q.data = p.data;
         memcpy(&q.block, &blocks[added], sizeof(q.block));
+        if (SamplerTraceEnabled())
+            fprintf(stderr, "[ngs2-trace] voice 0x%llx block: size=%u samples=%u skip=%u repeats=%u\n",
+                    (unsigned long long)v.handle, q.block.dataSize, q.block.numSamples, q.block.numSkipSamples,
+                    q.block.numRepeats);
     }
     if (added < p.numBlocks) {
         g_ngs2.perf.total.dropped_blocks += p.numBlocks - added;
         g_ngs2.perf.dropped_blocks += p.numBlocks - added;
         NGS2_WARN(16, "voice 0x%llx: waveform block queue full (%u); %u blocks dropped\n",
-                  (unsigned long long)v.handle, MaxQueuedBlocks, p.numBlocks - added);
+                  (unsigned long long)v.handle, v.rack->max_blocks, p.numBlocks - added);
     }
     if (added) {
         s.ended = false;
@@ -438,7 +1070,9 @@ static void DecodeAtrac9(Voice& v, const QueuedBlock& q, const uint8_t* data) {
     Sampler& s = v.sampler;
     const uint32_t left = q.block.dataSize - s.byte;
     int used = 0;
+    pthread_mutex_lock(&ps4_atrac9_lock);
     const int err = Atrac9DecodeF32(s.at9, data + s.byte, (int)left, g_ngs2.scratch, &used, 0);
+    pthread_mutex_unlock(&ps4_atrac9_lock);
     if (err != 0 || used <= 0 || (uint32_t)used > left) {
         ++g_ngs2.perf.total.atrac9_errors;
         ++g_ngs2.perf.atrac9_errors;
@@ -508,32 +1142,359 @@ static void PortGains(const Voice& v, const Port& port, uint32_t in, uint32_t ou
 }
 
 struct Send {
-    Voice* dest;
+    float* input;
     uint32_t out;
+    uint32_t source_buffer;
     float g[MaxChannels][MaxChannels];
 };
 
 // The voice's ports that lead to a mixing input; returns how many.
 static uint32_t CollectSends(const Voice& v, Send* sends) {
     uint32_t n = 0;
-    for (const Port& port : v.ports) {
+    for (uint32_t i = 0; i < MaxPorts; ++i) {
+        const Port& port = v.ports[i];
         if (!port.dest || !port.dest->input || port.volume == 0.0f) continue;
         Send& snd = sends[n++];
-        snd.dest = port.dest;
-        snd.out = port.dest->channels;
+        snd.input = port.dest->input + (size_t)port.dest_input * MaxChannels * MaxGrainSamples;
+        snd.out = port.dest->input_channels;
+        snd.source_buffer = v.rack->port_buffer[i];
         PortGains(v, port, v.channels, snd.out, snd.g);
     }
     return n;
 }
 
+static void ProcessCustomGain(CustomGain& gain, uint32_t channels, const float* src, float* dst, uint32_t frames) {
+    for (uint32_t c = 0; c < channels; ++c) {
+        const float* in = src + (size_t)c * MaxGrainSamples;
+        float* out = dst + (size_t)c * MaxGrainSamples;
+        const float target = gain.target[c];
+        const float from = gain.first ? target : gain.current[c];
+        if (from == target) {
+            if (target == 0.0f) std::fill_n(out, frames, 0.0f);
+            else if (target == 1.0f) {
+                if (in != out) std::copy_n(in, frames, out);
+            } else {
+                for (uint32_t f = 0; f < frames; ++f) out[f] = in[f] * target;
+            }
+        } else {
+            const float step = (target - from) / (float)frames;
+            // PS4 advances four gain lanes separately, preserving its rounding across a grain.
+            float levels[4] = {from, from + step, from + step * 2.0f, from + step * 3.0f};
+            const float advance = step * 4.0f;
+            for (uint32_t f = 0; f < frames; f += 4) {
+                for (uint32_t lane = 0; lane < 4; ++lane) {
+                    out[f + lane] = in[f + lane] * levels[lane];
+                    levels[lane] += advance;
+                }
+            }
+        }
+        gain.current[c] = target;
+    }
+    gain.first = false;
+}
+
+static void TraceModulePeak(Voice& v, uint32_t module, const float* buffer, uint32_t frames) {
+    if (!v.sampler.trace_active) return;
+    float& peak = v.sampler.trace_module_peaks[module];
+    for (uint32_t c = 0; c < v.channels; ++c)
+        for (uint32_t f = 0; f < frames; ++f)
+            peak = std::max(peak, std::fabs(buffer[(size_t)c * MaxGrainSamples + f]));
+}
+
+static void ProcessCustomGains(Voice& v, float* buffer, uint32_t frames) {
+    for (uint32_t m = 0; m < v.rack->num_custom_gains; ++m) {
+        ProcessCustomGain(v.custom_gains[m], v.channels, buffer, buffer, frames);
+        TraceModulePeak(v, m, buffer, frames);
+    }
+}
+
+static void ProcessCustomPeakMeter(CustomPeakMeter& meter, uint32_t blocks, uint32_t channels,
+                                   const float* buffer, uint32_t frames) {
+    if (meter.mode == 0) {
+        meter.state.peak = 0.0f;
+        return;
+    }
+    if (meter.reset) {
+        meter.cursor = meter.count = 0;
+        meter.reset = false;
+    }
+    meter.state = {};
+    for (uint32_t c = 0; c < channels; ++c) {
+        const float* input = buffer + (size_t)c * MaxGrainSamples;
+        float value = 0.0f;
+        if (meter.mode == 1) {
+            for (uint32_t f = 0; f < frames; ++f) value = std::max(value, std::fabs(input[f]));
+        } else {
+            for (uint32_t f = 0; f < frames; ++f) value += input[f] * input[f];
+        }
+        float* history = meter.history + (size_t)c * blocks;
+        history[meter.cursor] = value;
+        float aggregate = 0.0f;
+        const uint32_t count = std::min(meter.count + 1, blocks);
+        for (uint32_t i = 0; i < count; ++i) {
+            if (meter.mode == 1) aggregate = std::max(aggregate, history[i]);
+            else aggregate += history[i];
+        }
+        if (meter.mode == 2) aggregate = std::sqrt(aggregate / ((float)count * frames));
+        meter.state.channelPeak[c] = aggregate;
+        meter.state.peak = std::max(meter.state.peak, aggregate);
+    }
+    meter.count = std::min(meter.count + 1, blocks);
+    meter.cursor = (meter.cursor + 1) % blocks;
+}
+
+static void ProcessCustomFilter(CustomFilter& filter, uint32_t channels, const float* src, float* dst,
+                                uint32_t frames) {
+    if (filter.reset) {
+        memset(filter.history, 0, sizeof(filter.history));
+        filter.reset = false;
+    }
+    for (uint32_t c = 0; c < channels; ++c) {
+        const float* in = src + (size_t)c * MaxGrainSamples;
+        float* out = dst + (size_t)c * MaxGrainSamples;
+        float* history = filter.history[c];
+        // PS4's filter mask selects channels to bypass.
+        if (filter.channel_mask & (1u << c)) {
+            if (in != out) std::copy_n(in, frames, out);
+            std::fill_n(history, 4, 0.0f);
+        } else if (filter.type == ORBIS_NGS2_CUSTOM_FILTER_TYPE_BYPASS) {
+            const float last = in[frames - 1], previous = in[frames - 2];
+            if (in != out) std::copy_n(in, frames, out);
+            history[0] = history[2] = last;
+            history[1] = history[3] = previous;
+        } else {
+            for (uint32_t f = 0; f < frames; ++f) {
+                const float x = in[f];
+                const float y = filter.coefficients[0] * x + filter.coefficients[1] * history[0] +
+                                filter.coefficients[2] * history[1] + filter.coefficients[3] * history[2] +
+                                filter.coefficients[4] * history[3];
+                history[1] = history[0];
+                history[0] = x;
+                history[3] = history[2];
+                history[2] = y;
+                out[f] = y;
+            }
+        }
+    }
+}
+
+static void ProcessCustomDistortion(const CustomDistortion& distortion, uint32_t channels, const float* src,
+                                    float* dst, uint32_t frames) {
+    for (uint32_t c = 0; c < channels; ++c) {
+        const float* in = src + (size_t)c * MaxGrainSamples;
+        float* out = dst + (size_t)c * MaxGrainSamples;
+        if (distortion.flags & 1) {
+            if (in != out) std::copy_n(in, frames, out);
+            continue;
+        }
+        for (uint32_t f = 0; f < frames; ++f) {
+            const float x = in[f];
+            float wet = (distortion.a - distortion.b * std::fabs(x)) * x;
+            wet = std::clamp(wet, -distortion.clip, distortion.clip);
+            if (wet > -distortion.gate && wet < distortion.gate) wet = 0.0f;
+            out[f] = x * distortion.dry + wet * distortion.wet;
+        }
+    }
+}
+
+static float MillibelGain(int32_t value) {
+    return std::pow(10.0f, (float)value / 2000.0f);
+}
+
+static void ProcessCustomReverb(CustomReverb& reverb, uint32_t channels, uint32_t sample_rate,
+                                const float* src, float* dst, uint32_t frames) {
+    if (!reverb.active || reverb.ring.empty()) {
+        for (uint32_t c = 0; c < channels; ++c) {
+            const float* input = src + (size_t)c * MaxGrainSamples;
+            float* output = dst + (size_t)c * MaxGrainSamples;
+            if (input != output) std::copy_n(input, frames, output);
+        }
+        return;
+    }
+    if (reverb.reset) {
+        std::fill(reverb.ring.begin(), reverb.ring.end(), 0.0f);
+        for (uint32_t c = 0; c < MaxChannels; ++c) {
+            for (ReverbComb& comb : reverb.combs[c]) {
+                std::fill(comb.buffer.begin(), comb.buffer.end(), 0.0f);
+                comb.cursor = 0;
+                comb.lowpass_in = 0.0f;
+            }
+            for (ReverbAllpass& allpass : reverb.allpasses[c]) {
+                std::fill(allpass.buffer.begin(), allpass.buffer.end(), 0.0f);
+                allpass.cursor = 0;
+            }
+        }
+        reverb.ring_cursor = 0;
+        reverb.reset = false;
+    }
+
+    constexpr float reflection_offsets[6] = {0.006f, 0.013f, 0.021f, 0.032f, 0.047f, 0.071f};
+    constexpr float reflection_levels[6] = {0.55f, -0.46f, 0.38f, -0.31f, 0.24f, -0.18f};
+    const uint32_t ring_frames = (uint32_t)(reverb.ring.size() / MaxChannels);
+    const uint32_t reverb_delay_frames =
+        std::min(ring_frames - 1, (uint32_t)std::lrintf(reverb.params.reverbDelay * sample_rate));
+    const float room_gain = MillibelGain(std::clamp(reverb.params.room, -10000, 0));
+    const float reflection_gain = MillibelGain(std::clamp(reverb.params.reflections, -10000, 0));
+    const float late_gain = MillibelGain(std::clamp(reverb.params.reverb, -10000, 0));
+    const float allpass_gain = 0.25f + 0.002f * std::clamp(reverb.params.diffusion, 0.0f, 100.0f);
+
+    for (uint32_t f = 0; f < frames; ++f) {
+        for (uint32_t c = 0; c < channels; ++c) {
+            const float input = src[(size_t)c * MaxGrainSamples + f];
+            reverb.ring[(size_t)reverb.ring_cursor * MaxChannels + c] = input;
+
+            float early = 0.0f;
+            for (uint32_t tap = 0; tap < 6; ++tap) {
+                const float delay = std::clamp(reverb.params.reflectionsDelay + reflection_offsets[tap],
+                                               0.001f, 0.299f);
+                const uint32_t delay_frames =
+                    std::min(ring_frames - 1, std::max(1u, (uint32_t)std::lrintf(delay * sample_rate)));
+                const uint32_t read_frame = (reverb.ring_cursor + ring_frames - delay_frames) % ring_frames;
+                early += reverb.ring[(size_t)read_frame * MaxChannels + c] * reflection_levels[tap];
+            }
+
+            float late = 0.0f;
+            for (ReverbComb& comb : reverb.combs[c]) {
+                float delayed = comb.buffer[comb.cursor];
+                comb.lowpass_in += comb.lowpass * (delayed - comb.lowpass_in);
+                const uint32_t input_frame = (reverb.ring_cursor + ring_frames - reverb_delay_frames) % ring_frames;
+                const float late_input = reverb.ring[(size_t)input_frame * MaxChannels + c];
+                comb.buffer[comb.cursor] = late_input * room_gain + comb.lowpass_in * comb.feedback;
+                comb.cursor = (comb.cursor + 1) % comb.active_length;
+                late += delayed;
+            }
+            late /= ReverbCombCount;
+            for (ReverbAllpass& allpass : reverb.allpasses[c]) {
+                const float delayed = allpass.buffer[allpass.cursor];
+                const float output = delayed - allpass_gain * late;
+                allpass.buffer[allpass.cursor] = late + allpass_gain * output;
+                allpass.cursor = (allpass.cursor + 1) % (uint32_t)allpass.buffer.size();
+                late = output;
+            }
+            dst[(size_t)c * MaxGrainSamples + f] =
+                reverb.dry * input + reverb.wet * (room_gain * reflection_gain * early + late_gain * late);
+        }
+        reverb.ring_cursor = (reverb.ring_cursor + 1) % ring_frames;
+    }
+}
+
+static int16_t g_envelope_curves[6][257];
+static bool g_envelope_curves_ready;
+
+static void InitEnvelopeCurves() {
+    if (g_envelope_curves_ready) return;
+    constexpr double pi = 3.14159265358979323846;
+    for (uint32_t i = 0; i <= 256; ++i) {
+        const double x = (double)i / 256.0;
+        const double values[] = {std::sin(pi * x / 2.0), 1.0 - std::cos(pi * x / 2.0),
+                                 (std::pow(10.0, x) - 1.0) / 9.0, std::log10(1.0 + 9.0 * x),
+                                 (1.0 - std::cos(pi * x)) / 2.0, std::acos(1.0 - 2.0 * x) / pi};
+        for (uint32_t c = 0; c < 6; ++c) {
+            const double scale = c == 2 || c == 3 || c == 4 ? 32768.0 : 32767.0;
+            g_envelope_curves[c][i] = (int16_t)std::clamp(std::floor(values[c] * scale), 0.0, 32767.0);
+        }
+    }
+    g_envelope_curves_ready = true;
+}
+
+static bool ProcessCustomEnvelope(CustomEnvelope& envelope, uint32_t channels, const float* src, float* dst,
+                                  uint32_t frames) {
+    if (envelope.first) {
+        envelope.first = false;
+        envelope.index = envelope.releasing ? envelope.forward : 0;
+        envelope.elapsed = 0;
+        envelope.start = envelope.height = envelope.forward ? 0.0f : 1.0f;
+    }
+    uint32_t frame = 0;
+    bool finished = false;
+    const uint32_t end = envelope.forward + (envelope.releasing ? envelope.release : 0);
+    while (frame < frames) {
+        if (envelope.index >= end) {
+            finished = envelope.releasing || envelope.height == 0.0f;
+            const float level = finished ? 0.0f : envelope.height;
+            for (uint32_t c = 0; c < channels; ++c) {
+                const float* in = src + (size_t)c * MaxGrainSamples;
+                float* out = dst + (size_t)c * MaxGrainSamples;
+                for (uint32_t f = frame; f < frames; ++f) out[f] = in[f] * level;
+            }
+            if (finished) envelope.height = 0.0f;
+            break;
+        }
+        const OrbisNgs2EnvelopePoint& point = envelope.points[envelope.index];
+        const uint32_t count = envelope.elapsed < point.duration
+                                   ? std::min(frames - frame, point.duration - envelope.elapsed)
+                                   : 0;
+        if (count) {
+            const float delta = point.height - envelope.start;
+            if (point.curve == 0) {
+                const float to = envelope.height + delta * (float)count / (float)point.duration;
+                const float step = (to - envelope.height) / (float)count;
+                for (uint32_t c = 0; c < channels; ++c) {
+                    const float* in = src + (size_t)c * MaxGrainSamples;
+                    float* out = dst + (size_t)c * MaxGrainSamples;
+                    float levels[4] = {envelope.height, envelope.height + step,
+                                       envelope.height + 2.0f * step, envelope.height + 3.0f * step};
+                    for (uint32_t f = 0; f < count; ++f) {
+                        const uint32_t lane = f & 3;
+                        out[frame + f] = in[frame + f] * levels[lane];
+                        levels[lane] += 4.0f * step;
+                    }
+                }
+                envelope.height = to;
+            } else {
+                const uint32_t table = point.curve == 5 ? (delta > 0.0f ? 0 : 1) : point.curve + 1;
+                const float step = 256.0f / (float)point.duration;
+                float position = (float)envelope.elapsed * step;
+                for (uint32_t f = 0; f < count; ++f) {
+                    const uint32_t i = std::min((uint32_t)position, 255u);
+                    const float fraction = position - (float)i;
+                    const float curve = ((1.0f - fraction) * g_envelope_curves[table][i] +
+                                         fraction * g_envelope_curves[table][i + 1]) / 32768.0f;
+                    envelope.height = envelope.start + delta * curve;
+                    for (uint32_t c = 0; c < channels; ++c) {
+                        const float* in = src + (size_t)c * MaxGrainSamples;
+                        float* out = dst + (size_t)c * MaxGrainSamples;
+                        out[frame + f] = in[frame + f] * envelope.height;
+                    }
+                    position += step;
+                }
+            }
+            frame += count;
+            envelope.elapsed += count;
+        }
+        if (envelope.elapsed >= point.duration) {
+            if (point.duration == 0) envelope.height = point.height;
+            envelope.start = point.height;
+            envelope.elapsed = 0;
+            ++envelope.index;
+        }
+    }
+    return finished;
+}
+
 // Renders a playing sampler voice; returns whether it was playing.
-static bool RenderSampler(GuestContext* ctx, Voice& v, uint32_t frames, uint32_t system_rate) {
+static uint32_t ProcessFx2(GuestContext* ctx, System& sys, Voice& voice, uint32_t module_index,
+                           const float* source, float* dest, uint32_t input_channels, uint32_t output_channels,
+                           uint32_t frames, std::unique_lock<std::mutex>& lock);
+
+static bool RenderSampler(GuestContext* ctx, System& sys, Voice& v, uint32_t frames,
+                          std::unique_lock<std::mutex>& lock, uint32_t* render_error) {
     Sampler& s = v.sampler;
     if ((v.state & (StatePlaying | StatePaused)) != StatePlaying) return false;
+    if (v.custom_filters) {
+        for (uint32_t m = 0; m < v.rack->num_custom_gains; ++m)
+            if (v.rack->module_id[m] == ORBIS_NGS2_CUSTOM_MODULE_ID_FILTER && v.custom_filters[m].unsupported)
+                return true;
+    }
     const uint32_t channels = v.channels;
+    const uint32_t system_rate = sys.option.sampleRate;
     const double step = (double)s.pitch * (double)(s.sample_rate ? s.sample_rate : system_rate) / (double)system_rate;
     Send sends[MaxPorts];
     const uint32_t num_sends = CollectSends(v, sends);
+    if (v.custom_sampler_samples) {
+        for (uint32_t c = 0; c < channels; ++c)
+            std::fill_n(v.custom_sampler_samples + (size_t)c * MaxGrainSamples, frames, 0.0f);
+    }
     float peak = 0.0f;
     for (uint32_t f = 0; f < frames; ++f) {
         while (s.fifo_count < 2 && DecodeStep(ctx, v)) {
@@ -547,12 +1508,18 @@ static bool RenderSampler(GuestContext* ctx, Voice& v, uint32_t frames, uint32_t
             x[c] = a[c] + (b[c] - a[c]) * t;
             peak = std::max(peak, std::fabs(x[c]));
         }
-        for (uint32_t k = 0; k < num_sends; ++k) {
-            const Send& snd = sends[k];
-            for (uint32_t o = 0; o < snd.out; ++o) {
-                float acc = 0.0f;
-                for (uint32_t c = 0; c < channels; ++c) acc += x[c] * snd.g[c][o];
-                snd.dest->input[(size_t)o * MaxGrainSamples + f] += acc;
+        if (v.custom_sampler_samples) {
+            for (uint32_t c = 0; c < channels; ++c)
+                v.custom_sampler_samples[(size_t)c * MaxGrainSamples + f] = x[c];
+        } else {
+            for (uint32_t k = 0; k < num_sends; ++k) {
+                const Send& snd = sends[k];
+                for (uint32_t o = 0; o < snd.out; ++o) {
+                    float acc = 0.0f;
+                    for (uint32_t c = 0; c < channels; ++c) acc += x[c] * snd.g[c][o];
+                    if (s.trace_active) s.trace_send_peak = std::max(s.trace_send_peak, std::fabs(acc));
+                    snd.input[(size_t)o * MaxGrainSamples + f] += acc;
+                }
             }
         }
         s.phase += step;
@@ -563,12 +1530,104 @@ static bool RenderSampler(GuestContext* ctx, Voice& v, uint32_t frames, uint32_t
             ++s.decoded_samples;
         }
     }
+    if (v.custom_sampler_samples) {
+        uint32_t written = 1;
+        bool has_fx2 = false;
+        for (uint32_t m = 0; m < v.rack->num_custom_gains; ++m)
+            has_fx2 |= v.rack->module_id[m] == ORBIS_NGS2_CUSTOM_MODULE_ID_USER_FX2;
+        if (v.rack->num_custom_buffers == 1 && !v.custom_meters && !v.custom_filters &&
+            !v.custom_distortions && !v.custom_envelopes && !has_fx2) {
+            ProcessCustomGains(v, v.custom_sampler_samples, frames);
+        } else {
+            for (uint32_t m = 0; m < v.rack->num_custom_gains; ++m) {
+                CustomGain& gain = v.custom_gains[m];
+                const uint32_t source = v.rack->gain_source[m];
+                const uint32_t dest = v.rack->gain_dest[m];
+                float* in = v.custom_sampler_samples + (size_t)source * MaxChannels * MaxGrainSamples;
+                float* out = v.custom_sampler_samples + (size_t)dest * MaxChannels * MaxGrainSamples;
+                const bool fx2_active = v.rack->module_id[m] == ORBIS_NGS2_CUSTOM_MODULE_ID_USER_FX2 &&
+                                        v.rack->fx2_modules[m].voices[v.voice_index].active;
+                if (gain.configured || fx2_active) {
+                    if (!(written & (1u << source))) {
+                        for (uint32_t c = 0; c < channels; ++c)
+                            std::fill_n(in + (size_t)c * MaxGrainSamples, frames, 0.0f);
+                    }
+                    if (v.rack->module_id[m] == ORBIS_NGS2_CUSTOM_MODULE_ID_PEAK_METER) {
+                        if (!v.custom_meters) {
+                            NGS2_WARN(4, "custom sampler voice 0x%llx: peak meter state is missing\n",
+                                      (unsigned long long)v.handle);
+                            return true;
+                        }
+                        ProcessCustomPeakMeter(v.custom_meters[m], v.rack->meter_blocks[m], channels, in, frames);
+                    } else if (v.rack->module_id[m] == ORBIS_NGS2_CUSTOM_MODULE_ID_FILTER) {
+                        if (!v.custom_filters) {
+                            NGS2_WARN(4, "custom sampler voice 0x%llx: filter state is missing\n",
+                                      (unsigned long long)v.handle);
+                            return true;
+                        }
+                        ProcessCustomFilter(v.custom_filters[m], channels, in, out, frames);
+                    } else if (v.rack->module_id[m] == ORBIS_NGS2_CUSTOM_MODULE_ID_DISTORTION) {
+                        if (!v.custom_distortions) {
+                            NGS2_WARN(4, "custom sampler voice 0x%llx: distortion state is missing\n",
+                                      (unsigned long long)v.handle);
+                            return true;
+                        }
+                        ProcessCustomDistortion(v.custom_distortions[m], channels, in, out, frames);
+                    } else if (v.rack->module_id[m] == ORBIS_NGS2_CUSTOM_MODULE_ID_ENVELOPE) {
+                        if (!v.custom_envelopes) {
+                            NGS2_WARN(4, "custom sampler voice 0x%llx: envelope state is missing\n",
+                                      (unsigned long long)v.handle);
+                            return true;
+                        }
+                        v.envelope_finished |= ProcessCustomEnvelope(v.custom_envelopes[m], channels, in, out, frames);
+                    } else if (v.rack->module_id[m] == ORBIS_NGS2_CUSTOM_MODULE_ID_USER_FX2) {
+                        const uint32_t error = ProcessFx2(ctx, sys, v, m, in, out, channels, channels, frames, lock);
+                        if (error) {
+                            *render_error = error;
+                            return true;
+                        }
+                    } else {
+                        ProcessCustomGain(gain, channels, in, out, frames);
+                    }
+                    TraceModulePeak(v, m, out, frames);
+                    written |= 1u << dest;
+                } else if (dest != source && (written & (1u << source))) {
+                    // The PS4 bypass copies the source but does not mark the destination as written.
+                    for (uint32_t c = 0; c < channels; ++c)
+                        std::copy_n(in + (size_t)c * MaxGrainSamples, frames, out + (size_t)c * MaxGrainSamples);
+                    TraceModulePeak(v, m, out, frames);
+                } else if (written & (1u << source)) {
+                    TraceModulePeak(v, m, in, frames);
+                }
+            }
+        }
+        for (uint32_t k = 0; k < num_sends; ++k) {
+            const Send& snd = sends[k];
+            if (!(written & (1u << snd.source_buffer))) continue;
+            const float* samples = v.custom_sampler_samples +
+                                   (size_t)snd.source_buffer * MaxChannels * MaxGrainSamples;
+            for (uint32_t o = 0; o < snd.out; ++o) {
+                float* dst = snd.input + (size_t)o * MaxGrainSamples;
+                for (uint32_t f = 0; f < frames; ++f) {
+                    float acc = 0.0f;
+                    for (uint32_t c = 0; c < channels; ++c)
+                        acc += samples[(size_t)c * MaxGrainSamples + f] * snd.g[c][o];
+                    if (s.trace_active) s.trace_send_peak = std::max(s.trace_send_peak, std::fabs(acc));
+                    dst[f] += acc;
+                }
+            }
+        }
+    }
     s.peak = peak;
-    if (s.fifo_count == 0 && s.count == 0) {
+    if (s.trace_active) s.trace_source_peak = std::max(s.trace_source_peak, peak);
+    if (v.envelope_finished) {
+        EndVoice(v);
+    } else if (s.fifo_count == 0 && s.count == 0) {
         if (s.ended) {
             EndVoice(v);
         } else if (!(v.state & StateEmpty)) { // a stream ran dry: its next data comes late
             v.state |= StateEmpty;
+            TraceSampler(v, "empty");
             ++g_ngs2.perf.total.voice_underruns;
             ++g_ngs2.perf.voice_underruns;
         }
@@ -578,21 +1637,63 @@ static bool RenderSampler(GuestContext* ctx, Voice& v, uint32_t frames, uint32_t
 
 // ---- Mixer voices ----
 
-static void SendMixer(Voice& v, uint32_t frames) {
+static uint32_t SendMixer(GuestContext* ctx, System& sys, Voice& v, uint32_t frames,
+                          std::unique_lock<std::mutex>& lock) {
+    if (v.rack->rack_id == ORBIS_NGS2_RACK_ID_CUSTOM_SUBMIXER &&
+        (!v.custom_mixer_ready || (v.state & (StatePlaying | StatePaused)) != StatePlaying)) return 0;
+    if (v.rack->has_custom_filters && !v.custom_filters) {
+        NGS2_WARN(4, "custom submixer voice 0x%llx: filter state is missing\n", (unsigned long long)v.handle);
+        return 0;
+    }
+    if (v.custom_filters) {
+        for (uint32_t m = 0; m < v.rack->num_custom_gains; ++m)
+            if (v.rack->module_id[m] == ORBIS_NGS2_CUSTOM_MODULE_ID_FILTER && v.custom_filters[m].unsupported)
+                return 0;
+    }
+    for (uint32_t m = 0; m < v.rack->num_custom_gains; ++m) {
+        const float* src = v.input + (size_t)v.rack->gain_source[m] * MaxChannels * MaxGrainSamples;
+        float* dst = v.input + (size_t)v.rack->gain_dest[m] * MaxChannels * MaxGrainSamples;
+        const uint8_t module_id = v.rack->module_id[m];
+        if (module_id == ORBIS_NGS2_CUSTOM_MODULE_ID_FILTER) {
+            if (v.custom_gains[m].configured) {
+                ProcessCustomFilter(v.custom_filters[m], v.channels, src, dst, frames);
+            } else if (src != dst) {
+                for (uint32_t c = 0; c < v.channels; ++c)
+                    std::copy_n(src + (size_t)c * MaxGrainSamples, frames, dst + (size_t)c * MaxGrainSamples);
+            }
+        } else if (module_id == ORBIS_NGS2_CUSTOM_MODULE_ID_REVERB) {
+            ProcessCustomReverb(v.custom_reverbs[m], v.channels, sys.option.sampleRate, src, dst, frames);
+        } else if (module_id == ORBIS_NGS2_CUSTOM_MODULE_ID_USER_FX2) {
+            const Fx2VoiceRuntime& fx = v.rack->fx2_modules[m].voices[v.voice_index];
+            if (fx.active) {
+                if (const uint32_t error = ProcessFx2(ctx, sys, v, m, src, dst,
+                                                      v.input_channels, v.channels, frames, lock)) {
+                    return error;
+                }
+            } else if (src != dst) {
+                for (uint32_t c = 0; c < v.channels; ++c)
+                    std::copy_n(src + (size_t)c * MaxGrainSamples, frames, dst + (size_t)c * MaxGrainSamples);
+            }
+        } else {
+            ProcessCustomGain(v.custom_gains[m], v.channels, src, dst, frames);
+        }
+    }
     Send sends[MaxPorts];
     const uint32_t num_sends = CollectSends(v, sends);
     for (uint32_t k = 0; k < num_sends; ++k) {
         const Send& snd = sends[k];
         for (uint32_t o = 0; o < snd.out; ++o) {
-            float* dst = snd.dest->input + (size_t)o * MaxGrainSamples;
+            float* dst = snd.input + (size_t)o * MaxGrainSamples;
             for (uint32_t c = 0; c < v.channels; ++c) {
                 const float g = snd.g[c][o];
                 if (g == 0.0f) continue;
-                const float* src = v.input + (size_t)c * MaxGrainSamples;
+                const float* src = v.input + (size_t)snd.source_buffer * MaxChannels * MaxGrainSamples +
+                                   (size_t)c * MaxGrainSamples;
                 for (uint32_t f = 0; f < frames; ++f) dst[f] += src[f] * g;
             }
         }
     }
+    return 0;
 }
 
 // The mastering voice's inputs through its gain and limiter, added to its render buffer.
@@ -671,14 +1772,16 @@ static uint32_t PrepareRenderBuffers(GuestContext* ctx, const OrbisNgs2RenderBuf
     return 0;
 }
 
-static void Render(GuestContext* ctx, System& sys, const OrbisNgs2RenderBufferInfo* bufs, uint32_t num_bufs) {
+static uint32_t Render(GuestContext* ctx, System& sys, const OrbisNgs2RenderBufferInfo* bufs, uint32_t num_bufs,
+                       std::unique_lock<std::mutex>& lock) {
     const uint32_t frames = sys.option.numGrainSamples;
-    const uint32_t rate = sys.option.sampleRate;
     for (Rack* r : sys.racks) {
         if (r->kind == RackKind::Sampler || r->kind == RackKind::Unknown) continue;
         for (Voice& v : r->voices) {
             // Sends and the mastering write only touch the voice's channels.
-            for (uint32_t c = 0; c < v.channels; ++c) memset(v.input + (size_t)c * MaxGrainSamples, 0, frames * sizeof(float));
+            for (uint32_t b = 0; b < r->num_custom_buffers; ++b)
+                for (uint32_t c = 0; c < v.channels; ++c)
+                    memset(v.input + ((size_t)b * MaxChannels + c) * MaxGrainSamples, 0, frames * sizeof(float));
             v.pending = 0;
         }
     }
@@ -693,7 +1796,11 @@ static void Render(GuestContext* ctx, System& sys, const OrbisNgs2RenderBufferIn
     uint32_t playing = 0;
     for (Rack* r : sys.racks) {
         if (r->kind != RackKind::Sampler) continue;
-        for (Voice& v : r->voices) playing += RenderSampler(ctx, v, frames, rate) ? 1 : 0;
+        for (Voice& v : r->voices) {
+            uint32_t render_error = 0;
+            playing += RenderSampler(ctx, sys, v, frames, lock, &render_error) ? 1 : 0;
+            if (render_error) return render_error;
+        }
     }
     g_ngs2.perf.playing_max = std::max(g_ngs2.perf.playing_max, playing);
     // Submixers send once everything feeding them is in.
@@ -711,7 +1818,7 @@ static void Render(GuestContext* ctx, System& sys, const OrbisNgs2RenderBufferIn
                 }
                 v.pending = -1;
                 progress = true;
-                SendMixer(v, frames);
+                if (const uint32_t error = SendMixer(ctx, sys, v, frames, lock)) return error;
                 for (const Port& port : v.ports) {
                     if (port.dest && port.dest->rack->kind == RackKind::Submixer) --port.dest->pending;
                 }
@@ -725,6 +1832,7 @@ static void Render(GuestContext* ctx, System& sys, const OrbisNgs2RenderBufferIn
         if (r->kind != RackKind::Mastering) continue;
         for (Voice& v : r->voices) WriteMastering(ctx, v, bufs, num_bufs, frames);
     }
+    return 0;
 }
 
 // ---- Voice control ----
@@ -751,6 +1859,300 @@ static void WarnUnknownParam(const Voice& v, uint32_t id) {
     fprintf(stderr, "[ngs2] rack 0x%x voice param 0x%x is not modelled; ignored\n", v.rack->rack_id, id);
 }
 
+static uint32_t ApplyCustomGainParam(Voice& v, const uint8_t* p, uint32_t id, uint16_t size) {
+    const uint32_t index = id & 0x1f;
+    if ((id & 0xe0) != 0 || index >= v.rack->num_custom_gains ||
+        v.rack->module_id[index] != ORBIS_NGS2_CUSTOM_MODULE_ID_GAIN) {
+        NGS2_WARN(16, "custom voice 0x%llx: invalid gain parameter 0x%x\n",
+                  (unsigned long long)v.handle, id);
+        return ORBIS_NGS2_ERROR_INVALID_VOICE_CONTROL_ID;
+    }
+    if (size != sizeof(OrbisNgs2CustomVoiceGainParam)) {
+        NGS2_WARN(16, "custom voice 0x%llx: gain parameter size %u, expected %zu\n",
+                  (unsigned long long)v.handle, size, sizeof(OrbisNgs2CustomVoiceGainParam));
+        return ORBIS_NGS2_ERROR_INVALID_VOICE_CONTROL_SIZE;
+    }
+    OrbisNgs2CustomVoiceGainParam param;
+    memcpy(&param, p, sizeof(param));
+    for (uint32_t c = 0; c < MaxChannels; ++c)
+        v.custom_gains[index].target[c] = std::clamp(param.levels[c], -32.0f, 32.0f);
+    v.custom_gains[index].configured = true;
+    return 0;
+}
+
+static uint32_t ApplyCustomPeakMeterParam(Voice& v, uint8_t* p, uint32_t id, uint16_t size) {
+    const uint32_t index = id & 0x1f;
+    if ((id & 0xe0) != 0 || index >= v.rack->num_custom_gains ||
+        v.rack->module_id[index] != ORBIS_NGS2_CUSTOM_MODULE_ID_PEAK_METER) {
+        NGS2_WARN(16, "custom voice 0x%llx: invalid peak meter parameter 0x%x\n",
+                  (unsigned long long)v.handle, id);
+        return ORBIS_NGS2_ERROR_INVALID_VOICE_CONTROL_ID;
+    }
+    if (size != sizeof(OrbisNgs2CustomVoicePeakMeterParam)) {
+        NGS2_WARN(16, "custom voice 0x%llx: peak meter parameter size %u, expected %zu\n",
+                  (unsigned long long)v.handle, size, sizeof(OrbisNgs2CustomVoicePeakMeterParam));
+        return ORBIS_NGS2_ERROR_INVALID_VOICE_CONTROL_SIZE;
+    }
+    OrbisNgs2CustomVoicePeakMeterParam param;
+    memcpy(&param, p, sizeof(param));
+    CustomPeakMeter& meter = v.custom_meters[index];
+    if (id & 0x8000) {
+        param.enableFlag = meter.mode;
+        param.reserved = 0;
+        memcpy(p, &param, sizeof(param));
+    } else {
+        if (param.enableFlag > 2) {
+            NGS2_WARN(16, "custom voice 0x%llx: invalid peak meter mode %u\n",
+                      (unsigned long long)v.handle, param.enableFlag);
+            return ORBIS_NGS2_ERROR_INVALID_PEAKMETER_FLAG;
+        }
+        meter.mode = param.enableFlag;
+        v.custom_gains[index].configured = true;
+    }
+    return 0;
+}
+
+static uint32_t ApplyCustomEnvelopeParam(GuestContext* ctx, Voice& v, uint8_t* p, uint32_t id, uint16_t size) {
+    const uint32_t index = id & 0x1f;
+    if ((id & 0xe0) != 0 || index >= v.rack->num_custom_gains ||
+        v.rack->module_id[index] != ORBIS_NGS2_CUSTOM_MODULE_ID_ENVELOPE) {
+        NGS2_WARN(16, "custom voice 0x%llx: invalid envelope parameter 0x%x\n",
+                  (unsigned long long)v.handle, id);
+        return ORBIS_NGS2_ERROR_INVALID_VOICE_CONTROL_ID;
+    }
+    if (size != sizeof(OrbisNgs2CustomVoiceEnvelopeParam)) {
+        NGS2_WARN(16, "custom voice 0x%llx: envelope parameter size %u, expected %zu\n",
+                  (unsigned long long)v.handle, size, sizeof(OrbisNgs2CustomVoiceEnvelopeParam));
+        return ORBIS_NGS2_ERROR_INVALID_VOICE_CONTROL_SIZE;
+    }
+    OrbisNgs2CustomVoiceEnvelopeParam param;
+    memcpy(&param, p, sizeof(param));
+    CustomEnvelope& envelope = v.custom_envelopes[index];
+    if (id & 0x8000) {
+        const uint32_t count = envelope.forward + envelope.release;
+        if (param.points && count) {
+            uint8_t* dst = GuestRange(ctx, param.points, (uint64_t)count * sizeof(OrbisNgs2EnvelopePoint));
+            if (!dst) {
+                NGS2_WARN(16, "custom voice 0x%llx: invalid envelope query point address\n",
+                          (unsigned long long)v.handle);
+                return ORBIS_NGS2_ERROR_INVALID_ENVELOPE_POINT_ADDRESS;
+            }
+            memcpy(dst, envelope.points, (size_t)count * sizeof(OrbisNgs2EnvelopePoint));
+        }
+        param.numForwardPoints = envelope.forward;
+        param.numReleasePoints = envelope.release;
+        memcpy(p, &param, sizeof(param));
+        return 0;
+    }
+    const uint64_t count = (uint64_t)param.numForwardPoints + param.numReleasePoints;
+    if (count > v.rack->envelope_max_points[index]) {
+        NGS2_WARN(16, "custom voice 0x%llx: too many envelope points (%llu)\n",
+                  (unsigned long long)v.handle, (unsigned long long)count);
+        return ORBIS_NGS2_ERROR_INVALID_NUM_ENVELOPE_POINTS;
+    }
+    const uint8_t* data = count ? GuestRange(ctx, param.points, count * sizeof(OrbisNgs2EnvelopePoint)) : nullptr;
+    if (count && !data) {
+        NGS2_WARN(16, "custom voice 0x%llx: invalid envelope point address\n", (unsigned long long)v.handle);
+        return ORBIS_NGS2_ERROR_INVALID_ENVELOPE_POINT_ADDRESS;
+    }
+    OrbisNgs2EnvelopePoint points[MaxEnvelopePoints];
+    if (count) memcpy(points, data, (size_t)count * sizeof(points[0]));
+    for (uint32_t i = 0; i < count; ++i) {
+        if (points[i].curve > 5 || !std::isfinite(points[i].height)) {
+            NGS2_WARN(16, "custom voice 0x%llx: invalid envelope point %u\n", (unsigned long long)v.handle, i);
+            return ORBIS_NGS2_ERROR_INVALID_ENVELOPE_CURVE;
+        }
+        points[i].height = std::clamp(points[i].height, 0.0f, 1.0f);
+    }
+    if (count) std::copy_n(points, (size_t)count, envelope.points);
+    envelope.forward = param.numForwardPoints;
+    envelope.release = param.numReleasePoints;
+    v.custom_gains[index].configured = true;
+    if (SamplerTraceEnabled()) {
+        fprintf(stderr, "[ngs2-trace] voice 0x%llx envelope %u: forward=%u release=%u\n",
+                (unsigned long long)v.handle, index, envelope.forward, envelope.release);
+        for (uint32_t i = 0; i < count; ++i)
+            fprintf(stderr, "[ngs2-trace]   point %u curve=%u duration=%u height=%.7g\n",
+                    i, points[i].curve, points[i].duration, (double)points[i].height);
+    }
+    return 0;
+}
+
+static uint32_t ApplyCustomDistortionParam(Voice& v, uint8_t* p, uint32_t id, uint16_t size) {
+    const uint32_t index = id & 0x1f;
+    if ((id & 0xe0) != 0 || index >= v.rack->num_custom_gains ||
+        v.rack->module_id[index] != ORBIS_NGS2_CUSTOM_MODULE_ID_DISTORTION) {
+        NGS2_WARN(16, "custom voice 0x%llx: invalid distortion parameter 0x%x\n",
+                  (unsigned long long)v.handle, id);
+        return ORBIS_NGS2_ERROR_INVALID_VOICE_CONTROL_ID;
+    }
+    if (size != sizeof(OrbisNgs2CustomVoiceDistortionParam)) {
+        NGS2_WARN(16, "custom voice 0x%llx: distortion parameter size %u, expected %zu\n",
+                  (unsigned long long)v.handle, size, sizeof(OrbisNgs2CustomVoiceDistortionParam));
+        return ORBIS_NGS2_ERROR_INVALID_VOICE_CONTROL_SIZE;
+    }
+    OrbisNgs2CustomVoiceDistortionParam param;
+    memcpy(&param, p, sizeof(param));
+    CustomDistortion& distortion = v.custom_distortions[index];
+    if (id & 0x8000) {
+        param.flags = distortion.flags;
+        param.a = distortion.a;
+        param.b = distortion.b;
+        param.clip = distortion.clip;
+        param.gate = distortion.gate;
+        param.wetLevel = distortion.wet;
+        param.dryLevel = distortion.dry;
+        memcpy(p, &param, sizeof(param));
+    } else {
+        distortion.flags = param.flags & 1;
+        distortion.a = std::clamp(param.a, 0.0f, 10.0f);
+        distortion.b = std::clamp(param.b, 0.0f, 10.0f);
+        distortion.clip = std::clamp(param.clip, 0.0f, 1.0f);
+        distortion.gate = std::clamp(param.gate, 0.0f, 1.0f);
+        distortion.wet = std::clamp(param.wetLevel, 0.0f, 32.0f);
+        distortion.dry = std::clamp(param.dryLevel, 0.0f, 32.0f);
+        v.custom_gains[index].configured = true;
+    }
+    return 0;
+}
+
+static uint32_t ApplyCustomFilterParam(Voice& v, uint8_t* p, uint32_t id, uint16_t size) {
+    const uint32_t index = id & 0x1f;
+    if ((id & 0xe0) != 0 || index >= v.rack->num_custom_gains ||
+        v.rack->module_id[index] != ORBIS_NGS2_CUSTOM_MODULE_ID_FILTER) {
+        NGS2_WARN(16, "custom voice 0x%llx: invalid filter parameter 0x%x\n",
+                  (unsigned long long)v.handle, id);
+        return ORBIS_NGS2_ERROR_INVALID_VOICE_CONTROL_ID;
+    }
+    if (size != sizeof(OrbisNgs2CustomVoiceFilterParam)) {
+        NGS2_WARN(16, "custom voice 0x%llx: filter parameter size %u, expected %zu\n",
+                  (unsigned long long)v.handle, size, sizeof(OrbisNgs2CustomVoiceFilterParam));
+        return ORBIS_NGS2_ERROR_INVALID_VOICE_CONTROL_SIZE;
+    }
+    OrbisNgs2CustomVoiceFilterParam param;
+    memcpy(&param, p, sizeof(param));
+    CustomFilter& filter = v.custom_filters[index];
+    if (id & 0x8000) {
+        param.type = filter.type;
+        param.channelMask = filter.channel_mask;
+        std::copy_n(filter.params, 5, param.coefficients);
+        param.reserved = 0;
+        memcpy(p, &param, sizeof(param));
+    } else {
+        const uint32_t type = param.type & 0xff;
+        if (type > ORBIS_NGS2_CUSTOM_FILTER_TYPE_HIGHPASS_FIRST_ORDER &&
+            type != ORBIS_NGS2_CUSTOM_FILTER_TYPE_DIRECT) {
+            filter.unsupported = true;
+            NGS2_WARN(16, "custom voice 0x%llx: filter type 0x%x is not modelled; voice is silent\n",
+                      (unsigned long long)v.handle, type);
+            return ORBIS_NGS2_ERROR_FAIL;
+        }
+        const bool frequency_filter = type >= ORBIS_NGS2_CUSTOM_FILTER_TYPE_LOWPASS &&
+                                      type <= ORBIS_NGS2_CUSTOM_FILTER_TYPE_HIGHPASS_FIRST_ORDER;
+        if (frequency_filter &&
+            (!std::isfinite(param.coefficients[0]) ||
+             (type <= ORBIS_NGS2_CUSTOM_FILTER_TYPE_PEAK && !std::isfinite(param.coefficients[1])) ||
+             (type >= ORBIS_NGS2_CUSTOM_FILTER_TYPE_LOW_SHELF &&
+              type <= ORBIS_NGS2_CUSTOM_FILTER_TYPE_PEAK && !std::isfinite(param.coefficients[2])))) {
+            filter.unsupported = true;
+            NGS2_WARN(16, "custom voice 0x%llx: non-finite filter frequency or Q; voice is silent\n",
+                      (unsigned long long)v.handle);
+            return ORBIS_NGS2_ERROR_FAIL;
+        }
+        filter.type = type;
+        filter.channel_mask = param.channelMask & 0xff;
+        std::copy_n(param.coefficients, 5, filter.params);
+        if (frequency_filter) {
+            const float frequency = std::clamp(param.coefficients[0] / (float)v.rack->sample_rate, 0.001f, 0.499f);
+            const float angle = frequency * 6.2831854820251465f;
+            const float sine = std::sin(angle);
+            const float cosine = std::cos(angle);
+            if (type >= ORBIS_NGS2_CUSTOM_FILTER_TYPE_LOWPASS_FIRST_ORDER) {
+                const float denominator = 1.0f + cosine + sine;
+                const float numerator = type == ORBIS_NGS2_CUSTOM_FILTER_TYPE_LOWPASS_FIRST_ORDER
+                                            ? sine : 1.0f + cosine;
+                const float gain = numerator / denominator;
+                filter.coefficients[0] = gain;
+                filter.coefficients[1] = type == ORBIS_NGS2_CUSTOM_FILTER_TYPE_LOWPASS_FIRST_ORDER ? gain : -gain;
+                filter.coefficients[2] = 0.0f;
+                filter.coefficients[3] = (1.0f + cosine - sine) / denominator;
+                filter.coefficients[4] = 0.0f;
+                filter.unsupported = false;
+                v.custom_gains[index].configured = true;
+                return 0;
+            }
+            const float q = std::clamp(param.coefficients[1], 0.0001f, 32.0f);
+            const float alpha = sine / (2.0f * q);
+            float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f;
+            float a0 = 1.0f + alpha, a1 = -2.0f * cosine, a2 = 1.0f - alpha;
+            switch (type) {
+            case ORBIS_NGS2_CUSTOM_FILTER_TYPE_LOWPASS:
+                b1 = 1.0f - cosine;
+                b0 = b2 = b1 * 0.5f;
+                break;
+            case ORBIS_NGS2_CUSTOM_FILTER_TYPE_HIGHPASS:
+                b1 = -(1.0f + cosine);
+                b0 = b2 = -b1 * 0.5f;
+                break;
+            case ORBIS_NGS2_CUSTOM_FILTER_TYPE_BANDPASS:
+                b0 = sine * 0.5f;
+                b2 = -b0;
+                break;
+            case ORBIS_NGS2_CUSTOM_FILTER_TYPE_BANDPASS_PEAK:
+                b0 = alpha;
+                b2 = -b0;
+                break;
+            case ORBIS_NGS2_CUSTOM_FILTER_TYPE_NOTCH:
+                b0 = b2 = 1.0f;
+                b1 = -2.0f * cosine;
+                break;
+            case ORBIS_NGS2_CUSTOM_FILTER_TYPE_LOW_SHELF:
+            case ORBIS_NGS2_CUSTOM_FILTER_TYPE_HIGH_SHELF: {
+                const float amplitude = std::sqrt(std::max(param.coefficients[2], 0.0001f));
+                const float width = std::sqrt(amplitude) * sine / q;
+                const float plus = amplitude + 1.0f, minus = amplitude - 1.0f;
+                if (type == ORBIS_NGS2_CUSTOM_FILTER_TYPE_LOW_SHELF) {
+                    b0 = amplitude * (plus - minus * cosine + width);
+                    b1 = 2.0f * amplitude * (minus - plus * cosine);
+                    b2 = amplitude * (plus - minus * cosine - width);
+                    a0 = plus + minus * cosine + width;
+                    a1 = -2.0f * (minus + plus * cosine);
+                    a2 = plus + minus * cosine - width;
+                } else {
+                    b0 = amplitude * (plus + minus * cosine + width);
+                    b1 = -2.0f * amplitude * (minus + plus * cosine);
+                    b2 = amplitude * (plus + minus * cosine - width);
+                    a0 = plus - minus * cosine + width;
+                    a1 = 2.0f * (minus - plus * cosine);
+                    a2 = plus - minus * cosine - width;
+                }
+                break;
+            }
+            case ORBIS_NGS2_CUSTOM_FILTER_TYPE_PEAK: {
+                const float amplitude = std::sqrt(std::max(param.coefficients[2], 0.0001f));
+                b0 = 1.0f + alpha * amplitude;
+                b1 = -2.0f * cosine;
+                b2 = 1.0f - alpha * amplitude;
+                a0 = 1.0f + alpha / amplitude;
+                a2 = 1.0f - alpha / amplitude;
+                break;
+            }
+            }
+            const float scale = 1.0f / a0;
+            filter.coefficients[0] = b0 * scale;
+            filter.coefficients[1] = b1 * scale;
+            filter.coefficients[2] = b2 * scale;
+            filter.coefficients[3] = -a1 * scale;
+            filter.coefficients[4] = -a2 * scale;
+        } else {
+            std::copy_n(param.coefficients, 5, filter.coefficients);
+        }
+        filter.unsupported = false;
+        v.custom_gains[index].configured = true;
+    }
+    return 0;
+}
+
 // The voice a patch leads to: a voice handle, or a rack handle for its first voice.
 static Voice* PatchDestination(OrbisNgs2Handle h) {
     auto vit = g_ngs2.voices.find(h);
@@ -760,10 +2162,139 @@ static Voice* PatchDestination(OrbisNgs2Handle h) {
     return nullptr;
 }
 
+static uint32_t ApplyCustomReverbParam(Voice& v, uint8_t* p, uint32_t id, uint16_t size) {
+    const uint32_t index = id & 0x1f;
+    if ((id & 0xe0) != 0 || index >= v.rack->num_custom_gains ||
+        v.rack->module_id[index] != ORBIS_NGS2_CUSTOM_MODULE_ID_REVERB) {
+        return ORBIS_NGS2_ERROR_INVALID_VOICE_CONTROL_ID;
+    }
+    if (size != sizeof(OrbisNgs2CustomVoiceReverbParam)) {
+        return ORBIS_NGS2_ERROR_INVALID_VOICE_CONTROL_SIZE;
+    }
+    OrbisNgs2CustomVoiceReverbParam param{};
+    memcpy(&param, p, sizeof(param));
+    CustomReverb& reverb = v.custom_reverbs[index];
+    if (id & 0x8000) {
+        param.reverb = reverb.params;
+        memcpy(p, &param, sizeof(param));
+        return 0;
+    }
+    if (!std::isfinite(param.reverb.wet) || !std::isfinite(param.reverb.dry) ||
+        !std::isfinite(param.reverb.decayTime) || !std::isfinite(param.reverb.decayHfRatio) ||
+        !std::isfinite(param.reverb.reflectionsDelay) || !std::isfinite(param.reverb.reverbDelay) ||
+        !std::isfinite(param.reverb.diffusion) || !std::isfinite(param.reverb.density) ||
+        !std::isfinite(param.reverb.hfReference)) {
+        return ORBIS_NGS2_ERROR_INVALID_VOICE_CONTROL_SIZE;
+    }
+    if (param.reverb.decayTime <= 0.0f || param.reverb.decayHfRatio <= 0.0f) {
+        return ORBIS_NGS2_ERROR_INVALID_VOICE_CONTROL_SIZE;
+    }
+    reverb.params = param.reverb;
+    reverb.params.room = std::clamp(reverb.params.room, -10000, 0);
+    reverb.params.roomHf = std::clamp(reverb.params.roomHf, -10000, 0);
+    reverb.params.reflections = std::clamp(reverb.params.reflections, -10000, 1000);
+    reverb.params.reverb = std::clamp(reverb.params.reverb, -10000, 2000);
+    reverb.wet = std::clamp(param.reverb.wet, 0.0f, 1.0f);
+    reverb.dry = std::clamp(param.reverb.dry, 0.0f, 1.0f);
+    reverb.params.wet = reverb.wet;
+    reverb.params.dry = reverb.dry;
+    reverb.params.decayTime = std::clamp(param.reverb.decayTime, 0.1f, 20.0f);
+    reverb.params.decayHfRatio = std::clamp(param.reverb.decayHfRatio, 0.1f, 2.0f);
+    reverb.params.reflectionsDelay = std::clamp(param.reverb.reflectionsDelay, 0.0f, 0.3f);
+    reverb.params.reverbDelay = std::clamp(param.reverb.reverbDelay, 0.0f, 0.1f);
+    reverb.params.diffusion = std::clamp(param.reverb.diffusion, 0.0f, 100.0f);
+    reverb.params.density = std::clamp(param.reverb.density, 0.0f, 100.0f);
+    reverb.params.hfReference = std::clamp(param.reverb.hfReference, 20.0f, 20000.0f);
+    const float room_hf_gain = MillibelGain(reverb.params.roomHf);
+    const float cutoff = std::clamp(reverb.params.hfReference * reverb.params.decayHfRatio * room_hf_gain,
+                                    20.0f, 0.49f * (float)v.rack->sample_rate);
+    const float lowpass = 1.0f - std::exp(-6.28318530718f * cutoff / (float)v.rack->sample_rate);
+    constexpr float comb_delays[ReverbCombCount] = {0.0297f, 0.0371f, 0.0411f, 0.0437f,
+                                                    0.0473f, 0.0531f, 0.0599f, 0.0677f};
+    const float density = 0.5f + reverb.params.density / 100.0f;
+    for (auto& channel_combs : reverb.combs) {
+        for (uint32_t i = 0; i < ReverbCombCount; ++i) {
+            ReverbComb& comb = channel_combs[i];
+            const uint32_t base_length = std::max(1u, (uint32_t)std::lrintf(comb_delays[i] * v.rack->sample_rate));
+            comb.active_length = std::min((uint32_t)comb.buffer.size(),
+                                          std::max(1u, (uint32_t)std::lrintf(base_length * density)));
+            comb.cursor %= comb.active_length;
+            const float delay = (float)comb.active_length / (float)v.rack->sample_rate;
+            comb.feedback = std::pow(10.0f, -3.0f * delay / reverb.params.decayTime);
+            comb.lowpass = lowpass;
+        }
+    }
+    reverb.active = true;
+    reverb.reset = true;
+    return 0;
+}
+
+static uint32_t ApplyCustomFx2Param(GuestContext* ctx, Voice& v, uint8_t* p, uint32_t id, uint16_t size) {
+    const uint32_t index = id & 0x1f;
+    if ((id & 0xe0) != 0 || index >= v.rack->num_custom_gains ||
+        v.rack->module_id[index] != ORBIS_NGS2_CUSTOM_MODULE_ID_USER_FX2) {
+        return ORBIS_NGS2_ERROR_INVALID_VOICE_CONTROL_ID;
+    }
+    if (size != sizeof(OrbisNgs2CustomVoiceFx2Param)) {
+        return ORBIS_NGS2_ERROR_INVALID_VOICE_CONTROL_SIZE;
+    }
+    OrbisNgs2CustomVoiceFx2Param param{};
+    memcpy(&param, p, sizeof(param));
+    Fx2ModuleRuntime& module = v.rack->fx2_modules[index];
+    Fx2VoiceRuntime& fx = module.voices[v.voice_index];
+    if (id & 0x8000) {
+        if (param.dataSize != module.model.param_size) return ORBIS_NGS2_ERROR_INVALID_VOICE_CONTROL_SIZE;
+        uint8_t* data = GuestRange(ctx, param.data, param.dataSize);
+        const uint8_t* current = GuestRange(ctx, fx.param_addr, param.dataSize);
+        if (param.dataSize && (!data || !current)) return ORBIS_NGS2_ERROR_INVALID_BUFFER_ADDRESS;
+        if (param.dataSize && data != current) memcpy(data, current, (size_t)param.dataSize);
+        memcpy(p, &param, sizeof(param));
+        return 0;
+    }
+    if (param.dataSize != module.model.param_size) return ORBIS_NGS2_ERROR_INVALID_VOICE_CONTROL_SIZE;
+    const uint8_t* data = GuestRange(ctx, param.data, param.dataSize);
+    uint8_t* destination = GuestRange(ctx, fx.param_addr, param.dataSize);
+    if (param.dataSize && (!data || !destination)) return ORBIS_NGS2_ERROR_INVALID_BUFFER_ADDRESS;
+    if (param.dataSize && data != destination) memcpy(destination, data, (size_t)param.dataSize);
+    fx.flags |= 2;
+    fx.active = true;
+    fx.configured = true;
+    return 0;
+}
+
 static void ApplyEvent(Voice& v, uint32_t event) {
     switch (event) {
-    case ORBIS_NGS2_VOICE_EVENT_PLAY: v.state = StateInUse | StatePlaying; break;
+    case ORBIS_NGS2_VOICE_EVENT_PLAY:
+        if (v.rack->kind == RackKind::Sampler && SamplerTraceEnabled() && !(v.state & StatePlaying)) {
+            Sampler& s = v.sampler;
+            s.trace_active = true;
+            s.trace_source_peak = s.trace_send_peak = 0.0f;
+            std::fill_n(s.trace_module_peaks, MaxCustomModules, 0.0f);
+            fprintf(stderr, "[ngs2-trace] voice 0x%llx rack 0x%llx play: decoder=%u channels=%u queued=%u\n",
+                    (unsigned long long)v.handle, (unsigned long long)v.rack->handle, (unsigned)s.decoder,
+                    v.channels, s.count);
+        }
+        v.state = StateInUse | StatePlaying;
+        break;
     case ORBIS_NGS2_VOICE_EVENT_STOP:
+        if (v.custom_envelopes && (v.state & StatePlaying)) {
+            bool releasing = false;
+            for (uint32_t i = 0; i < v.rack->num_custom_gains; ++i) {
+                if (v.rack->module_id[i] != ORBIS_NGS2_CUSTOM_MODULE_ID_ENVELOPE ||
+                    !v.custom_gains[i].configured) continue;
+                CustomEnvelope& envelope = v.custom_envelopes[i];
+                if (!envelope.releasing) {
+                    envelope.index = envelope.forward;
+                    envelope.elapsed = 0;
+                    envelope.start = envelope.height;
+                    envelope.releasing = true;
+                }
+                releasing = true;
+            }
+            if (releasing) break;
+        }
+        EndVoice(v);
+        break;
     case ORBIS_NGS2_VOICE_EVENT_STOP_IMM:
     case ORBIS_NGS2_VOICE_EVENT_KILL: EndVoice(v); break;
     case ORBIS_NGS2_VOICE_EVENT_PAUSE:
@@ -776,13 +2307,18 @@ static void ApplyEvent(Voice& v, uint32_t event) {
 
 static void ApplyParam(GuestContext* ctx, Voice& v, const uint8_t* p, uint32_t id, uint16_t size) {
     const RackKind kind = v.rack->kind;
+    const bool custom_mixer = v.rack->rack_id == ORBIS_NGS2_RACK_ID_CUSTOM_SUBMIXER && kind == RackKind::Submixer;
+    const bool custom_sampler = v.rack->rack_id == ORBIS_NGS2_RACK_ID_CUSTOM_SAMPLER && kind == RackKind::Sampler;
+    const bool custom = custom_mixer || custom_sampler;
+    const uint32_t max_ports = custom ? v.rack->option.maxPorts : MaxPorts;
+    const uint32_t max_matrices = custom ? v.rack->option.maxMatrices : MaxMatrices;
     switch (id) {
     case ORBIS_NGS2_VOICE_PARAM_MATRIX_LEVELS: {
         OrbisNgs2VoiceMatrixLevelsParam m;
         if (!ReadParam(p, size, &m)) return;
         const uint32_t n = std::min(m.numLevels, MaxMatrixLevels);
         const auto* levels = (const float*)GuestRange(ctx, m.aLevel, (uint64_t)n * sizeof(float));
-        if (m.matrixId >= MaxMatrices || (n && !levels)) {
+        if (m.matrixId >= max_matrices || (n && !levels)) {
             NGS2_WARN(16, "voice 0x%llx: matrix %u with %u levels at 0x%llx rejected\n", (unsigned long long)v.handle,
                       m.matrixId, m.numLevels, (unsigned long long)m.aLevel);
             return;
@@ -794,31 +2330,41 @@ static void ApplyParam(GuestContext* ctx, Voice& v, const uint8_t* p, uint32_t i
     case ORBIS_NGS2_VOICE_PARAM_PORT_VOLUME: {
         OrbisNgs2VoicePortVolumeParam m;
         if (!ReadParam(p, size, &m)) return;
-        if (m.port < MaxPorts && std::isfinite(m.level)) v.ports[m.port].volume = m.level;
+        if (m.port < max_ports && std::isfinite(m.level)) v.ports[m.port].volume = m.level;
         else NGS2_WARN(16, "voice 0x%llx: port %u volume rejected\n", (unsigned long long)v.handle, m.port);
         return;
     }
     case ORBIS_NGS2_VOICE_PARAM_PORT_MATRIX: {
         OrbisNgs2VoicePortMatrixParam m;
         if (!ReadParam(p, size, &m)) return;
-        if (m.port < MaxPorts) v.ports[m.port].matrix = m.matrixId;
+        if (m.port < max_ports && (!custom || m.matrixId == -1 ||
+                                   (m.matrixId >= 0 && (uint32_t)m.matrixId < max_matrices)))
+            v.ports[m.port].matrix = m.matrixId;
         else NGS2_WARN(16, "voice 0x%llx: port %u matrix rejected\n", (unsigned long long)v.handle, m.port);
         return;
     }
     case ORBIS_NGS2_VOICE_PARAM_PATCH: {
         OrbisNgs2VoicePatchParam m;
         if (!ReadParam(p, size, &m)) return;
-        if (m.port >= MaxPorts) {
+        if (m.port >= max_ports) {
             NGS2_WARN(16, "voice 0x%llx: patch of port %u rejected\n", (unsigned long long)v.handle, m.port);
             return;
         }
         Voice* dest = m.destHandle ? PatchDestination(m.destHandle) : nullptr;
-        if (m.destHandle && (!dest || dest->rack->kind == RackKind::Sampler || dest->rack->kind == RackKind::Unknown)) {
+        if (dest && dest->rack->rack_id == ORBIS_NGS2_RACK_ID_CUSTOM_SUBMIXER &&
+            m.destInputId >= dest->rack->max_custom_inputs) {
+            NGS2_WARN(16, "voice 0x%llx: custom submixer input %u is not modelled\n",
+                      (unsigned long long)v.handle, m.destInputId);
+            dest = nullptr;
+        }
+        else if (m.destHandle && (!dest || dest->rack->kind == RackKind::Sampler || dest->rack->kind == RackKind::Unknown)) {
             NGS2_WARN(16, "voice 0x%llx: port %u patched to 0x%llx, which takes no input\n",
                       (unsigned long long)v.handle, m.port, (unsigned long long)m.destHandle);
             dest = nullptr;
         }
         v.ports[m.port].dest = dest;
+        v.ports[m.port].dest_input =
+            dest && dest->rack->rack_id == ORBIS_NGS2_RACK_ID_CUSTOM_SUBMIXER ? m.destInputId : 0;
         return;
     }
     case ORBIS_NGS2_VOICE_PARAM_EVENT: {
@@ -830,15 +2376,42 @@ static void ApplyParam(GuestContext* ctx, Voice& v, const uint8_t* p, uint32_t i
     }
 
     if (kind == RackKind::Sampler) {
+        if (custom_sampler) {
+            switch (id) {
+            case ORBIS_NGS2_CUSTOM_SAMPLER_VOICE_PARAM_SETUP: id = ORBIS_NGS2_SAMPLER_VOICE_PARAM_SETUP; break;
+            case ORBIS_NGS2_CUSTOM_SAMPLER_VOICE_PARAM_WAVEFORM_BLOCKS: id = ORBIS_NGS2_SAMPLER_VOICE_PARAM_WAVEFORM_BLOCKS; break;
+            case ORBIS_NGS2_CUSTOM_SAMPLER_VOICE_PARAM_PITCH: id = ORBIS_NGS2_SAMPLER_VOICE_PARAM_PITCH; break;
+            default: WarnUnknownParam(v, id); return;
+            }
+        }
         switch (id) {
         case ORBIS_NGS2_SAMPLER_VOICE_PARAM_SETUP: {
             OrbisNgs2SamplerVoiceSetupParam m;
-            if (ReadParam(p, size, &m)) SetupSampler(v, m.format);
+            if (!ReadParam(p, size, &m)) return;
+            if (custom_sampler && (m.flags != 0 || m.format.numChannels == 0 ||
+                                   m.format.numChannels > v.rack->max_channels ||
+                                   (m.format.waveformType == ORBIS_NGS2_WAVEFORM_TYPE_ATRAC9 &&
+                                    (((m.format.configData >> 17) & 7) >= 6 ||
+                                     (uint32_t)ChannelConfigs[(m.format.configData >> 17) & 7].ChannelCount != m.format.numChannels)))) {
+                EndVoice(v);
+                ReleaseAtrac9(v);
+                v.sampler.decoder = Decoder::None;
+                NGS2_WARN(16, "custom sampler voice 0x%llx: unsupported waveform setup\n",
+                          (unsigned long long)v.handle);
+                return;
+            }
+            SetupSampler(v, m.format);
             return;
         }
         case ORBIS_NGS2_SAMPLER_VOICE_PARAM_WAVEFORM_BLOCKS: {
             OrbisNgs2SamplerVoiceWaveformBlocksParam m;
-            if (ReadParam(p, size, &m)) QueueBlocks(ctx, v, m);
+            if (!ReadParam(p, size, &m)) return;
+            if (custom_sampler && (m.flags & ~ORBIS_NGS2_WAVEFORM_BLOCKS_FLAG_QUEUE)) {
+                NGS2_WARN(16, "custom sampler voice 0x%llx: waveform block flags 0x%x are not modelled\n",
+                          (unsigned long long)v.handle, m.flags);
+                return;
+            }
+            QueueBlocks(ctx, v, m);
             return;
         }
         case ORBIS_NGS2_SAMPLER_VOICE_PARAM_PITCH: {
@@ -850,10 +2423,31 @@ static void ApplyParam(GuestContext* ctx, Voice& v, const uint8_t* p, uint32_t i
         }
         default: break;
         }
-    } else if (kind == RackKind::Submixer && id == ORBIS_NGS2_SUBMIXER_VOICE_PARAM_SETUP) {
+    } else if (kind == RackKind::Submixer && v.rack->rack_id == ORBIS_NGS2_RACK_ID_CUSTOM_SUBMIXER &&
+               id == ORBIS_NGS2_CUSTOM_SUBMIXER_VOICE_PARAM_SETUP) {
+        OrbisNgs2CustomSubmixerVoiceSetupParam m;
+        if (!ReadParam(p, size, &m)) return;
+        v.custom_mixer_ready = false;
+        if (m.flags != 0 || m.numInputChannels == 0 || m.numInputChannels > v.rack->max_channels ||
+            m.numOutputChannels < m.numInputChannels || m.numOutputChannels > v.rack->max_channels) {
+            NGS2_WARN(16, "custom submixer voice 0x%llx: setup %u input / %u output channels, flags 0x%x is not modelled\n",
+                      (unsigned long long)v.handle, m.numInputChannels, m.numOutputChannels, m.flags);
+            return;
+        }
+        v.input_channels = m.numInputChannels;
+        v.channels = m.numOutputChannels;
+        for (uint32_t i = 0; i < v.rack->num_custom_gains; ++i) v.custom_gains[i].first = true;
+        if (v.custom_filters) {
+            for (uint32_t i = 0; i < v.rack->num_custom_gains; ++i) v.custom_filters[i].reset = true;
+        }
+        v.custom_mixer_ready = true;
+        return;
+    } else if (kind == RackKind::Submixer && v.rack->rack_id == ORBIS_NGS2_RACK_ID_SUBMIXER &&
+               id == ORBIS_NGS2_SUBMIXER_VOICE_PARAM_SETUP) {
         OrbisNgs2SubmixerVoiceSetupParam m;
         if (!ReadParam(p, size, &m)) return;
-        if (m.numIoChannels >= 1 && m.numIoChannels <= MaxChannels) v.channels = m.numIoChannels;
+        if (m.numIoChannels >= 1 && m.numIoChannels <= MaxChannels)
+            v.input_channels = v.channels = m.numIoChannels;
         else NGS2_WARN(16, "submixer voice 0x%llx: %u channels rejected\n", (unsigned long long)v.handle, m.numIoChannels);
         return;
     } else if (kind == RackKind::Mastering) {
@@ -861,7 +2455,8 @@ static void ApplyParam(GuestContext* ctx, Voice& v, const uint8_t* p, uint32_t i
         case ORBIS_NGS2_MASTERING_VOICE_PARAM_SETUP: {
             OrbisNgs2MasteringVoiceSetupParam m;
             if (!ReadParam(p, size, &m)) return;
-            if (m.numInputChannels >= 1 && m.numInputChannels <= MaxChannels) v.channels = m.numInputChannels;
+            if (m.numInputChannels >= 1 && m.numInputChannels <= MaxChannels)
+                v.input_channels = v.channels = m.numInputChannels;
             else NGS2_WARN(16, "mastering voice 0x%llx: %u channels rejected\n", (unsigned long long)v.handle,
                            m.numInputChannels);
             return;
@@ -922,7 +2517,7 @@ static void LogRoute(const Voice& v) {
         if (!port.dest) continue;
         mix(i);
         mix(port.dest->rack->rack_id);
-        mix(port.dest->channels);
+        mix(port.dest->input_channels);
         uint32_t vol;
         memcpy(&vol, &port.volume, 4);
         mix(vol);
@@ -952,7 +2547,7 @@ static void LogRoute(const Voice& v) {
         if (!port.dest) continue;
         any = true;
         Append(line, sizeof(line), at, "; port %u -> rack 0x%x (%u ch) volume %.3f matrix %d", i, port.dest->rack->rack_id,
-            port.dest->channels, (double)port.volume, port.matrix);
+            port.dest->input_channels, (double)port.volume, port.matrix);
         if (port.matrix >= 0 && (uint32_t)port.matrix < MaxMatrices) {
             const uint32_t n = v.matrix_levels[port.matrix];
             Append(line, sizeof(line), at, " [%u:", n);
@@ -967,68 +2562,18 @@ static void LogRoute(const Voice& v) {
 
 // ---- Registry ----
 
-static int32_t CallGuestAlloc(GuestContext* ctx, uint64_t fn_addr, uint64_t info_guest_addr) {
-    if (!fn_addr) return -1;
-    uint64_t saved_rdi = ctx->rdi;
-    uint64_t saved_rsi = ctx->rsi;
-    uint64_t saved_rdx = ctx->rdx;
-    uint64_t saved_rcx = ctx->rcx;
-    uint64_t saved_r8  = ctx->r8;
-    uint64_t saved_r9  = ctx->r9;
-    uint64_t saved_rax = ctx->rax;
-    uint64_t saved_rip = ctx->rip;
-    uint64_t saved_rsp = ctx->rsp;
-
-    ctx->rsp -= 8;
-    *(uint64_t*)(ctx->mem_base + ctx->rsp) = 0xdeadbeefULL;
-    ctx->rdi = info_guest_addr;
-    ctx->rip = fn_addr;
-
-    recomp_dispatch(ctx, fn_addr);
-
-    int32_t res = (int32_t)ctx->rax;
-
-    ctx->rdi = saved_rdi;
-    ctx->rsi = saved_rsi;
-    ctx->rdx = saved_rdx;
-    ctx->rcx = saved_rcx;
-    ctx->r8  = saved_r8;
-    ctx->r9  = saved_r9;
-    ctx->rax = saved_rax;
-    ctx->rip = saved_rip;
-    ctx->rsp = saved_rsp;
-
-    return res;
+static bool GuestBufferHandlerStackValid(const GuestContext* ctx) {
+    return ctx->rsp >= 144 && GuestRange(ctx, ctx->rsp - 128, sizeof(OrbisNgs2ContextBufferInfo)) &&
+           GuestRange(ctx, ((ctx->rsp - 128) & ~(uint64_t)15) - 8, 8);
 }
 
-static void CallGuestFree(GuestContext* ctx, uint64_t fn_addr, uint64_t info_guest_addr) {
-    if (!fn_addr) return;
-    uint64_t saved_rdi = ctx->rdi;
-    uint64_t saved_rsi = ctx->rsi;
-    uint64_t saved_rdx = ctx->rdx;
-    uint64_t saved_rcx = ctx->rcx;
-    uint64_t saved_r8  = ctx->r8;
-    uint64_t saved_r9  = ctx->r9;
-    uint64_t saved_rax = ctx->rax;
-    uint64_t saved_rip = ctx->rip;
-    uint64_t saved_rsp = ctx->rsp;
-
-    ctx->rsp -= 8;
-    *(uint64_t*)(ctx->mem_base + ctx->rsp) = 0xdeadbeefULL;
-    ctx->rdi = info_guest_addr;
-    ctx->rip = fn_addr;
-
-    recomp_dispatch(ctx, fn_addr);
-
-    ctx->rdi = saved_rdi;
-    ctx->rsi = saved_rsi;
-    ctx->rdx = saved_rdx;
-    ctx->rcx = saved_rcx;
-    ctx->r8  = saved_r8;
-    ctx->r9  = saved_r9;
-    ctx->rax = saved_rax;
-    ctx->rip = saved_rip;
-    ctx->rsp = saved_rsp;
+static int32_t CallGuestBufferHandler(GuestContext* ctx, uint64_t fn_addr, uint64_t info_guest_addr) {
+    if (!fn_addr) return -1;
+    if (!GuestBufferHandlerStackValid(ctx)) {
+        NGS2_WARN(4, "guest buffer handler: invalid callback stack\n");
+        return -1;
+    }
+    return (int32_t)recomp_shim_call_guest(ctx, fn_addr, 0, info_guest_addr, 0, 0, 0);
 }
 
 static OrbisNgs2SystemOption NormalizeSystemOption(const OrbisNgs2SystemOption* opt) {
@@ -1048,37 +2593,91 @@ static OrbisNgs2RackOption NormalizeRackOption(const OrbisNgs2RackOption* opt, c
     return norm;
 }
 
-// Context buffer of a system or rack in guest memory.
-struct ContextBuffer {
-    uint64_t addr = 0;
-    uint64_t size = 0;
-};
-
 // Asks the guest OrbisNgs2BufferAllocator for a context buffer of req_sz bytes (the
 // *WithAllocator entry points). Returns an empty buffer when the handler is null or fails.
 static ContextBuffer AllocWithGuestAllocator(GuestContext* ctx, const OrbisNgs2BufferAllocator* alloc,
                                              size_t req_sz) {
     if (!alloc->allocHandler) return {};
     // Place a temporary OrbisNgs2ContextBufferInfo on the guest stack.
-    uint64_t info_guest_addr = ctx->rsp - 128;
-    auto* info = (OrbisNgs2ContextBufferInfo*)(ctx->mem_base + info_guest_addr);
+    if (!GuestBufferHandlerStackValid(ctx)) {
+        NGS2_WARN(4, "guest allocator: invalid context buffer stack\n");
+        return {};
+    }
+    const uint64_t info_guest_addr = ctx->rsp - 128;
+    auto* info = (OrbisNgs2ContextBufferInfo*)GuestRange(ctx, info_guest_addr, sizeof(OrbisNgs2ContextBufferInfo));
+    if (!info) {
+        NGS2_WARN(4, "guest allocator: context buffer is outside guest memory\n");
+        return {};
+    }
     memset(info, 0, sizeof(*info));
     info->hostBufferSize = req_sz;
     info->userData = alloc->userData;
 
-    int32_t alloc_res = CallGuestAlloc(ctx, alloc->allocHandler, info_guest_addr);
-    if (alloc_res != 0 || !info->hostBuffer) return {};
-    return {info->hostBuffer, req_sz};
+    int32_t alloc_res = CallGuestBufferHandler(ctx, alloc->allocHandler, info_guest_addr);
+    if (alloc_res < 0) {
+        NGS2_WARN(16, "guest allocator callback failed (result=0x%x)\n", (unsigned)alloc_res);
+        return {0, 0, (uint32_t)alloc_res};
+    }
+    ContextBuffer result{info->hostBuffer, info->hostBufferSize};
+    result.info = *info;
+    result.free_handler = alloc->freeHandler;
+    if (info->hostBufferSize < req_sz) {
+        NGS2_WARN(16, "guest allocator returned an undersized buffer\n");
+        result.addr = 0;
+        result.error = ORBIS_NGS2_ERROR_INVALID_BUFFER_SIZE;
+        return result;
+    }
+    if (!GuestRange(ctx, info->hostBuffer, req_sz)) {
+        NGS2_WARN(16, "guest allocator returned an invalid buffer address\n");
+        result.addr = 0;
+        result.error = ORBIS_NGS2_ERROR_INVALID_BUFFER_ADDRESS;
+        return result;
+    }
+    return result;
+}
+
+static uint32_t ReleaseContextBuffer(GuestContext* ctx, ContextBuffer& buf, uint64_t out_addr) {
+    uint32_t result = 0;
+    if (buf.free_handler) {
+        if (!GuestBufferHandlerStackValid(ctx)) {
+            NGS2_WARN(16, "guest free handler: invalid callback stack\n");
+            result = ORBIS_NGS2_ERROR_FAIL;
+        } else {
+            const uint64_t info_addr = ctx->rsp - 128;
+            auto* info = (OrbisNgs2ContextBufferInfo*)GuestRange(ctx, info_addr, sizeof(buf.info));
+            if (!info) {
+                NGS2_WARN(16, "guest free handler: context buffer is outside guest memory\n");
+                result = ORBIS_NGS2_ERROR_FAIL;
+            } else {
+                *info = buf.info;
+                const int32_t status = CallGuestBufferHandler(ctx, buf.free_handler, info_addr);
+                buf.info = *info;
+                if (status < 0) {
+                    NGS2_WARN(16, "guest free handler failed (result=0x%x)\n", (unsigned)status);
+                    result = (uint32_t)status;
+                }
+            }
+        }
+    } else if (buf.vm_owned && recomp_vm_free(ctx, buf.addr, buf.size) != 0) {
+        NGS2_WARN(16, "failed to release NGS2 guest buffer at 0x%llx\n", (unsigned long long)buf.addr);
+        result = ORBIS_NGS2_ERROR_FAIL;
+    }
+    if (out_addr) memcpy(GuestRange(ctx, out_addr, sizeof(buf.info)), &buf.info, sizeof(buf.info));
+    return result;
 }
 
 // Takes the caller-supplied context buffer of sceNgs2SystemCreate and sceNgs2RackCreate.
 // Returns 0, or the ORBIS_NGS2_ERROR code for an invalid OrbisNgs2ContextBufferInfo.
 static uint32_t TakeCallerBuffer(GuestContext* ctx, uint64_t info_addr, size_t req_sz, ContextBuffer* out) {
     if (!info_addr) return ORBIS_NGS2_ERROR_INVALID_BUFFER_INFO;
-    const auto* info = (const OrbisNgs2ContextBufferInfo*)(ctx->mem_base + info_addr);
+    const uint8_t* bytes = GuestRange(ctx, info_addr, sizeof(OrbisNgs2ContextBufferInfo));
+    if (!bytes) return ORBIS_NGS2_ERROR_INVALID_BUFFER_INFO;
+    const auto* info = (const OrbisNgs2ContextBufferInfo*)bytes;
     if (!info->hostBuffer) return ORBIS_NGS2_ERROR_INVALID_BUFFER_ADDRESS;
     if (info->hostBufferSize < req_sz) return ORBIS_NGS2_ERROR_INVALID_BUFFER_SIZE;
+    if (!GuestRange(ctx, info->hostBuffer, req_sz)) return ORBIS_NGS2_ERROR_INVALID_BUFFER_ADDRESS;
     *out = {info->hostBuffer, info->hostBufferSize};
+    out->info = *info;
     return 0;
 }
 
@@ -1090,6 +2689,7 @@ static OrbisNgs2Handle RegisterSystem(const OrbisNgs2SystemOption& norm, Context
     sys.option = norm;
     sys.buffer_addr = buf.addr;
     sys.buffer_size = buf.size;
+    sys.context_buffer = buf;
     sys.uid = g_ngs2.next_uid++;
     sys.render_count = 0;
     return h;
@@ -1097,23 +2697,89 @@ static OrbisNgs2Handle RegisterSystem(const OrbisNgs2SystemOption& norm, Context
 
 // Registers a rack of sys whose context lives in buf. The caller holds g_ngs2.mtx.
 static OrbisNgs2Handle RegisterRack(System& sys, uint32_t rack_id, const OrbisNgs2RackOption& norm,
-                                    ContextBuffer buf) {
+                                    ContextBuffer buf, RackModel model, GuestContext* ctx) {
     OrbisNgs2Handle rack_h = g_ngs2.next_handle++;
     Rack& rack = g_ngs2.racks[rack_h];
     rack.handle = rack_h;
     rack.system_handle = sys.handle;
     rack.rack_id = rack_id;
-    rack.kind = KindOfRack(rack_id);
+    rack.kind = model.kind;
+    rack.max_channels = model.max_channels;
+    rack.max_blocks = model.max_blocks;
+    rack.sample_rate = sys.option.sampleRate;
+    rack.max_atrac9_decoders = model.max_atrac9_decoders;
+    rack.max_atrac9_channel_works = model.max_atrac9_channel_works;
+    rack.num_custom_gains = model.num_custom_gains;
+    rack.num_custom_buffers = model.num_custom_buffers;
+    rack.max_custom_inputs = model.max_custom_inputs;
+    std::copy_n(model.gain_source, MaxCustomModules, rack.gain_source);
+    std::copy_n(model.gain_dest, MaxCustomModules, rack.gain_dest);
+    std::copy_n(model.module_id, MaxCustomModules, rack.module_id);
+    std::copy_n(model.meter_blocks, MaxCustomModules, rack.meter_blocks);
+    std::copy_n(model.meter_state_offset, MaxCustomModules, rack.meter_state_offset);
+    std::copy_n(model.envelope_state_offset, MaxCustomModules, rack.envelope_state_offset);
+    std::copy_n(model.envelope_max_points, MaxCustomModules, rack.envelope_max_points);
+    rack.meter_history_per_voice = model.meter_history_per_voice;
+    rack.has_custom_filters = model.has_custom_filters;
+    rack.has_custom_distortions = model.has_custom_distortions;
+    rack.has_custom_envelopes = model.has_custom_envelopes;
+    std::copy_n(model.port_buffer, MaxPorts, rack.port_buffer);
     rack.option = norm;
     rack.buffer_addr = buf.addr;
     rack.buffer_size = buf.size;
+    rack.context_buffer = buf;
+
+    uint64_t fx2_cursor = buf.addr + ((RackBufferBaseSize(norm) + 15) & ~(size_t)15);
+    auto allocate_fx2_region = [&](uint64_t size) {
+        if (!size) return uint64_t{0};
+        const uint64_t aligned = (fx2_cursor + 15) & ~uint64_t{15};
+        const uint64_t padded = (size + 15) & ~uint64_t{15};
+        uint8_t* region = GuestRange(ctx, aligned, padded);
+        if (!region) return uint64_t{0};
+        memset(region, 0, (size_t)padded);
+        fx2_cursor = aligned + padded;
+        return aligned;
+    };
+    bool has_custom_reverbs = false;
+    for (uint32_t m = 0; m < rack.num_custom_gains; ++m) {
+        if (rack.module_id[m] == ORBIS_NGS2_CUSTOM_MODULE_ID_REVERB) has_custom_reverbs = true;
+        if (rack.module_id[m] != ORBIS_NGS2_CUSTOM_MODULE_ID_USER_FX2) continue;
+        Fx2ModuleRuntime& module = rack.fx2_modules[m];
+        module.model = model.fx2_modules[m];
+        module.voices.resize(norm.maxVoices);
+        module.common_addr = allocate_fx2_region(module.model.common_size);
+        module.initial_param_addr = allocate_fx2_region(module.model.param_size);
+        if ((module.model.common_size && !module.common_addr) ||
+            (module.model.param_size && !module.initial_param_addr)) {
+            fprintf(stderr, "[ngs2] FX2 module %u guest storage is outside its rack buffer\n", m);
+            g_ngs2.racks.erase(rack_h);
+            return 0;
+        }
+        for (Fx2VoiceRuntime& voice : module.voices) {
+            voice.param_addr = allocate_fx2_region(module.model.param_size);
+            voice.work_addr = allocate_fx2_region(module.model.work_size);
+            voice.state_addr = allocate_fx2_region(module.model.state_size);
+            voice.setup_context_addr = allocate_fx2_region(sizeof(OrbisNgs2CustomFx2SetupContext));
+            if ((module.model.param_size && !voice.param_addr) ||
+                (module.model.work_size && !voice.work_addr) ||
+                (module.model.state_size && !voice.state_addr) || !voice.setup_context_addr) {
+                fprintf(stderr, "[ngs2] FX2 module %u voice storage is outside its rack buffer\n", m);
+                g_ngs2.racks.erase(rack_h);
+                return 0;
+            }
+        }
+    }
 
     size_t per_voice = 0;
     switch (rack.kind) {
-    case RackKind::Sampler: per_voice = (size_t)FifoFrames * MaxChannels; break;
+    case RackKind::Sampler:
+        per_voice = (size_t)FifoFrames * MaxChannels;
+        if (rack.num_custom_gains || rack.num_custom_buffers > 1)
+            per_voice += (size_t)rack.num_custom_buffers * MaxChannels * MaxGrainSamples;
+        break;
     case RackKind::Submixer:
     case RackKind::Reverb:
-    case RackKind::Mastering: per_voice = (size_t)MaxChannels * MaxGrainSamples; break;
+    case RackKind::Mastering: per_voice = (size_t)rack.num_custom_buffers * MaxChannels * MaxGrainSamples; break;
     case RackKind::Unknown:
         fprintf(stderr, "[ngs2] rack id 0x%x is not modelled: its voices make no sound\n", rack_id);
         break;
@@ -1123,33 +2789,255 @@ static OrbisNgs2Handle RegisterRack(System& sys, uint32_t rack_id, const OrbisNg
                 (unsigned long long)rack_h);
     }
     rack.storage.assign(per_voice * norm.maxVoices, 0.0f);
+    rack.gains.resize((size_t)rack.num_custom_gains * norm.maxVoices);
+    if (rack.meter_history_per_voice) {
+        rack.meters.resize((size_t)rack.num_custom_gains * norm.maxVoices);
+        rack.meter_history.resize((size_t)rack.meter_history_per_voice * norm.maxVoices);
+    }
+    if (rack.has_custom_filters) rack.filters.resize((size_t)rack.num_custom_gains * norm.maxVoices);
+    if (rack.has_custom_distortions) rack.distortions.resize((size_t)rack.num_custom_gains * norm.maxVoices);
+    if (rack.has_custom_envelopes) {
+        InitEnvelopeCurves();
+        rack.envelopes.resize((size_t)rack.num_custom_gains * norm.maxVoices);
+    }
+    if (has_custom_reverbs) {
+        rack.reverbs.resize((size_t)rack.num_custom_gains * norm.maxVoices);
+        constexpr float comb_delays[ReverbCombCount] = {0.0297f, 0.0371f, 0.0411f, 0.0437f,
+                                                        0.0473f, 0.0531f, 0.0599f, 0.0677f};
+        constexpr float allpass_delays[4] = {0.0050f, 0.0017f, 0.0006f, 0.0002f};
+        for (uint32_t voice = 0; voice < norm.maxVoices; ++voice) {
+            for (uint32_t module = 0; module < rack.num_custom_gains; ++module) {
+                if (rack.module_id[module] != ORBIS_NGS2_CUSTOM_MODULE_ID_REVERB) continue;
+                CustomReverb& reverb = rack.reverbs[(size_t)voice * rack.num_custom_gains + module];
+                const uint32_t ring_frames = model.reverb_size[module] ? 14400 : 4800;
+                reverb.ring.resize((size_t)ring_frames * MaxChannels);
+                for (uint32_t channel = 0; channel < MaxChannels; ++channel) {
+                    for (uint32_t i = 0; i < ReverbCombCount; ++i) {
+                        const uint32_t length = std::max(1u, (uint32_t)std::lrintf(comb_delays[i] * rack.sample_rate));
+                        ReverbComb& comb = reverb.combs[channel][i];
+                        comb.buffer.resize(length + length / 2);
+                        comb.active_length = length;
+                    }
+                    for (uint32_t i = 0; i < 4; ++i) {
+                        const uint32_t length = std::max(1u, (uint32_t)std::lrintf(allpass_delays[i] * rack.sample_rate));
+                        reverb.allpasses[channel][i].buffer.resize(length);
+                    }
+                }
+            }
+        }
+    }
     rack.voices.resize(norm.maxVoices);
     for (uint32_t i = 0; i < norm.maxVoices; ++i) {
         Voice& v = rack.voices[i];
         v.handle = g_ngs2.next_handle++;
         v.rack = &rack;
         v.voice_index = i;
+        if (rack.num_custom_gains) v.custom_gains = rack.gains.data() + (size_t)i * rack.num_custom_gains;
+        if (rack.has_custom_filters) v.custom_filters = rack.filters.data() + (size_t)i * rack.num_custom_gains;
+        if (rack.has_custom_distortions)
+            v.custom_distortions = rack.distortions.data() + (size_t)i * rack.num_custom_gains;
+        if (rack.has_custom_envelopes)
+            v.custom_envelopes = rack.envelopes.data() + (size_t)i * rack.num_custom_gains;
+        if (has_custom_reverbs)
+            v.custom_reverbs = rack.reverbs.data() + (size_t)i * rack.num_custom_gains;
+        if (rack.meter_history_per_voice) {
+            v.custom_meters = rack.meters.data() + (size_t)i * rack.num_custom_gains;
+            size_t history_offset = (size_t)i * rack.meter_history_per_voice;
+            for (uint32_t m = 0; m < rack.num_custom_gains; ++m) {
+                if (!rack.meter_blocks[m]) continue;
+                v.custom_meters[m].history = rack.meter_history.data() + history_offset;
+                history_offset += (size_t)rack.meter_blocks[m] * MaxChannels;
+            }
+        }
         float* mem = per_voice ? rack.storage.data() + per_voice * i : nullptr;
-        if (rack.kind == RackKind::Sampler) v.sampler.fifo = mem;
-        else v.input = mem;
+        if (rack.kind == RackKind::Sampler) {
+            v.sampler.fifo = mem;
+            if (rack.num_custom_gains || rack.num_custom_buffers > 1)
+                v.custom_sampler_samples = mem + (size_t)FifoFrames * MaxChannels;
+        } else v.input = mem;
         g_ngs2.voices[v.handle] = &v;
     }
     sys.racks.push_back(&rack);
     return rack_h;
 }
 
-// Unregisters a rack's voices, cuts the ports that lead to them and frees their decoders. The
-// caller holds g_ngs2.mtx and erases the rack.
-static void ReleaseRack(Rack& rack) {
-    for (auto& [h, other] : g_ngs2.racks) {
-        for (Voice& v : other.voices) {
-            for (Port& port : v.ports) {
-                if (port.dest && port.dest->rack == &rack) port.dest = nullptr;
+static int32_t CallFx2Handler(GuestContext* ctx, uint64_t handler, uint64_t context_addr, size_t context_size) {
+    if (!handler) return 0;
+    if (!GuestRange(ctx, context_addr, context_size) ||
+        !GuestBufferHandlerStackValid(ctx)) {
+        NGS2_WARN(8, "custom FX2: invalid callback context or stack\n");
+        return ORBIS_NGS2_ERROR_FAIL;
+    }
+    if (!recomp_dispatch_find(handler)) {
+        NGS2_WARN(8, "custom FX2: guest callback 0x%llx is not registered\n",
+                  (unsigned long long)handler);
+        return ORBIS_NGS2_ERROR_FAIL;
+    }
+    return (int32_t)recomp_shim_call_guest(ctx, handler, 0, context_addr, 0, 0, 0);
+}
+
+static uint32_t ProcessFx2(GuestContext* ctx, System& sys, Voice& voice, uint32_t module_index, const float* source,
+                           float* dest, uint32_t input_channels, uint32_t output_channels, uint32_t frames,
+                           std::unique_lock<std::mutex>& lock) {
+    Fx2ModuleRuntime& module = voice.rack->fx2_modules[module_index];
+    Fx2VoiceRuntime& fx = module.voices[voice.voice_index];
+    const uint32_t max_frames = sys.option.maxGrainSamples;
+    const uint64_t unaligned_scratch = sys.buffer_addr + sizeof(OrbisNgs2SystemInfo);
+    if (unaligned_scratch > UINT64_MAX - 15) return ORBIS_NGS2_ERROR_INVALID_BUFFER_ADDRESS;
+    const uint64_t scratch = (unaligned_scratch + 15) & ~uint64_t{15};
+    const uint64_t audio_addr = scratch;
+    const uint64_t pointer_array_addr = audio_addr + (uint64_t)MaxChannels * max_frames * sizeof(float);
+    const uint64_t context_addr = (pointer_array_addr + MaxChannels * sizeof(uint64_t) + 15) & ~uint64_t{15};
+    uint8_t* audio_bytes = GuestRange(ctx, audio_addr, (uint64_t)MaxChannels * max_frames * sizeof(float));
+    auto* channel_ptrs = (uint64_t*)GuestRange(ctx, pointer_array_addr, MaxChannels * sizeof(uint64_t));
+    auto* process = (OrbisNgs2CustomFx2ProcessContext*)GuestRange(
+        ctx, context_addr, sizeof(OrbisNgs2CustomFx2ProcessContext));
+    if (!audio_bytes || !channel_ptrs || !process || frames > max_frames ||
+        input_channels == 0 || input_channels > MaxChannels || output_channels == 0 ||
+        output_channels > MaxChannels || context_addr < sys.buffer_addr ||
+        context_addr - sys.buffer_addr > sys.buffer_size ||
+        sizeof(OrbisNgs2CustomFx2ProcessContext) > sys.buffer_size - (context_addr - sys.buffer_addr)) {
+        return ORBIS_NGS2_ERROR_INVALID_BUFFER_ADDRESS;
+    }
+
+    for (uint32_t c = 0; c < output_channels; ++c) {
+        float* audio = (float*)(audio_bytes + (size_t)c * max_frames * sizeof(float));
+        const float* input = source + (size_t)c * MaxGrainSamples;
+        std::copy_n(input, frames, audio);
+        channel_ptrs[c] = audio_addr + (uint64_t)c * max_frames * sizeof(float);
+    }
+    for (uint32_t c = output_channels; c < MaxChannels; ++c) channel_ptrs[c] = 0;
+
+    *process = {};
+    process->channelData = pointer_array_addr;
+    process->common = module.common_addr;
+    process->param = fx.param_addr;
+    process->work = fx.work_addr;
+    process->state = fx.state_addr;
+    process->userData = module.model.user_data;
+    process->flags = fx.flags;
+    process->numInputChannels = input_channels;
+    process->numOutputChannels = output_channels;
+    process->numGrainSamples = frames;
+    process->sampleRate = sys.option.sampleRate;
+
+    lock.unlock();
+    const int32_t result = CallFx2Handler(ctx, module.model.process_handler, context_addr,
+                                           sizeof(OrbisNgs2CustomFx2ProcessContext));
+    lock.lock();
+
+    if (process->channelData != pointer_array_addr) return ORBIS_NGS2_ERROR_INVALID_BUFFER_ADDRESS;
+    for (uint32_t c = 0; c < output_channels; ++c) {
+        if (channel_ptrs[c] != audio_addr + (uint64_t)c * max_frames * sizeof(float))
+            return ORBIS_NGS2_ERROR_INVALID_BUFFER_ADDRESS;
+    }
+    for (uint32_t c = 0; c < output_channels; ++c) {
+        const float* audio = (const float*)(audio_bytes + (size_t)c * max_frames * sizeof(float));
+        std::copy_n(audio, frames, dest + (size_t)c * MaxGrainSamples);
+    }
+    if (result != 0) {
+        NGS2_WARN(8, "custom FX2 process handler failed with 0x%x\n", (unsigned)result);
+        return (uint32_t)result;
+    }
+    fx.flags = 0;
+    return 0;
+}
+
+static int32_t SetupFx2Rack(GuestContext* ctx, Rack& rack, std::unique_lock<std::mutex>& lock) {
+    rack.initializing = true;
+    for (uint32_t module_index = 0; module_index < rack.num_custom_gains; ++module_index) {
+        if (rack.module_id[module_index] != ORBIS_NGS2_CUSTOM_MODULE_ID_USER_FX2) continue;
+        Fx2ModuleRuntime& module = rack.fx2_modules[module_index];
+        for (uint32_t voice_index = 0; voice_index < module.voices.size(); ++voice_index) {
+            Fx2VoiceRuntime& voice = module.voices[voice_index];
+            voice.setup_complete = true;
+            if (module.model.setup_handler) {
+                auto* setup = (OrbisNgs2CustomFx2SetupContext*)GuestRange(
+                    ctx, voice.setup_context_addr, sizeof(OrbisNgs2CustomFx2SetupContext));
+                if (!setup) return ORBIS_NGS2_ERROR_FAIL;
+                *setup = {};
+                setup->common = module.common_addr;
+                setup->param = module.initial_param_addr;
+                setup->work = voice.work_addr;
+                setup->userData = module.model.user_data;
+                setup->maxVoices = (uint32_t)rack.voices.size();
+                setup->voiceIndex = voice_index;
+                lock.unlock();
+                const int32_t result = CallFx2Handler(ctx, module.model.setup_handler, voice.setup_context_addr,
+                                                       sizeof(OrbisNgs2CustomFx2SetupContext));
+                lock.lock();
+                if (result != 0) {
+                    NGS2_WARN(8, "custom FX2 setup handler failed with 0x%x\n", (unsigned)result);
+                    return result;
+                }
+            }
+        }
+        if (module.model.param_size) {
+            const uint8_t* initial = GuestRange(ctx, module.initial_param_addr, module.model.param_size);
+            if (!initial) return ORBIS_NGS2_ERROR_FAIL;
+            for (Fx2VoiceRuntime& voice : module.voices) {
+                uint8_t* param = GuestRange(ctx, voice.param_addr, module.model.param_size);
+                if (!param) return ORBIS_NGS2_ERROR_FAIL;
+                memcpy(param, initial, (size_t)module.model.param_size);
             }
         }
     }
+    rack.initializing = false;
+    return 0;
+}
+
+static int32_t CleanupFx2Rack(GuestContext* ctx, Rack& rack, std::unique_lock<std::mutex>& lock) {
+    int32_t first_error = 0;
+    for (uint32_t module_index = 0; module_index < rack.num_custom_gains; ++module_index) {
+        if (rack.module_id[module_index] != ORBIS_NGS2_CUSTOM_MODULE_ID_USER_FX2) continue;
+        Fx2ModuleRuntime& module = rack.fx2_modules[module_index];
+        if (!module.model.cleanup_handler) continue;
+        for (uint32_t voice_index = 0; voice_index < module.voices.size(); ++voice_index) {
+            Fx2VoiceRuntime& voice = module.voices[voice_index];
+            if (!voice.setup_complete) continue;
+            auto* cleanup = (OrbisNgs2CustomFx2SetupContext*)GuestRange(
+                ctx, voice.setup_context_addr, sizeof(OrbisNgs2CustomFx2SetupContext));
+            if (!cleanup) {
+                if (!first_error) first_error = ORBIS_NGS2_ERROR_FAIL;
+                continue;
+            }
+            *cleanup = {};
+            cleanup->common = module.common_addr;
+            cleanup->param = module.initial_param_addr;
+            cleanup->work = voice.work_addr;
+            cleanup->userData = module.model.user_data;
+            cleanup->maxVoices = (uint32_t)rack.voices.size();
+            cleanup->voiceIndex = voice_index;
+            lock.unlock();
+            const int32_t result = CallFx2Handler(ctx, module.model.cleanup_handler, voice.setup_context_addr,
+                                                   sizeof(OrbisNgs2CustomFx2SetupContext));
+            lock.lock();
+            if (result != 0) {
+                NGS2_WARN(8, "custom FX2 cleanup handler failed with 0x%x\n", (unsigned)result);
+                if (!first_error) first_error = result;
+            }
+            voice.setup_complete = false;
+        }
+    }
+    rack.initializing = false;
+    return first_error;
+}
+
+static void DisconnectRack(Rack& rack) {
+    for (auto& [h, other] : g_ngs2.racks) {
+        for (Voice& v : other.voices) {
+            for (Port& port : v.ports) {
+                if (&other == &rack || (port.dest && port.dest->rack == &rack)) port.dest = nullptr;
+            }
+        }
+    }
+}
+
+// Unregisters a rack's voices and frees their decoders. The caller holds g_ngs2.mtx.
+static void ReleaseRack(Rack& rack) {
+    DisconnectRack(rack);
     for (Voice& v : rack.voices) {
-        if (v.sampler.at9) Atrac9ReleaseHandle(v.sampler.at9);
+        ReleaseAtrac9(v);
         g_ngs2.voices.erase(v.handle);
     }
 }
@@ -1165,15 +3053,35 @@ void shim_sceNgs2SystemCreateWithAllocator(GuestContext *ctx) {
     }
 
     const auto* opt = (const OrbisNgs2SystemOption*)(ctx->mem_base + ctx->rdi);
-    const auto* alloc = (const OrbisNgs2BufferAllocator*)(ctx->mem_base + ctx->rsi);
+    const uint8_t* alloc_bytes = GuestRange(ctx, ctx->rsi, sizeof(OrbisNgs2BufferAllocator));
+    if (!alloc_bytes) {
+        NGS2_WARN(16, "system allocator at 0x%llx is outside guest memory\n", (unsigned long long)ctx->rsi);
+        ctx->rax = ORBIS_NGS2_ERROR_FAIL;
+        SHIM_RETURN();
+    }
+    OrbisNgs2BufferAllocator alloc;
+    memcpy(&alloc, alloc_bytes, sizeof(alloc));
     auto* out_handle = (OrbisNgs2Handle*)(ctx->mem_base + ctx->rdx);
 
     OrbisNgs2SystemOption norm = NormalizeSystemOption(opt);
     size_t req_sz = SystemBufferSize(norm);
 
-    ContextBuffer buf = AllocWithGuestAllocator(ctx, alloc, req_sz);
-    if (!buf.addr) {
+    ContextBuffer buf = AllocWithGuestAllocator(ctx, &alloc, req_sz);
+    if (!GuestRange(ctx, buf.addr, req_sz)) {
+        if (alloc.allocHandler) {
+            if (buf.free_handler) ReleaseContextBuffer(ctx, buf, 0);
+            ctx->rax = buf.error;
+            SHIM_RETURN();
+        }
         buf = {recomp_vm_alloc_named_aligned(ctx, req_sz, 4096, 0x3, 0, "Ngs2System"), req_sz};
+        if (!GuestRange(ctx, buf.addr, req_sz)) {
+            NGS2_WARN(16, "system buffer allocation failed\n");
+            ctx->rax = ORBIS_NGS2_ERROR_FAIL;
+            SHIM_RETURN();
+        }
+        buf.info.hostBuffer = buf.addr;
+        buf.info.hostBufferSize = buf.size;
+        buf.vm_owned = true;
     }
 
     std::lock_guard<std::mutex> lock(g_ngs2.mtx);
@@ -1219,21 +3127,53 @@ void shim_sceNgs2SystemCreate(GuestContext *ctx) {
 
 void shim_sceNgs2SystemDestroy(GuestContext *ctx) {
     OrbisNgs2Handle h = (OrbisNgs2Handle)ctx->rdi;
-    std::lock_guard<std::mutex> lock(g_ngs2.mtx);
+    const uint64_t out_addr = ctx->rsi;
+    if (out_addr && !GuestRange(ctx, out_addr, sizeof(OrbisNgs2ContextBufferInfo))) {
+        ctx->rax = ORBIS_NGS2_ERROR_INVALID_OUT_ADDRESS;
+        SHIM_RETURN();
+    }
+    std::unique_lock<std::mutex> lock(g_ngs2.mtx);
     auto it = g_ngs2.systems.find(h);
     if (it == g_ngs2.systems.end()) {
         ctx->rax = (uint64_t)ORBIS_NGS2_ERROR_INVALID_SYSTEM_HANDLE;
         SHIM_RETURN();
     }
-
-    for (Rack* rack : it->second.racks) {
-        OrbisNgs2Handle rh = rack->handle;
-        ReleaseRack(*rack);
-        g_ngs2.racks.erase(rh);
+    if (it->second.rendering) {
+        ctx->rax = ORBIS_NGS2_ERROR_FAIL;
+        SHIM_RETURN();
     }
-    g_ngs2.systems.erase(it);
+    if (it->second.pending_rack_creates) {
+        NGS2_WARN(16, "system 0x%llx: destruction requested during rack creation\n",
+                  (unsigned long long)h);
+        ctx->rax = ORBIS_NGS2_ERROR_FAIL;
+        SHIM_RETURN();
+    }
+    for (const auto& [rack_handle, rack] : g_ngs2.racks) {
+        (void)rack_handle;
+        if (rack.system_handle == h && (rack.initializing || rack.destroying)) {
+            ctx->rax = ORBIS_NGS2_ERROR_FAIL;
+            SHIM_RETURN();
+        }
+    }
+    if (it->second.context_buffer.free_handler && !GuestBufferHandlerStackValid(ctx)) {
+        NGS2_WARN(16, "system 0x%llx: invalid guest stack for buffer release\n", (unsigned long long)h);
+        ctx->rax = ORBIS_NGS2_ERROR_FAIL;
+        SHIM_RETURN();
+    }
 
-    ctx->rax = 0;
+    for (auto& [rack_handle, rack] : g_ngs2.racks) {
+        for (Voice& voice : rack.voices) {
+            for (Port& port : voice.ports) {
+                if (rack.system_handle == h || (port.dest && port.dest->rack->system_handle == h))
+                    port.dest = nullptr;
+            }
+        }
+    }
+    for (Rack* rack : it->second.racks) rack->system_handle = 0;
+    ContextBuffer buffer = it->second.context_buffer;
+    g_ngs2.systems.erase(it);
+    lock.unlock();
+    ctx->rax = ReleaseContextBuffer(ctx, buffer, out_addr);
     SHIM_RETURN();
 }
 
@@ -1244,6 +3184,10 @@ void shim_sceNgs2SystemSetGrainSamples(GuestContext *ctx) {
     auto it = g_ngs2.systems.find(h);
     if (it == g_ngs2.systems.end()) {
         ctx->rax = (uint64_t)ORBIS_NGS2_ERROR_INVALID_SYSTEM_HANDLE;
+        SHIM_RETURN();
+    }
+    if (it->second.rendering) {
+        ctx->rax = ORBIS_NGS2_ERROR_FAIL;
         SHIM_RETURN();
     }
     if (!ValidGrain(grain)) {
@@ -1269,6 +3213,10 @@ void shim_sceNgs2SystemRender(GuestContext *ctx) {
         SHIM_RETURN();
     }
     System& sys = it->second;
+    if (sys.rendering) {
+        ctx->rax = ORBIS_NGS2_ERROR_FAIL;
+        SHIM_RETURN();
+    }
 
     const auto* bufs = (const OrbisNgs2RenderBufferInfo*)GuestRange(
         ctx, buffers_addr, (uint64_t)num_buffers * sizeof(OrbisNgs2RenderBufferInfo));
@@ -1296,7 +3244,13 @@ void shim_sceNgs2SystemRender(GuestContext *ctx) {
     }
 
     const uint64_t start = MonotonicUs();
-    Render(ctx, sys, bufs, num_buffers);
+    sys.rendering = true;
+    const uint32_t render_error = Render(ctx, sys, bufs, num_buffers, lock);
+    sys.rendering = false;
+    if (render_error) {
+        ctx->rax = render_error;
+        SHIM_RETURN();
+    }
     const uint64_t end = MonotonicUs();
     sys.render_count++;
 
@@ -1341,7 +3295,7 @@ void shim_sceNgs2RackCreateWithAllocator(GuestContext *ctx) {
         SHIM_RETURN();
     }
 
-    std::lock_guard<std::mutex> lock(g_ngs2.mtx);
+    std::unique_lock<std::mutex> lock(g_ngs2.mtx);
     auto sys_it = g_ngs2.systems.find(sys_h);
     if (sys_it == g_ngs2.systems.end()) {
         ctx->rax = (uint64_t)ORBIS_NGS2_ERROR_INVALID_SYSTEM_HANDLE;
@@ -1350,17 +3304,74 @@ void shim_sceNgs2RackCreateWithAllocator(GuestContext *ctx) {
 
     OrbisNgs2RackOption norm = NormalizeRackOption(
         opt_addr ? (const OrbisNgs2RackOption*)(ctx->mem_base + opt_addr) : nullptr, sys_it->second);
-    size_t req_sz = RackBufferSize(norm);
+    const RackModel model = IdentifyRack(ctx, rack_id, opt_addr);
+    size_t req_sz = RackBufferSize(norm, model);
+    if (!req_sz) {
+        ctx->rax = ORBIS_NGS2_ERROR_FAIL;
+        SHIM_RETURN();
+    }
+    OrbisNgs2BufferAllocator alloc{};
+    if (alloc_addr) {
+        const uint8_t* bytes = GuestRange(ctx, alloc_addr, sizeof(alloc));
+        if (!bytes) {
+            NGS2_WARN(16, "rack allocator at 0x%llx is outside guest memory\n", (unsigned long long)alloc_addr);
+            ctx->rax = ORBIS_NGS2_ERROR_FAIL;
+            SHIM_RETURN();
+        }
+        memcpy(&alloc, bytes, sizeof(alloc));
+    }
 
+    ++sys_it->second.pending_rack_creates;
+    lock.unlock();
     ContextBuffer buf;
     if (alloc_addr) {
-        buf = AllocWithGuestAllocator(ctx, (const OrbisNgs2BufferAllocator*)(ctx->mem_base + alloc_addr), req_sz);
+        buf = AllocWithGuestAllocator(ctx, &alloc, req_sz);
     }
-    if (!buf.addr) {
+    if (!buf.addr && !alloc.allocHandler) {
         buf = {recomp_vm_alloc_named_aligned(ctx, req_sz, 4096, 0x3, 0, "Ngs2Rack"), req_sz};
+        buf.info.hostBuffer = buf.addr;
+        buf.info.hostBufferSize = buf.size;
+        buf.vm_owned = true;
+    }
+    if (!buf.addr && buf.free_handler) ReleaseContextBuffer(ctx, buf, 0);
+    lock.lock();
+    sys_it = g_ngs2.systems.find(sys_h);
+    if (!GuestRange(ctx, buf.addr, req_sz)) {
+        if (sys_it != g_ngs2.systems.end()) --sys_it->second.pending_rack_creates;
+        NGS2_WARN(16, "system 0x%llx: rack buffer allocation failed\n", (unsigned long long)sys_h);
+        ctx->rax = buf.error;
+        SHIM_RETURN();
     }
 
-    OrbisNgs2Handle rack_h = RegisterRack(sys_it->second, rack_id, norm, buf);
+    OrbisNgs2Handle rack_h = RegisterRack(sys_it->second, rack_id, norm, buf, model, ctx);
+    if (!rack_h) {
+        --sys_it->second.pending_rack_creates;
+        lock.unlock();
+        ReleaseContextBuffer(ctx, buf, 0);
+        ctx->rax = ORBIS_NGS2_ERROR_FAIL;
+        SHIM_RETURN();
+    }
+    Rack& rack = g_ngs2.racks.at(rack_h);
+    const int32_t setup_result = SetupFx2Rack(ctx, rack, lock);
+    sys_it = g_ngs2.systems.find(sys_h);
+    if (setup_result != 0) {
+        CleanupFx2Rack(ctx, rack, lock);
+        ReleaseRack(rack);
+        sys_it = g_ngs2.systems.find(sys_h);
+        if (sys_it != g_ngs2.systems.end()) {
+            auto& racks = sys_it->second.racks;
+            racks.erase(std::remove(racks.begin(), racks.end(), &rack), racks.end());
+            --sys_it->second.pending_rack_creates;
+        }
+        g_ngs2.racks.erase(rack_h);
+        lock.unlock();
+        const uint32_t free_result = ReleaseContextBuffer(ctx, buf, 0);
+        if (free_result != 0)
+            NGS2_WARN(4, "failed to release rack buffer after FX2 setup error 0x%x\n", free_result);
+        ctx->rax = (uint32_t)setup_result;
+        SHIM_RETURN();
+    }
+    if (sys_it != g_ngs2.systems.end()) --sys_it->second.pending_rack_creates;
     *(OrbisNgs2Handle*)(ctx->mem_base + out_h_addr) = rack_h;
 
     fprintf(stderr, "[ngs2] RackCreateWithAllocator: sys=0x%llx, rack_id=0x%x, handle=0x%llx, voices=%u\n",
@@ -1372,7 +3383,12 @@ void shim_sceNgs2RackCreateWithAllocator(GuestContext *ctx) {
 
 void shim_sceNgs2RackDestroy(GuestContext *ctx) {
     OrbisNgs2Handle h = (OrbisNgs2Handle)ctx->rdi;
-    std::lock_guard<std::mutex> lock(g_ngs2.mtx);
+    const uint64_t out_addr = ctx->rsi;
+    if (out_addr && !GuestRange(ctx, out_addr, sizeof(OrbisNgs2ContextBufferInfo))) {
+        ctx->rax = ORBIS_NGS2_ERROR_INVALID_OUT_ADDRESS;
+        SHIM_RETURN();
+    }
+    std::unique_lock<std::mutex> lock(g_ngs2.mtx);
     auto it = g_ngs2.racks.find(h);
     if (it == g_ngs2.racks.end()) {
         ctx->rax = (uint64_t)ORBIS_NGS2_ERROR_INVALID_RACK_HANDLE;
@@ -1380,15 +3396,33 @@ void shim_sceNgs2RackDestroy(GuestContext *ctx) {
     }
 
     Rack* rack = &it->second;
+    if (rack->initializing || rack->destroying) {
+        ctx->rax = ORBIS_NGS2_ERROR_FAIL;
+        SHIM_RETURN();
+    }
+    auto system_it = g_ngs2.systems.find(rack->system_handle);
+    if (system_it != g_ngs2.systems.end() && system_it->second.rendering) {
+        ctx->rax = ORBIS_NGS2_ERROR_FAIL;
+        SHIM_RETURN();
+    }
+    if (rack->context_buffer.free_handler && !GuestBufferHandlerStackValid(ctx)) {
+        NGS2_WARN(16, "rack 0x%llx: invalid guest stack for buffer release\n", (unsigned long long)h);
+        ctx->rax = ORBIS_NGS2_ERROR_FAIL;
+        SHIM_RETURN();
+    }
+    ContextBuffer buffer = rack->context_buffer;
+    rack->destroying = true;
+    const int32_t cleanup_result = CleanupFx2Rack(ctx, *rack, lock);
     ReleaseRack(*rack);
-    auto sys_it = g_ngs2.systems.find(rack->system_handle);
-    if (sys_it != g_ngs2.systems.end()) {
-        auto& rv = sys_it->second.racks;
+    if (system_it != g_ngs2.systems.end()) {
+        auto& rv = system_it->second.racks;
         rv.erase(std::remove(rv.begin(), rv.end(), rack), rv.end());
     }
 
     g_ngs2.racks.erase(it);
-    ctx->rax = 0;
+    lock.unlock();
+    const uint32_t buffer_result = ReleaseContextBuffer(ctx, buffer, out_addr);
+    ctx->rax = cleanup_result != 0 ? (uint32_t)cleanup_result : buffer_result;
     SHIM_RETURN();
 }
 
@@ -1432,6 +3466,15 @@ void shim_sceNgs2VoiceControl(GuestContext *ctx) {
         SHIM_RETURN();
     }
     Voice& v = *it->second;
+    if (v.rack->initializing || v.rack->destroying) {
+        ctx->rax = ORBIS_NGS2_ERROR_FAIL;
+        SHIM_RETURN();
+    }
+    auto system_it = g_ngs2.systems.find(v.rack->system_handle);
+    if (system_it != g_ngs2.systems.end() && system_it->second.rendering) {
+        ctx->rax = ORBIS_NGS2_ERROR_FAIL;
+        SHIM_RETURN();
+    }
     const uint32_t state_before = v.state;
 
     for (uint32_t n = 0; param_addr && n < MaxParams; ++n) {
@@ -1443,13 +3486,64 @@ void shim_sceNgs2VoiceControl(GuestContext *ctx) {
         }
         OrbisNgs2VoiceParamHeader header;
         memcpy(&header, hp, sizeof(header));
-        const uint8_t* p = GuestRange(ctx, param_addr, header.size);
+        uint8_t* p = GuestRange(ctx, param_addr, header.size);
         if (!p || header.size < sizeof(header)) {
             NGS2_WARN(16, "voice 0x%llx: param 0x%x at 0x%llx has a bad size %u\n", (unsigned long long)v_h,
                       header.id, (unsigned long long)param_addr, header.size);
             break;
         }
-        ApplyParam(ctx, v, p, header.id, header.size);
+        if (((v.rack->rack_id == ORBIS_NGS2_RACK_ID_CUSTOM_SUBMIXER && v.rack->kind == RackKind::Submixer) ||
+             (v.rack->rack_id == ORBIS_NGS2_RACK_ID_CUSTOM_SAMPLER && v.rack->kind == RackKind::Sampler)) &&
+            (header.id & 0xffffff00u) == ORBIS_NGS2_CUSTOM_VOICE_PARAM_GAIN) {
+            if (const uint32_t err = ApplyCustomGainParam(v, p, header.id, header.size)) {
+                ctx->rax = err;
+                SHIM_RETURN();
+            }
+        } else if (v.rack->rack_id == ORBIS_NGS2_RACK_ID_CUSTOM_SAMPLER &&
+                   v.rack->kind == RackKind::Sampler &&
+                   (header.id & 0xffff7f00u) == ORBIS_NGS2_CUSTOM_VOICE_PARAM_PEAK_METER) {
+            if (const uint32_t err = ApplyCustomPeakMeterParam(v, p, header.id, header.size)) {
+                ctx->rax = err;
+                SHIM_RETURN();
+            }
+        } else if (v.rack->rack_id == ORBIS_NGS2_RACK_ID_CUSTOM_SAMPLER &&
+                   v.rack->kind == RackKind::Sampler &&
+                   (header.id & 0xffff7f00u) == ORBIS_NGS2_CUSTOM_VOICE_PARAM_DISTORTION) {
+            if (const uint32_t err = ApplyCustomDistortionParam(v, p, header.id, header.size)) {
+                ctx->rax = err;
+                SHIM_RETURN();
+            }
+        } else if (v.rack->rack_id == ORBIS_NGS2_RACK_ID_CUSTOM_SAMPLER &&
+                   v.rack->kind == RackKind::Sampler &&
+                   (header.id & 0xffff7f00u) == ORBIS_NGS2_CUSTOM_VOICE_PARAM_ENVELOPE) {
+            if (const uint32_t err = ApplyCustomEnvelopeParam(ctx, v, p, header.id, header.size)) {
+                ctx->rax = err;
+                SHIM_RETURN();
+            }
+        } else if (((v.rack->rack_id == ORBIS_NGS2_RACK_ID_CUSTOM_SAMPLER && v.rack->kind == RackKind::Sampler) ||
+                    (v.rack->rack_id == ORBIS_NGS2_RACK_ID_CUSTOM_SUBMIXER && v.rack->kind == RackKind::Submixer)) &&
+                   (header.id & 0xffff7f00u) == ORBIS_NGS2_CUSTOM_VOICE_PARAM_FILTER) {
+            if (const uint32_t err = ApplyCustomFilterParam(v, p, header.id, header.size)) {
+                ctx->rax = err;
+                SHIM_RETURN();
+            }
+        } else if (((v.rack->rack_id == ORBIS_NGS2_RACK_ID_CUSTOM_SAMPLER && v.rack->kind == RackKind::Sampler) ||
+                    (v.rack->rack_id == ORBIS_NGS2_RACK_ID_CUSTOM_SUBMIXER && v.rack->kind == RackKind::Submixer)) &&
+                   (header.id & 0xffff7f00u) == ORBIS_NGS2_CUSTOM_VOICE_PARAM_USER_FX2) {
+            if (const uint32_t err = ApplyCustomFx2Param(ctx, v, p, header.id, header.size)) {
+                ctx->rax = err;
+                SHIM_RETURN();
+            }
+        } else if (v.rack->rack_id == ORBIS_NGS2_RACK_ID_CUSTOM_SUBMIXER &&
+                   v.rack->kind == RackKind::Submixer &&
+                   (header.id & 0xffff7f00u) == ORBIS_NGS2_CUSTOM_VOICE_PARAM_REVERB) {
+            if (const uint32_t err = ApplyCustomReverbParam(v, p, header.id, header.size)) {
+                ctx->rax = err;
+                SHIM_RETURN();
+            }
+        } else {
+            ApplyParam(ctx, v, p, header.id, header.size);
+        }
         if (header.next == 0) break;
         param_addr += (int64_t)header.next;
     }
@@ -1459,8 +3553,7 @@ void shim_sceNgs2VoiceControl(GuestContext *ctx) {
     SHIM_RETURN();
 }
 
-// sceNgs2VoiceGetState(voiceHandle, state, stateSize): OrbisNgs2SamplerVoiceState for sampler
-// voices, the flags alone for the others.
+// sceNgs2VoiceGetState(voiceHandle, state, stateSize): sampler-specific layouts, or flags.
 void shim_sceNgs2VoiceGetState(GuestContext *ctx) {
     OrbisNgs2Handle v_h = (OrbisNgs2Handle)ctx->rdi;
     uint64_t state_addr = ctx->rsi;
@@ -1479,6 +3572,41 @@ void shim_sceNgs2VoiceGetState(GuestContext *ctx) {
         SHIM_RETURN();
     }
     const Voice& v = *it->second;
+
+    if (v.rack->kind == RackKind::Sampler && v.rack->rack_id == ORBIS_NGS2_RACK_ID_CUSTOM_SAMPLER) {
+        OrbisNgs2CustomSamplerVoiceState s{};
+        s.stateFlags = v.state;
+        const Sampler& smp = v.sampler;
+        s.numDecodedSamples = smp.decoded_samples;
+        s.decodedDataSize = smp.decoded_bytes;
+        if (smp.count) {
+            const QueuedBlock& q = smp.queue[smp.head];
+            s.userData = q.block.userData;
+            s.waveformData = q.data + q.block.dataOffset;
+        }
+        memset(dst, 0, state_sz);
+        memcpy(dst, &s, std::min(state_sz, sizeof(s)));
+        if (v.custom_meters) {
+            for (uint32_t i = 0; i < v.rack->num_custom_gains; ++i) {
+                const uint32_t offset = v.rack->meter_state_offset[i];
+                if (offset && offset < state_sz) {
+                    memcpy(dst + offset, &v.custom_meters[i].state,
+                           std::min(state_sz - offset, sizeof(v.custom_meters[i].state)));
+                }
+            }
+        }
+        if (v.custom_envelopes) {
+            for (uint32_t i = 0; i < v.rack->num_custom_gains; ++i) {
+                const uint32_t offset = v.rack->envelope_state_offset[i];
+                if (offset && offset < state_sz) {
+                    const OrbisNgs2CustomEnvelopeModuleState state{v.custom_envelopes[i].height, 0};
+                    memcpy(dst + offset, &state, std::min(state_sz - offset, sizeof(state)));
+                }
+            }
+        }
+        ctx->rax = 0;
+        SHIM_RETURN();
+    }
 
     OrbisNgs2SamplerVoiceState s{};
     s.stateFlags = v.state;
@@ -1519,6 +3647,83 @@ void shim_sceNgs2VoiceGetStateFlags(GuestContext *ctx) {
     }
 
     *(uint32_t*)(ctx->mem_base + flags_addr) = it->second->state;
+    ctx->rax = 0;
+    SHIM_RETURN();
+}
+
+// ATRAC9 frame outputs follow superframe geometry. This convention is based on the
+// PS5-native waveform parser and has not been verified against the PS4 library.
+// Pang passes a null units-per-frame output; optional outputs are inferred from that call.
+void shim_sceNgs2GetWaveformFrameInfo(GuestContext *ctx) {
+    const uint8_t* format_bytes = GuestRange(ctx, ctx->rdi, sizeof(OrbisNgs2WaveformFormat));
+    if (!format_bytes) {
+        ctx->rax = ORBIS_NGS2_ERROR_INVALID_WAVEFORM_FORMAT;
+        SHIM_RETURN();
+    }
+    OrbisNgs2WaveformFormat format;
+    memcpy(&format, format_bytes, sizeof(format));
+    if (format.numChannels == 0 || format.numChannels > MaxChannels ||
+        format.sampleRate == 0 || format.sampleRate > 192000) {
+        ctx->rax = ORBIS_NGS2_ERROR_INVALID_WAVEFORM_FORMAT;
+        SHIM_RETURN();
+    }
+
+    uint32_t values[4];
+    if (format.waveformType == ORBIS_NGS2_WAVEFORM_TYPE_ATRAC9) {
+        const uint32_t config = format.configData;
+        const uint32_t rate_index = (config >> 20) & 0xf;
+        const uint32_t channel_index = (config >> 17) & 0x7;
+        if ((config >> 24) != 0xfe || (config & 0x10000) || channel_index >= 6 ||
+            (uint32_t)ChannelConfigs[channel_index].ChannelCount != format.numChannels ||
+            (uint32_t)SampleRates[rate_index] != format.sampleRate) {
+            ctx->rax = ORBIS_NGS2_ERROR_INVALID_WAVEFORM_FORMAT;
+            SHIM_RETURN();
+        }
+        // The PS5-native parser only documents these three rate indices.
+        if (rate_index != 1 && rate_index != 4 && rate_index != 7) {
+            ctx->rax = ORBIS_NGS2_ERROR_INVALID_WAVEFORM_SAMPLE_RATE;
+            SHIM_RETURN();
+        }
+        const uint32_t frames = 1u << ((config >> 3) & 3);
+        const uint32_t samples = 1u << SamplingRateIndexToFrameSamplesPower[rate_index];
+        values[0] = (((config >> 5) & 0x7ff) + 1) * frames;
+        values[1] = samples * frames;
+        values[2] = frames;
+        values[3] = samples;
+    } else {
+        uint32_t bytes_per_sample;
+        switch (format.waveformType) {
+        case ORBIS_NGS2_WAVEFORM_TYPE_PCM_I16L: bytes_per_sample = 2; break;
+        case ORBIS_NGS2_WAVEFORM_TYPE_PCM_I24L: bytes_per_sample = 3; break;
+        case ORBIS_NGS2_WAVEFORM_TYPE_PCM_F32L: bytes_per_sample = 4; break;
+        default:
+            ctx->rax = ORBIS_NGS2_ERROR_UNKNOWN_WAVEFORM_FORMAT;
+            SHIM_RETURN();
+        }
+        values[0] = format.numChannels * bytes_per_sample;
+        values[1] = values[2] = 1;
+        values[3] = 0;
+    }
+
+    const uint64_t addresses[4] = {ctx->rsi, ctx->rdx, ctx->rcx, ctx->r8};
+    uint8_t* outputs[4] = {};
+    bool any_output = false;
+    for (unsigned i = 0; i < 4; ++i) {
+        if (!addresses[i]) continue;
+        any_output = true;
+        outputs[i] = GuestRange(ctx, addresses[i], sizeof(uint32_t));
+        if (!outputs[i]) {
+            ctx->rax = ORBIS_NGS2_ERROR_INVALID_OUT_ADDRESS;
+            SHIM_RETURN();
+        }
+    }
+    if (!any_output) {
+        ctx->rax = ORBIS_NGS2_ERROR_INVALID_OUT_ADDRESS;
+        SHIM_RETURN();
+    }
+    for (unsigned i = 0; i < 4; ++i) {
+        if (outputs[i]) memcpy(outputs[i], &values[i], sizeof(values[i]));
+    }
     ctx->rax = 0;
     SHIM_RETURN();
 }
@@ -1582,22 +3787,55 @@ void shim_sceNgs2RackCreate(GuestContext *ctx) {
         SHIM_RETURN();
     }
 
-    std::lock_guard<std::mutex> lock(g_ngs2.mtx);
+    std::unique_lock<std::mutex> lock(g_ngs2.mtx);
     auto sys_it = g_ngs2.systems.find(sys_h);
     if (sys_it == g_ngs2.systems.end()) {
         ctx->rax = (uint64_t)ORBIS_NGS2_ERROR_INVALID_SYSTEM_HANDLE;
         SHIM_RETURN();
     }
+    if (sys_it->second.rendering) {
+        ctx->rax = ORBIS_NGS2_ERROR_FAIL;
+        SHIM_RETURN();
+    }
 
     OrbisNgs2RackOption norm = NormalizeRackOption(
         opt_addr ? (const OrbisNgs2RackOption*)(ctx->mem_base + opt_addr) : nullptr, sys_it->second);
+    const RackModel model = IdentifyRack(ctx, rack_id, opt_addr);
     ContextBuffer buf;
-    if (uint32_t err = TakeCallerBuffer(ctx, info_addr, RackBufferSize(norm), &buf)) {
+    const size_t req_sz = RackBufferSize(norm, model);
+    if (!req_sz) {
+        ctx->rax = ORBIS_NGS2_ERROR_FAIL;
+        SHIM_RETURN();
+    }
+    if (uint32_t err = TakeCallerBuffer(ctx, info_addr, req_sz, &buf)) {
         ctx->rax = (uint64_t)err;
         SHIM_RETURN();
     }
 
-    OrbisNgs2Handle rack_h = RegisterRack(sys_it->second, rack_id, norm, buf);
+    ++sys_it->second.pending_rack_creates;
+    OrbisNgs2Handle rack_h = RegisterRack(sys_it->second, rack_id, norm, buf, model, ctx);
+    if (!rack_h) {
+        --sys_it->second.pending_rack_creates;
+        ctx->rax = ORBIS_NGS2_ERROR_FAIL;
+        SHIM_RETURN();
+    }
+    Rack& rack = g_ngs2.racks.at(rack_h);
+    const int32_t setup_result = SetupFx2Rack(ctx, rack, lock);
+    sys_it = g_ngs2.systems.find(sys_h);
+    if (setup_result != 0) {
+        CleanupFx2Rack(ctx, rack, lock);
+        ReleaseRack(rack);
+        sys_it = g_ngs2.systems.find(sys_h);
+        if (sys_it != g_ngs2.systems.end()) {
+            auto& racks = sys_it->second.racks;
+            racks.erase(std::remove(racks.begin(), racks.end(), &rack), racks.end());
+            --sys_it->second.pending_rack_creates;
+        }
+        g_ngs2.racks.erase(rack_h);
+        ctx->rax = (uint32_t)setup_result;
+        SHIM_RETURN();
+    }
+    if (sys_it != g_ngs2.systems.end()) --sys_it->second.pending_rack_creates;
     *(OrbisNgs2Handle*)(ctx->mem_base + out_h_addr) = rack_h;
     fprintf(stderr, "[ngs2] RackCreate: sys=0x%llx, rack_id=0x%x, handle=0x%llx, voices=%u, buf=0x%llx (%llu bytes)\n",
             (unsigned long long)sys_h, rack_id, (unsigned long long)rack_h, norm.maxVoices,
@@ -1631,12 +3869,23 @@ void shim_sceNgs2RackQueryBufferSize(GuestContext *ctx) {
     }
     OrbisNgs2RackOption norm{};
     if (ctx->rsi) {
-        norm = *(const OrbisNgs2RackOption*)(ctx->mem_base + ctx->rsi);
+        const uint8_t* bytes = GuestRange(ctx, ctx->rsi, sizeof(norm));
+        if (!bytes) {
+            ctx->rax = ORBIS_NGS2_ERROR_INVALID_OUT_ADDRESS;
+            SHIM_RETURN();
+        }
+        memcpy(&norm, bytes, sizeof(norm));
     }
     if (norm.maxVoices == 0) norm.maxVoices = 64;
+    const RackModel model = IdentifyRack(ctx, (uint32_t)ctx->rdi, ctx->rsi);
+    const size_t req_sz = RackBufferSize(norm, model);
+    if (!req_sz) {
+        ctx->rax = ORBIS_NGS2_ERROR_FAIL;
+        SHIM_RETURN();
+    }
     auto* out = (OrbisNgs2ContextBufferInfo*)(ctx->mem_base + ctx->rdx);
     memset(out, 0, sizeof(*out));
-    out->hostBufferSize = RackBufferSize(norm);
+    out->hostBufferSize = req_sz;
     ctx->rax = 0;
     SHIM_RETURN();
 }

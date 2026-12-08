@@ -26,6 +26,7 @@ func TestLookupShimByNID(t *testing.T) {
 		{"scePlayGoGetProgress", "-RJWNMK3fC8", "shim_scePlayGoGetProgress"},
 		{"sceRtcGetCurrentTick", "18B2NS1y9UU", "shim_sceRtcGetCurrentTick"},
 		{"sceRandomGetRandomNumber", "PI7jIZj4pcE", "shim_sceRandomGetRandomNumber"},
+		{"sceNgs2GetWaveformFrameInfo", "ekGJmmoc8j4", "shim_sceNgs2GetWaveformFrameInfo"},
 		{"_sceFiberInitializeImpl", "hVYD7Ou2pCQ", "shim_sceFiberInitializeImpl"},
 		{"sceFiberRun", "a0LLrZWac0M", "shim_sceFiberRun"},
 		{"sceFiberSwitch", "PFT2S-tJ7Uk", "shim_sceFiberSwitch"},
