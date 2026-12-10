@@ -398,7 +398,10 @@ int sceKernelMapDirectMemory(GuestContext *ctx, void **addrInOut, size_t length,
 #else
     if (alignment == 0) alignment = 4096;
 #endif
-    size_t aligned_len = (length + alignment - 1) & ~(alignment - 1);
+    // The length rounds to the 16 KiB page, not to the alignment: rounding it to the alignment (64 KiB by
+    // default) made a fixed 16 KiB request replace 64 KiB and unmap live neighbouring pages. The alignment
+    // only places non-fixed requests.
+    size_t aligned_len = (length + 16383) & ~(size_t)16383;
 
     ps4_direct_mem_init();
 
@@ -568,7 +571,10 @@ int sceKernelMapNamedFlexibleMemory(GuestContext *ctx, void **addrInOut, size_t 
 
     // In Orbis OS, flexible memory allocations are aligned to 64KB (0x10000)
     size_t alignment = 65536;
-    size_t aligned_len = (length + alignment - 1) & ~(alignment - 1);
+    // The length rounds to the 16 KiB page, not to the alignment: rounding it to the alignment (64 KiB by
+    // default) made a fixed 16 KiB request replace 64 KiB and unmap live neighbouring pages. The alignment
+    // only places non-fixed requests.
+    size_t aligned_len = (length + 16383) & ~(size_t)16383;
 
     uint64_t vaddr = (uint64_t)-1;
     if (*addrInOut != NULL) {
@@ -603,7 +609,10 @@ int sceKernelReserveVirtualRange(GuestContext *ctx, void **addrInOut, size_t len
 
     if (!ctx || !addrInOut || length == 0) return 0x80020016; // ORBIS_KERNEL_ERROR_EINVAL
     if (alignment == 0) alignment = 65536;
-    size_t aligned_len = (length + alignment - 1) & ~(alignment - 1);
+    // The length rounds to the 16 KiB page, not to the alignment: rounding it to the alignment (64 KiB by
+    // default) made a fixed 16 KiB request replace 64 KiB and unmap live neighbouring pages. The alignment
+    // only places non-fixed requests.
+    size_t aligned_len = (length + 16383) & ~(size_t)16383;
 
     uint64_t vaddr = (uint64_t)-1;
     if (*addrInOut != NULL) {
