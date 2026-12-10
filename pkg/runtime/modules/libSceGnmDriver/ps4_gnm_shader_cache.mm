@@ -29,11 +29,14 @@
 #import <Foundation/Foundation.h>
 
 #include "ps4_gnm_shader_cache.h"
+#include "ps4_gnm_blob_cache.h"
 #include "ps4_game_key.h"
 
 #include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <pthread/qos.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -151,6 +154,7 @@ struct Cache {
     std::atomic<uint64_t> lookups{0}, hits{0}, stores{0}, loaded{0}, rejected{0}, not_ready{0}, compared{0};
     std::atomic<uint64_t> load_us{0}, lookup_us{0};
     std::atomic<uint64_t> total_hits{0};
+    ps4gnm_blob_cache::Cache ram; // the files' contents (PS4_GNM_GCN_RAM_MB)
 };
 
 Cache C;
@@ -355,6 +359,10 @@ void Start(const gcn_profile& profile, const gcn_msl_options& msl) {
     }
     closedir(d);
     C.verify = getenv("PS4_GNM_GCN_CACHE_VERIFY") != nullptr;
+    if (const char* mb = getenv("PS4_GNM_GCN_RAM_MB")) {
+        const long long v = atoll(mb);
+        if (v > 0 && v <= 1024) C.ram.SetLimit((size_t)v << 20);
+    }
     C.writer = dispatch_queue_create("ps4.gnm.gcn_cache.writer", DISPATCH_QUEUE_SERIAL);
     C.enabled = true;
     fprintf(stderr, "[gnm-cache] GCN translation cache %s: %zu entries (%zu programs)\n", C.dir.c_str(), nfiles,
@@ -371,6 +379,21 @@ void Start(const gcn_profile& profile, const gcn_msl_options& msl) {
             for (const auto& [k, b] : C.buckets) n += b.entries.size();
         }
         fprintf(stderr, "[gnm-cache] warm-up: %zu entries ready in %.2f s\n", n, CFAbsoluteTimeGetCurrent() - t0);
+        if (!C.ram.Enabled()) return;
+        // Copies of the files just read (they are in the file cache now), once every entry is
+        // ready: compressing takes longer than reading them, and lookups miss until they are.
+        pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+        std::vector<std::string> names;
+        {
+            std::lock_guard<std::mutex> lk(C.mu);
+            names.assign(C.names.begin(), C.names.end());
+        }
+        std::vector<uint8_t> data;
+        for (const std::string& name : names)
+            if (ReadFile(C.dir + "/" + name, data)) C.ram.Put(name, data.data(), data.size());
+        const auto r = C.ram.Get();
+        fprintf(stderr, "[gnm-cache] %zu entries kept in memory: %.0f MB, compressed to %.0f MB (%.1f s)\n", r.blobs,
+                r.raw / 1048576.0, r.bytes / 1048576.0, CFAbsoluteTimeGetCurrent() - t0);
     }).detach();
 }
 
@@ -599,7 +622,9 @@ gcn_shader* Lookup(const Key& key, uint64_t code_addr, const uint32_t ud[16], gc
         const uint8_t* blob = nullptr;
         size_t blob_size = 0;
         uint64_t content = 0;
-        if (ReadFile(path, data) && ParseFile(data, &k, &blob, &blob_size, &content) && SameKey(k, key) &&
+        // (a copy in memory is checked like the file)
+        if ((C.ram.Get(found_name, &data) || ReadFile(path, data)) &&
+            ParseFile(data, &k, &blob, &blob_size, &content) && SameKey(k, key) &&
             gcn_shader_deserialize(blob, blob_size, code_addr, &hit, nullptr, 0) == GCN_OK)
             MarkUsed(path);
     }
@@ -647,7 +672,7 @@ void Store(const Key& key, const gcn_shader* sh) {
         }
     }
     C.stores++;
-    const std::string path = C.dir + "/" + name;
+    const std::string fname = name, path = C.dir + "/" + name;
     dispatch_async(C.writer, ^{
         char tmp[1200];
         snprintf(tmp, sizeof(tmp), "%s.tmp%d", path.c_str(), (int)getpid());
@@ -658,6 +683,12 @@ void Store(const Key& key, const gcn_shader* sh) {
         if (!ok) {
             unlink(tmp);
             fprintf(stderr, "[gnm-cache] could not write %s\n", path.c_str());
+        }
+        if (C.ram.Enabled()) {
+            std::vector<uint8_t> all(sizeof(h) + size);
+            memcpy(all.data(), &h, sizeof(h));
+            memcpy(all.data() + sizeof(h), data, size);
+            C.ram.Put(fname, all.data(), all.size());
         }
         free(data);
     });

@@ -311,8 +311,10 @@ Progress RunPipelines(id<MTLDevice> dev, const std::vector<std::string>& states,
                         uint64_t k[2];
                         memcpy(k, key.data(), sizeof(k));
                         MTLComputePipelineDescriptor* d = [MTLComputePipelineDescriptor new];
-                        d.computeFunction = fns.Get(k[0], ls::kKernel);
-                        missing = !d.computeFunction;
+                        // (Metal ends the process if the function is nil)
+                        id<MTLFunction> fn = fns.Get(k[0], ls::kKernel);
+                        missing = !fn;
+                        if (fn) d.computeFunction = fn;
                         if (k[1] > 0 && k[1] <= 1024) d.maxTotalThreadsPerThreadgroup = (NSUInteger)k[1];
                         // built here first: the archive adds on one thread, from Metal's cache then
                         ok = !missing && [dev newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone
