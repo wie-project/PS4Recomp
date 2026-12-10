@@ -245,6 +245,7 @@ typedef struct OrbisNgs2WaveformInfo {
 #define ORBIS_NGS2_WAVEFORM_TYPE_PCM_I16L 0x12
 #define ORBIS_NGS2_WAVEFORM_TYPE_PCM_I24L 0x14
 #define ORBIS_NGS2_WAVEFORM_TYPE_PCM_F32L 0x18
+#define ORBIS_NGS2_WAVEFORM_TYPE_VAG 0x1C // PlayStation ADPCM: VAG and its extension HE-VAG
 #define ORBIS_NGS2_WAVEFORM_TYPE_ATRAC9 0x40
 
 // sceNgs2VoiceControl parameter ids. Common to every voice:
@@ -262,6 +263,9 @@ typedef struct OrbisNgs2WaveformInfo {
 #define ORBIS_NGS2_CUSTOM_SAMPLER_VOICE_PARAM_PITCH 0x40010005
 // Submixer voices:
 #define ORBIS_NGS2_SUBMIXER_VOICE_PARAM_SETUP 0x20000000
+#define ORBIS_NGS2_SUBMIXER_VOICE_PARAM_USER_FX 0x20000004
+#define ORBIS_NGS2_REVERB_VOICE_PARAM_SETUP 0x20010000
+#define ORBIS_NGS2_REVERB_VOICE_PARAM_I3DL2 0x20010001
 #define ORBIS_NGS2_CUSTOM_SUBMIXER_VOICE_PARAM_SETUP 0x40020000
 #define ORBIS_NGS2_CUSTOM_MODULE_ID_ENVELOPE 0x10
 #define ORBIS_NGS2_CUSTOM_VOICE_PARAM_ENVELOPE 0x40001000
@@ -287,6 +291,11 @@ typedef struct OrbisNgs2WaveformInfo {
 #define ORBIS_NGS2_CUSTOM_MODULE_ID_USER_FX2 0x1f
 #define ORBIS_NGS2_CUSTOM_MODULE_ID_REVERB 0x1b
 #define ORBIS_NGS2_CUSTOM_VOICE_PARAM_REVERB 0x40001b00
+#define ORBIS_NGS2_CUSTOM_MODULE_ID_DELAY 0x1d
+#define ORBIS_NGS2_CUSTOM_VOICE_PARAM_DELAY 0x40001d00
+#define ORBIS_NGS2_CUSTOM_DELAY_MAX_TAPS 8
+#define ORBIS_NGS2_CUSTOM_DELAY_FLAG_LOWPASS 0x1   // lowpassFc filters the delayed signal
+#define ORBIS_NGS2_CUSTOM_DELAY_FLAG_INPUT_MIX 0x2 // inputMixLevels applies (else 1 per channel)
 #define ORBIS_NGS2_CUSTOM_VOICE_PARAM_USER_FX2 0x40001f00
 #define ORBIS_NGS2_CUSTOM_VOICE_PARAM_PEAK_METER 0x40001800
 // Mastering voices:
@@ -365,6 +374,24 @@ typedef struct OrbisNgs2SubmixerVoiceSetupParam {
     uint32_t numIoChannels;
     uint32_t flags;
 } OrbisNgs2SubmixerVoiceSetupParam;
+
+// A title's own effect on a submixer: called with an OrbisNgs2UserFxProcessContext on every render.
+typedef struct OrbisNgs2SubmixerVoiceUserFxParam {
+    OrbisNgs2VoiceParamHeader header;
+    uint64_t handler; // 0: none
+    uint64_t userData[3];
+} OrbisNgs2SubmixerVoiceUserFxParam;
+
+typedef struct OrbisNgs2UserFxProcessContext {
+    // float *[16]: 8 channels of the bus, processed in place, then 8 of its second input, the side
+    // chain. numGrainSamples samples each.
+    uint64_t channelData;
+    uint64_t userData[3];
+    uint32_t flags;
+    uint32_t numChannels;
+    uint32_t numGrainSamples;
+    uint32_t sampleRate;
+} OrbisNgs2UserFxProcessContext;
 
 typedef struct OrbisNgs2CustomSubmixerVoiceSetupParam {
     OrbisNgs2VoiceParamHeader header;
@@ -470,6 +497,25 @@ typedef struct OrbisNgs2CustomVoiceReverbParam {
     OrbisNgs2CustomReverbParam reverb;
 } OrbisNgs2CustomVoiceReverbParam;
 
+typedef struct OrbisNgs2CustomDelayTap {
+    float level;
+    float delayTime; // ms
+} OrbisNgs2CustomDelayTap;
+
+typedef struct OrbisNgs2CustomVoiceDelayParam {
+    OrbisNgs2VoiceParamHeader header;
+    float dryLevel;
+    float wetLevel;
+    float inputLevel;
+    float feedbackLevel;
+    float lowpassFc; // Hz
+    uint32_t numTaps;
+    OrbisNgs2CustomDelayTap taps[ORBIS_NGS2_CUSTOM_DELAY_MAX_TAPS];
+    float inputMixLevels[8];
+    uint32_t channelMask; // channels with no delayed part
+    uint32_t flags;
+} OrbisNgs2CustomVoiceDelayParam;
+
 typedef struct OrbisNgs2CustomVoiceFx2Param {
     OrbisNgs2VoiceParamHeader header;
     uint64_t data;
@@ -573,6 +619,8 @@ typedef struct Ps4Ngs2Perf {
     uint64_t voice_underruns; // a playing sampler voice's queue ran dry before its end of data
     uint64_t atrac9_errors;   // ATRAC9 frames libatrac9 rejected (the rest of the block skipped)
     uint64_t dropped_blocks;  // waveform blocks that found the voice's queue full
+    uint64_t user_fx_calls;   // title effects run on submixers (PS4_NGS2_USERFX)
+    uint64_t user_fx_errors;  // of those, not run or their output dropped
 } Ps4Ngs2Perf;
 void ps4_ngs2_perf_totals(Ps4Ngs2Perf *out);
 
