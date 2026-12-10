@@ -816,15 +816,12 @@ func (l *Arm64Lifter) liftVphsubd(inst disasm.Instruction, nextPC uint64, lines 
 		lines = append(lines, "    ldr q30, [x28, x16]")
 	}
 
+	// dst = (s1[0]-s1[1], s1[2]-s1[3], s2[0]-s2[1], s2[2]-s2[3]): uzp1 gathers the even
+	// elements of s1:s2, uzp2 the odd ones.
 	lines = append(lines,
-		fmt.Sprintf("    trn1 v20.4s, %s.4s, %s.4s", s1LowV, s1LowV),
-		fmt.Sprintf("    trn2 v21.4s, %s.4s, %s.4s", s1LowV, s1LowV),
-		"    sub  v22.4s, v20.4s, v21.4s",
-		fmt.Sprintf("    trn1 v20.4s, %s.4s, %s.4s", s2Low, s2Low),
-		fmt.Sprintf("    trn2 v21.4s, %s.4s, %s.4s", s2Low, s2Low),
-		"    sub  v23.4s, v20.4s, v21.4s",
-		fmt.Sprintf("    mov  %s.d[0], v22.d[0]", dLowV),
-		fmt.Sprintf("    mov  %s.d[1], v23.d[0]", dLowV),
+		fmt.Sprintf("    uzp1 v20.4s, %s.4s, %s.4s", s1LowV, s2Low),
+		fmt.Sprintf("    uzp2 v21.4s, %s.4s, %s.4s", s1LowV, s2Low),
+		fmt.Sprintf("    sub  %s.4s, v20.4s, v21.4s", dLowV),
 	)
 	if isAvx {
 		lines = append(lines, fmt.Sprintf("    movi %s.16b, #0", dHighV))

@@ -2815,8 +2815,12 @@ func (l *Arm64Lifter) liftVpermil(inst disasm.Instruction, nextPC uint64, isDoub
 			lines = append(lines, fmt.Sprintf("    mov %s.16b, v18.16b", dLowV))
 
 			if isYmm {
-				lines = append(lines, fmt.Sprintf("    mov v19.d[0], %s.d[%d]", sHigh, sel0))
-				lines = append(lines, fmt.Sprintf("    mov v19.d[1], %s.d[%d]", sHigh, sel1))
+				// the upper lane has its own selectors: imm bits 2 and 3 (VPERMILPS reuses
+				// the low lane's selectors, VPERMILPD does not)
+				sel2 := (imm8 >> 2) & 1
+				sel3 := (imm8 >> 3) & 1
+				lines = append(lines, fmt.Sprintf("    mov v19.d[0], %s.d[%d]", sHigh, sel2))
+				lines = append(lines, fmt.Sprintf("    mov v19.d[1], %s.d[%d]", sHigh, sel3))
 				lines = append(lines, fmt.Sprintf("    mov %s.16b, v19.16b", dHighV))
 			} else {
 				lines = append(lines, fmt.Sprintf("    movi %s.16b, #0", dHighV))
@@ -3522,60 +3526,86 @@ func (l *Arm64Lifter) liftFpVectorCmp(inst disasm.Instruction, nextPC uint64, li
 		return lines, nil
 	}
 
-	pred := uint8(imm) & 7
+	// VEX predicates 0-31: bit 4 only selects signalling vs quiet (same results); 0-7 are the
+	// SSE ones, 8-15 their NaN-flipped twins plus FALSE (11) and TRUE (15).
+	pred := uint8(imm) & 0xf
+	if !isAvx {
+		pred &= 7
+	}
 	lane := "4s"
 	if isDouble {
 		lane = "2d"
 	}
 
 	emitCompare := func(targetV, op1V, op2V string) {
-		switch pred {
-		case 0: // EQ
-			lines = append(lines, fmt.Sprintf("    fcmeq %s.%s, %s.%s, %s.%s", targetV, lane, op1V, lane, op2V, lane))
-		case 1: // LT: op1 < op2  ==  op2 > op1
-			lines = append(lines, fmt.Sprintf("    fcmgt %s.%s, %s.%s, %s.%s", targetV, lane, op2V, lane, op1V, lane))
-		case 2: // LE: op1 <= op2 ==  op2 >= op1
-			lines = append(lines, fmt.Sprintf("    fcmge %s.%s, %s.%s, %s.%s", targetV, lane, op2V, lane, op1V, lane))
-		case 3: // UNORD: isnan(op1) || isnan(op2)
+		// ord: v28 = !isnan(op1) && !isnan(op2) (targetV may alias op1V/op2V: computed first)
+		ord := func() {
 			lines = append(lines,
 				fmt.Sprintf("    fcmeq v28.%s, %s.%s, %s.%s", lane, op1V, lane, op1V, lane),
 				fmt.Sprintf("    fcmeq v29.%s, %s.%s, %s.%s", lane, op2V, lane, op2V, lane),
 				"    and v28.16b, v28.16b, v29.16b",
-				fmt.Sprintf("    mvn %s.16b, v28.16b", targetV),
 			)
-		case 4: // NEQ
-			lines = append(lines,
-				fmt.Sprintf("    fcmeq %s.%s, %s.%s, %s.%s", targetV, lane, op1V, lane, op2V, lane),
-				fmt.Sprintf("    mvn %s.16b, %s.16b", targetV, targetV),
-			)
-		case 5: // NLT: !(op1 < op2) == !(op2 > op1)
-			lines = append(lines,
-				fmt.Sprintf("    fcmgt %s.%s, %s.%s, %s.%s", targetV, lane, op2V, lane, op1V, lane),
-				fmt.Sprintf("    mvn %s.16b, %s.16b", targetV, targetV),
-			)
-		case 6: // NLE: !(op1 <= op2) == !(op2 >= op1)
-			lines = append(lines,
-				fmt.Sprintf("    fcmge %s.%s, %s.%s, %s.%s", targetV, lane, op2V, lane, op1V, lane),
-				fmt.Sprintf("    mvn %s.16b, %s.16b", targetV, targetV),
-			)
-		case 7: // ORD: !isnan(op1) && !isnan(op2)
-			lines = append(lines,
-				fmt.Sprintf("    fcmeq v28.%s, %s.%s, %s.%s", lane, op1V, lane, op1V, lane),
-				fmt.Sprintf("    fcmeq v29.%s, %s.%s, %s.%s", lane, op2V, lane, op2V, lane),
-				fmt.Sprintf("    and %s.16b, v28.16b, v29.16b", targetV),
-			)
+		}
+		cmp := func(insn, a, b string) {
+			lines = append(lines, fmt.Sprintf("    %s %s.%s, %s.%s, %s.%s", insn, targetV, lane, a, lane, b, lane))
+		}
+		not := func() { lines = append(lines, fmt.Sprintf("    mvn %s.16b, %s.16b", targetV, targetV)) }
+		switch pred {
+		case 0: // EQ_OQ
+			cmp("fcmeq", op1V, op2V)
+		case 1: // LT_OS: op2 > op1
+			cmp("fcmgt", op2V, op1V)
+		case 2: // LE_OS: op2 >= op1
+			cmp("fcmge", op2V, op1V)
+		case 3: // UNORD
+			ord()
+			lines = append(lines, fmt.Sprintf("    mvn %s.16b, v28.16b", targetV))
+		case 4: // NEQ_UQ
+			cmp("fcmeq", op1V, op2V)
+			not()
+		case 5: // NLT_US: !(op2 > op1)
+			cmp("fcmgt", op2V, op1V)
+			not()
+		case 6: // NLE_US: !(op2 >= op1)
+			cmp("fcmge", op2V, op1V)
+			not()
+		case 7: // ORD
+			ord()
+			lines = append(lines, fmt.Sprintf("    mov %s.16b, v28.16b", targetV))
+		case 8: // EQ_UQ: equal or unordered
+			ord()
+			cmp("fcmeq", op1V, op2V)
+			lines = append(lines, fmt.Sprintf("    orn %s.16b, %s.16b, v28.16b", targetV, targetV))
+		case 9: // NGE_UQ: !(op1 >= op2)
+			cmp("fcmge", op1V, op2V)
+			not()
+		case 10: // NGT_UQ: !(op1 > op2)
+			cmp("fcmgt", op1V, op2V)
+			not()
+		case 11: // FALSE_OQ
+			lines = append(lines, fmt.Sprintf("    movi %s.16b, #0", targetV))
+		case 12: // NEQ_OQ: ordered and not equal
+			ord()
+			cmp("fcmeq", op1V, op2V)
+			lines = append(lines, fmt.Sprintf("    bic %s.16b, v28.16b, %s.16b", targetV, targetV))
+		case 13: // GE_OQ
+			cmp("fcmge", op1V, op2V)
+		case 14: // GT_OQ
+			cmp("fcmgt", op1V, op2V)
+		case 15: // TRUE_UQ
+			lines = append(lines, fmt.Sprintf("    movi %s.2d, #0xffffffffffffffff", targetV))
 		}
 	}
 
 	if isScalar {
-		emitCompare("v28", s1LowV, s2LowV)
+		emitCompare("v27", s1LowV, s2LowV)
 		if isDouble {
-			lines = append(lines, fmt.Sprintf("    mov %s.d[0], v28.d[0]", dLowV))
+			lines = append(lines, fmt.Sprintf("    mov %s.d[0], v27.d[0]", dLowV))
 			if isAvx {
 				lines = append(lines, fmt.Sprintf("    mov %s.d[1], %s.d[1]", dLowV, s1LowV))
 			}
 		} else {
-			lines = append(lines, fmt.Sprintf("    mov %s.s[0], v28.s[0]", dLowV))
+			lines = append(lines, fmt.Sprintf("    mov %s.s[0], v27.s[0]", dLowV))
 			if isAvx {
 				lines = append(lines,
 					fmt.Sprintf("    mov %s.s[1], %s.s[1]", dLowV, s1LowV),
