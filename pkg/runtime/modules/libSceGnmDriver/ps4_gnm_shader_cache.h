@@ -46,6 +46,8 @@ std::string TitleDir();
 // on a background thread.
 void Start(const gcn_profile& profile, const gcn_msl_options& msl);
 bool Enabled();
+// Where this build of the translator with its settings keeps its entries; empty: not enabled.
+std::string Dir();
 bool VerifyMode();
 
 // Builds the key of the program at code_addr (reads its code through `read`). False when the

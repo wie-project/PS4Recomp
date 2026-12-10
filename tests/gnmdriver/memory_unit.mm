@@ -101,6 +101,21 @@ static void TestRule() {
     CHECK(ar::EstimateBytes(3500000, 64) >= 7 * M && ar::EstimateBytes(3500000, 64) < 16 * M);
 }
 
+// Which pipelines are built while the frame stands still.
+static void TestInFrame() {
+    for (int i = 0; i < 32; ++i) {
+        const bool archive = i & 1, archived = archive && (i & 2), listed = i & 4, closed = archive && !archived && (i & 8), trust = i & 16;
+        // a draw that cannot be left out never waits for the background
+        CHECK(ar::BuiltInFrame(false, archive, archived, listed, closed, trust));
+        const bool now = ar::BuiltInFrame(true, archive, archived, listed, closed, trust);
+        if (!trust && archive) CHECK(now == archived); // the list alone proves nothing (its files put aside, deleted, lost)
+        else CHECK(now == (listed && !closed));        // as before; without an archive the list is all there is
+        if (closed) CHECK(!now);                       // a closed file is opened in the background
+    }
+    CHECK(!ar::BuiltInFrame(true, true, false, true, false, false)); // the case that made the long frames
+    CHECK(ar::BuiltInFrame(true, true, false, true, false, true));
+}
+
 static void TestDemand() {
     using F = std::vector<ar::DemandFile>;
     using L = std::vector<int>;
@@ -203,6 +218,7 @@ int main(int argc, char** argv) {
     TestOverlap();
     TestMapLine();
     TestRule();
+    TestInFrame();
     TestDemand();
     if (argc > 1) {
         for (const char* step : {"write", "closed", "bulk"}) {

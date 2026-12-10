@@ -376,6 +376,9 @@ struct ImageDesc {
     uint32_t width = 0, height = 0, depth = 0;        // texels (+1 applied; depth=1 if not 3D)
     uint32_t pitch = 0;                               // texels (PITCH+1)
     uint32_t base_level = 0, last_level = 0;
+    // The levels before this one are left out of the Metal texture (LevelsLeftOut): its level n is
+    // level first_level + n of the T#.
+    uint32_t first_level = 0;
     uint32_t base_array = 0, last_array = 0;
     // num_layers: the slices the image has and its Metal texture holds (depth + 1, 6 per cube,
     // 1 for 3D); layout_layers: the slices of its guest layout, num_layers padded to a power of
@@ -402,6 +405,13 @@ struct ImageDesc {
     uint32_t NumViewLayers(bool is_array) const;
 };
 bool DecodeImage(const uint32_t* dwords, uint32_t num_dwords, ImageDesc* out);
+// ImageDesc::first_level. A title that streams its textures reserves the address range of all levels,
+// maps memory for the small ones at its end, and says in the T# where those begin (BASE_LEVEL). A Metal
+// texture with every level took up to 64 times the memory that has contents, and filling it from the
+// levels nothing is mapped for made the host give memory to their pages. So the levels before
+// BASE_LEVEL of a sampled 2D block-compressed surface are left out; another BASE_LEVEL is another
+// texture. PS4_GNM_TEX_ALL_LEVELS=1: none are.
+uint32_t LevelsLeftOut(const ImageDesc& img);
 // A store to mip level N of a chain: the renderer keeps every level as a GPU texture of its own at the
 // level's address. Turns `img` into the one-level image of its base level; other images stay as they are.
 void SelectMipLevel(ImageDesc* img);
@@ -838,6 +848,7 @@ public:
         SurfaceDesc surf;
         SurfaceLayout layout;
         uint32_t width = 0, height = 0, depth = 1, levels = 1, layers = 1, tex_type = 0;
+        uint32_t first_level = 0; // ImageDesc::first_level
         uint32_t bytes_per_block = 0, block_width = 1, block_height = 1;
     };
     id<MTLTexture> GetTextureForGpuUpload(const ImageDesc& img, uint64_t write_epoch, uint64_t upload_epoch,
@@ -1141,6 +1152,7 @@ private:
     TargetUsage target_usage_;
     std::atomic<int64_t> lean_n_{0}; // entries with Entry::lean
     std::atomic<uint64_t> usage_upgrades_{0}, late_views_{0};
+    uint64_t ReadableBytesOf(const Entry* e, uint64_t max_avail) const;
     bool ComputeGuestDigestLocked(Entry* e, uint64_t* out);
     id<MTLTexture> GetTextureImpl(const ImageDesc& img, const uint64_t* gpu_epochs, GpuUpload* up,
                                   uint64_t refresh_min_bytes = 0);

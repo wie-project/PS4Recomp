@@ -87,7 +87,18 @@ void Attach(MTLComputePipelineDescriptor* d);
 bool Contains(uint64_t stable_key);
 // True if only a file that stays closed holds the pipeline: building it takes as long as a new one.
 bool InClosedFile(uint64_t stable_key);
-// Builds such a pipeline without the caller waiting: a utility-priority queue opens its file and loads it, or,
+// Whether the renderer builds a pipeline inside the frame, or in the background with its draw left out
+// meanwhile. Inside the frame only what is quick there, i.e. what an open archive holds (`archived`): the
+// list of pipelines built by earlier sessions (`listed`) also names those whose archive is closed, was
+// deleted or was never written, and they take Metal 20 to 90 ms each. Without an archive the list is all
+// there is to go by. A pass without depth is drawn once for the whole screen and may not be left out.
+// trust_list: PS4_GNM_PSO_TRUST_LIST=1, every listed one inside the frame, as before.
+inline bool BuiltInFrame(bool can_wait, bool archive, bool archived, bool listed, bool closed, bool trust_list) {
+    if (!can_wait) return true;
+    if (trust_list || !archive) return listed && !closed;
+    return archived;
+}
+// Builds such a pipeline without the caller waiting: a queue of its own opens its file and loads it, or,
 // if the file takes more than a quarter of the cap (PS4_GNM_PSO_DEMAND_MB, default 256; 0: never opened),
 // Metal compiles it in the background. done runs on another thread.
 void BuildClosed(uint64_t stable_key, MTLRenderPipelineDescriptor* d, void (^done)(id<MTLRenderPipelineState>, NSError*));

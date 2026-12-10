@@ -564,8 +564,9 @@ bool InClosedFile(uint64_t key) {
 namespace {
 // Closed files opened for single pipelines (BuildClosed). Everything but the counters: on q only.
 struct Demand {
+    // (a draw waits for what it loads, for some milliseconds a frame: not on an efficiency core)
     dispatch_queue_t q = dispatch_queue_create(
-        "ps4.gnm.pso_demand", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+        "ps4.gnm.pso_demand", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
     std::vector<DemandFile> open;
     std::unordered_map<int, id<MTLBinaryArchive>> archives;
     bool timer = false;

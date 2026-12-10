@@ -331,7 +331,7 @@ uint32_t sceGnmDispatchInitDefaultHardwareState(uint32_t *cmdbuf, uint32_t size)
     *cur++ = 0x170u;
 
     // AcquireMem
-    *cur++ = PM4_TYPE3_HEADER(PM4_IT_ACQUIRE_MEM, 6, 0, 0);
+    *cur++ = PM4_TYPE3_HEADER(PM4_IT_ACQUIRE_MEM, 5, 0, 0);
     *cur++ = 0x28000000u;
     *cur++ = 0u;
     *cur++ = 0u;
@@ -862,7 +862,10 @@ int32_t sceGnmComputeWaitOnAddress(uint32_t *cmdbuf, uint32_t size, uint64_t add
     cmdbuf[11] = 0x0u;
     cmdbuf[12] = 0x0u;
     cmdbuf[13] = 0x0u;
-    return 0x0e;
+    // Like every packet writer: 0, not the packet's size. The guest's command buffer moves on only
+    // after a 0; after anything else the next packet is written over this wait, and the compute
+    // queue runs before the graphics work it is meant to wait for.
+    return ORBIS_GNM_OK;
 }
 
 int32_t sceGnmGetLastWaitedAddress(void) {
