@@ -15,13 +15,17 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <mutex>
+#include <map>
 #include <set>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
 #include <unistd.h>
+#include <unordered_map>
 #include <utility>
+#include <memory>
+#include <vector>
 
 namespace ps4gnm_lib_store {
 namespace {
@@ -85,6 +89,10 @@ struct StoreState {
     std::set<std::pair<uint64_t, uint64_t>> present, pending, touched;
     // entries that already counted toward the circuit breaker (each counts once per session)
     std::set<std::pair<uint64_t, uint64_t>> counted;
+    // canonical text hash, stage -> the entry's key (aliases.bin); the entries that have one
+    std::map<std::pair<std::pair<uint64_t, uint64_t>, uint32_t>, Key> aliases;
+    std::set<std::pair<uint64_t, uint64_t>> aliased;
+    std::unordered_set<uint64_t> keep; // SetProtected
     uint64_t bytes = 0;             // size of the entries on disk
     bool full = false;              // over the budget: no more writes this session
     std::atomic<bool> preparing{false}; // SetPreparing
@@ -163,21 +171,60 @@ bool StaleTemp(const char* name) {
     return pid != getpid() && kill((pid_t)pid, 0) == -1 && errno == ESRCH;
 }
 
-// Deletes the entries (and temporaries) of other configurations under root.
+constexpr const char* kManifest = "/config";
+constexpr const char* kAliases = "/aliases.bin";
+struct AliasRecord {
+    uint64_t c1, c2, h1, h2;
+    uint32_t len, stage;
+};
+static_assert(sizeof(AliasRecord) == 40, "alias record layout");
+
+std::string ReadText(const std::string& path) {
+    std::string s;
+    if (FILE* f = fopen(path.c_str(), "rb")) {
+        char b[4096];
+        for (size_t n; (n = fread(b, 1, sizeof(b), f)) > 0;) s.append(b, n);
+        fclose(f);
+    }
+    return s;
+}
+
+void WriteText(const std::string& path, const std::string& s) {
+    const std::string tmp = path + ".tmp" + std::to_string((int)getpid());
+    if (WriteAll(tmp, std::vector<uint8_t>(s.begin(), s.end())) && rename(tmp.c_str(), path.c_str()) == 0) return;
+    unlink(tmp.c_str());
+}
+
+// Configuration directories under root other than keep, the most recently changed first.
+std::vector<std::string> OtherConfigs(const std::string& root, const std::string& keep) {
+    std::vector<std::pair<time_t, std::string>> v;
+    if (DIR* d = opendir(root.c_str())) {
+        while (dirent* de = readdir(d)) {
+            struct stat st;
+            if (strlen(de->d_name) == 16 && IsHex(de->d_name, 16) && keep != de->d_name &&
+                stat((root + "/" + de->d_name).c_str(), &st) == 0)
+                v.push_back({st.st_mtimespec.tv_sec, de->d_name});
+        }
+        closedir(d);
+    }
+    std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::vector<std::string> out;
+    for (const auto& e : v) out.push_back(e.second);
+    return out;
+}
+
+// Deletes the entries (and temporaries) of all but the newest other configurations under root.
 void RemoveOtherConfigs(const std::string& root, const std::string& keep) {
-    DIR* d = opendir(root.c_str());
-    if (!d) return;
-    std::vector<std::string> other;
-    while (dirent* de = readdir(d))
-        if (strlen(de->d_name) == 16 && IsHex(de->d_name, 16) && keep != de->d_name) other.push_back(de->d_name);
-    closedir(d);
-    for (const std::string& o : other) {
+    const std::vector<std::string> other = OtherConfigs(root, keep);
+    for (size_t i = kMaxOtherConfigs; i < other.size(); ++i) {
+        const std::string& o = other[i];
         const std::string p = root + "/" + o;
         DIR* sd = opendir(p.c_str());
         if (!sd) continue;
         size_t removed = 0;
         while (dirent* de = readdir(sd)) {
-            if (EndsWith(de->d_name, kSuffix) || strstr(de->d_name, ".tmp")) {
+            if (EndsWith(de->d_name, kSuffix) || strstr(de->d_name, ".tmp") || !strcmp(de->d_name, kManifest + 1) ||
+                !strcmp(de->d_name, kAliases + 1)) {
                 unlink((p + "/" + de->d_name).c_str());
                 removed++;
             }
@@ -185,6 +232,36 @@ void RemoveOtherConfigs(const std::string& root, const std::string& keep) {
         closedir(sd);
         rmdir(p.c_str());
         fprintf(stderr, "[gnm-lib-store] removed %zu entries of another configuration (%s)\n", removed, o.c_str());
+    }
+}
+
+// The directory of this configuration does not exist: an earlier OS build's that may serve it becomes it.
+void TakeOver(const std::string& root, const std::string& config, const std::string& manifest) {
+    struct stat st;
+    const std::string dir = root + "/" + config;
+    if (stat(dir.c_str(), &st) == 0) return;
+    for (const std::string& o : OtherConfigs(root, config)) {
+        const std::string old = ReadText(root + "/" + o + kManifest);
+        if (!MayFollow(old, manifest) || rename((root + "/" + o).c_str(), dir.c_str()) != 0) continue;
+        fprintf(stderr, "[gnm-lib-store] the libraries of an earlier system build (%s) are kept\n", o.c_str());
+        return;
+    }
+}
+
+void LoadAliases() {
+    G.aliases.clear();
+    G.aliased.clear();
+    const std::string b = ReadText(G.dir + kAliases);
+    for (size_t at = 0; at + sizeof(AliasRecord) <= b.size(); at += sizeof(AliasRecord)) {
+        AliasRecord r;
+        memcpy(&r, b.data() + at, sizeof(r));
+        if (r.stage < kVertex || r.stage > kKernel) continue;
+        Key k;
+        k.h1 = r.h1;
+        k.h2 = r.h2;
+        k.len = r.len;
+        G.aliases[{{r.c1, r.c2}, r.stage}] = k;
+        G.aliased.insert(Id(k));
     }
 }
 
@@ -329,6 +406,88 @@ Key MakeKey(const char* msl, size_t len) {
     return k;
 }
 
+std::string CanonicalText(const char* msl, size_t len) {
+    const auto word = [](char c) { return isalnum((unsigned char)c) || c == '_'; };
+    std::string out;
+    out.reserve(len);
+    std::unordered_map<std::string, uint32_t> names;
+    bool gap = false; // blanks since the last token
+    const auto put = [&](const char* p, size_t n) {
+        // a blank means something only between two words, and between operators ("a - -b")
+        if (gap && !out.empty()) out += ' ';
+        gap = false;
+        out.append(p, n);
+    };
+    bool line_start = true;
+    for (size_t i = 0; i < len;) {
+        const char c = msl[i];
+        if (c == '\n') {
+            // only a directive's end means something; other line ends are blanks
+            gap = true;
+            line_start = true;
+            ++i;
+        } else if (isspace((unsigned char)c)) {
+            gap = true;
+            ++i;
+        } else if (c == '/' && i + 1 < len && msl[i + 1] == '/') {
+            while (i < len && msl[i] != '\n') ++i;
+            gap = true;
+        } else if (c == '/' && i + 1 < len && msl[i + 1] == '*') {
+            for (i += 2; i + 1 < len && !(msl[i] == '*' && msl[i + 1] == '/');) ++i;
+            i = std::min(len, i + 2);
+            gap = true;
+        } else if (c == '#' && line_start) {
+            size_t end = i;
+            while (end < len && msl[end] != '\n') ++end;
+            size_t d = i + 1;
+            while (d < end && (msl[d] == ' ' || msl[d] == '\t')) ++d;
+            const bool mark = (end - d >= 4 && !strncmp(msl + d, "line", 4)) || (d < end && isdigit((unsigned char)msl[d]));
+            if (!mark) {
+                out += '\n';
+                out.append(msl + i, end - i);
+                out += '\n';
+            }
+            gap = false;
+            i = end;
+        } else if (c == '"') {
+            size_t end = i + 1;
+            while (end < len && msl[end] != '"' && msl[end] != '\n') end += msl[end] == '\\' ? 2 : 1;
+            end = std::min(len, end + 1);
+            std::string lit(msl + i, end - i);
+            // the loop budget's log names the text by its hash (ps4_gnm_loop_budget.h)
+            const size_t at = lit.find("(msl ");
+            if (at != std::string::npos && lit.size() >= at + 21 && IsHex(lit.c_str() + at + 5, 16)) lit.replace(at + 5, 16, "#");
+            put(lit.data(), lit.size());
+            i = end;
+            line_start = false;
+        } else if (word(c)) {
+            size_t end = i;
+            while (end < len && word(msl[end])) ++end;
+            bool numbered = c == '_' && end - i > 1;
+            for (size_t k = i + 1; numbered && k < end; ++k) numbered = isdigit((unsigned char)msl[k]);
+            if (numbered) {
+                const auto it = names.emplace(std::string(msl + i, end - i), (uint32_t)names.size()).first;
+                const std::string n = "\x01" + std::to_string(it->second);
+                put(n.data(), n.size());
+            } else {
+                put(msl + i, end - i);
+            }
+            i = end;
+            line_start = false;
+        } else {
+            put(&c, 1);
+            ++i;
+            line_start = false;
+        }
+    }
+    return out;
+}
+
+Key Canonical(const char* msl, size_t len) {
+    const std::string t = CanonicalText(msl, len);
+    return MakeKey(t.data(), t.size());
+}
+
 std::string FileName(const Key& k) {
     char b[64];
     snprintf(b, sizeof(b), "%016llx_%016llx%s", (unsigned long long)k.h1, (unsigned long long)k.h2, kSuffix);
@@ -411,6 +570,77 @@ std::string ConfigName(const char* options_tag, const char* os_build, const char
     return b;
 }
 
+std::string Manifest(const char* options_tag, const char* os_build, const char* os_version, const char* device) {
+    return "format=" + std::to_string(kFormatVersion) + "\noptions=" + options_tag + "\ndevice=" + device +
+           "\nos=" + os_version + "\nbuild=" + os_build + "\n";
+}
+
+bool MayFollow(const std::string& old, const std::string& now) {
+    const auto value = [](const std::string& m, const char* name) {
+        const std::string n = std::string("\n") + name + "=", t = "\n" + m;
+        const size_t at = t.find(n);
+        if (at == std::string::npos) return std::string();
+        const size_t b = at + n.size();
+        return t.substr(b, t.find('\n', b) - b);
+    };
+    for (const char* n : {"format", "options", "device"})
+        if (value(old, n).empty() || value(old, n) != value(now, n)) return false;
+    const std::string a = value(old, "os"), b = value(now, "os");
+    return !a.empty() && a.substr(0, a.find('.')) == b.substr(0, b.find('.'));
+}
+
+void SetProtected(std::unordered_set<uint64_t> h1) {
+    std::lock_guard<std::mutex> lk(G.mu);
+    G.keep = std::move(h1);
+}
+
+Key Resolve(const char* msl, size_t len, uint32_t stage, bool* aliased) {
+    if (aliased) *aliased = false;
+    const Key k = MakeKey(msl, len);
+    if (!G.enabled) return k;
+    bool there, noted;
+    {
+        std::lock_guard<std::mutex> lk(G.mu);
+        there = G.present.count(Id(k)) != 0;
+        noted = G.aliased.count(Id(k)) != 0;
+        if (!there && (G.pending.count(Id(k)) || G.aliases.empty())) return k;
+    }
+    if (there) {
+        if (!noted) NoteText(msl, len, k, stage);
+        return k;
+    }
+    const Key c = Canonical(msl, len);
+    std::lock_guard<std::mutex> lk(G.mu);
+    auto it = G.aliases.find({Id(c), stage});
+    if (it == G.aliases.end() || !G.present.count(Id(it->second))) return k;
+    if (aliased) *aliased = true;
+    return it->second;
+}
+
+void NoteText(const char* msl, size_t len, const Key& k, uint32_t stage) {
+    if (!G.enabled || !G.q) return;
+    {
+        std::lock_guard<std::mutex> lk(G.mu);
+        if (!G.aliased.insert(Id(k)).second) return;
+    }
+    const auto text = std::make_shared<std::string>(msl, len);
+    const Key key = k; // (a block keeps a reference, not what it refers to)
+    dispatch_async(G.q, ^{
+        const Key c = Canonical(text->data(), text->size());
+        {
+            std::lock_guard<std::mutex> lk(G.mu);
+            Key& at = G.aliases[{Id(c), stage}];
+            if (G.present.count(Id(at))) return; // a twin has it
+            at = key;
+        }
+        const AliasRecord r = {c.h1, c.h2, key.h1, key.h2, key.len, stage};
+        const int fd = open((G.dir + kAliases).c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+        if (fd < 0) return;
+        (void)!write(fd, &r, sizeof(r));
+        close(fd);
+    });
+}
+
 std::string OptionsTag(MTLCompileOptions* o) {
     std::string t;
     char b[96];
@@ -451,7 +681,15 @@ bool Open(id<MTLDevice> dev, const std::string& title_dir, MTLCompileOptions* op
     if (sysctlbyname("kern.osversion", os, &osn, nullptr, 0) != 0) os[0] = 0;
     const std::string root = title_dir + "/mlib";
     const std::string tag = OptionsTag(options);
+    char osv[64] = {0};
+    osn = sizeof(osv) - 1;
+    if (sysctlbyname("kern.osproductversion", osv, &osn, nullptr, 0) != 0) osv[0] = 0;
+    // for tests/gnm_metal_test: another system build
+    if (const char* t = getenv("PS4_GNM_LIB_STORE_TEST_OS"); t && strchr(t, ':'))
+        snprintf(osv, sizeof(osv), "%.*s", (int)(strchr(t, ':') - t), t), snprintf(os, sizeof(os), "%s", strchr(t, ':') + 1);
     const std::string config = ConfigName(tag.c_str(), os, dev.name.UTF8String ? dev.name.UTF8String : "");
+    const std::string manifest = Manifest(tag.c_str(), os, osv, dev.name.UTF8String ? dev.name.UTF8String : "");
+    TakeOver(root, config, manifest);
     G.dir = root + "/" + config;
     if (![[NSFileManager defaultManager] createDirectoryAtPath:@(G.dir.c_str())
                                    withIntermediateDirectories:YES
@@ -461,6 +699,7 @@ bool Open(id<MTLDevice> dev, const std::string& title_dir, MTLCompileOptions* op
         return false;
     }
     RemoveOtherConfigs(root, config);
+    if (ReadText(G.dir + kManifest) != manifest) WriteText(G.dir + kManifest, manifest);
     struct F {
         std::string name;
         Key key;
@@ -490,11 +729,23 @@ bool Open(id<MTLDevice> dev, const std::string& title_dir, MTLCompileOptions* op
         });
         const uint64_t target = budget_bytes / 4 * 3, before = total;
         size_t i = 0;
-        for (; i < files.size() && total > target; ++i)
-            if (unlink((G.dir + "/" + files[i].name).c_str()) == 0) total -= files[i].size;
-        fprintf(stderr, "[gnm-lib-store] over the budget (%llu MB > %llu MB): removed %zu least recently used entries\n",
-                (unsigned long long)(before >> 20), (unsigned long long)(budget_bytes >> 20), i);
-        files.erase(files.begin(), files.begin() + (ptrdiff_t)i);
+        size_t removed = 0, kept = 0;
+        std::vector<F> left;
+        for (; i < files.size(); ++i) {
+            const bool keep = G.keep.count(files[i].key.h1) != 0;
+            if (total > target && !keep && unlink((G.dir + "/" + files[i].name).c_str()) == 0) {
+                total -= files[i].size;
+                removed++;
+            } else {
+                kept += keep;
+                left.push_back(files[i]);
+            }
+        }
+        fprintf(stderr, "[gnm-lib-store] over the budget (%llu MB > %llu MB): removed %zu least recently used entries, "
+                        "kept %zu the title uses\n",
+                (unsigned long long)(before >> 20), (unsigned long long)(budget_bytes >> 20), removed, kept);
+        files.swap(left);
+        if (total > budget_bytes) budget_bytes = total + (64ull << 20); // all of it in use: room for what is new
     }
     G.present.clear();
     for (const F& f : files) G.present.insert(Id(f.key));
@@ -507,6 +758,7 @@ bool Open(id<MTLDevice> dev, const std::string& title_dir, MTLCompileOptions* op
     for (unsigned i = 0; i < kWriters; ++i)
         G.writers[i] = dispatch_queue_create("ps4.gnm.lib_store.write",
                                              dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+    LoadAliases();
     G.opened = G.present.size();
     G.failures = 0;
     G.counted.clear();

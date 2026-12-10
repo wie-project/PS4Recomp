@@ -63,6 +63,8 @@ namespace {
 
 // Bump when FileHeader or the key derivation changes.
 constexpr uint32_t kFormat = 2;
+// Directories of other recompiler builds and configurations that are kept.
+constexpr size_t kOtherConfigs = 2;
 constexpr char kMagic[8] = {'P', 'S', '4', 'G', 'S', 'C', '1', 0};
 
 struct FileHeader {
@@ -295,6 +297,13 @@ void PruneOtherConfigs(const std::string& gcn_root, const std::string& keep) {
     while (struct dirent* de = readdir(d))
         if (IsHexName(de->d_name, 16) && keep != de->d_name) stale.push_back(de->d_name);
     closedir(d);
+    // The translations of the other builds used last stay (two builds may take turns on one cache).
+    std::sort(stale.begin(), stale.end(), [&](const std::string& a, const std::string& b) {
+        struct stat x, y;
+        const bool ok_a = stat((gcn_root + "/" + a).c_str(), &x) == 0, ok_b = stat((gcn_root + "/" + b).c_str(), &y) == 0;
+        return (ok_a ? x.st_mtimespec.tv_sec : 0) > (ok_b ? y.st_mtimespec.tv_sec : 0);
+    });
+    stale.erase(stale.begin(), stale.begin() + (ptrdiff_t)std::min(stale.size(), kOtherConfigs));
     for (const std::string& s : stale) {
         const std::string path = gcn_root + "/" + s;
         DIR* sd = opendir(path.c_str());

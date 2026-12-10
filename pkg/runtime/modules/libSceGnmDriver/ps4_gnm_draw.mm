@@ -37,6 +37,7 @@
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -55,10 +56,17 @@
 #include <vector>
 #include <unistd.h>
 
+#include <map>
 #include <set>
+
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 
 #include "gcn_recompiler.h"
 #include "ps4_gnm_draw.h"
+#include "ps4_gnm_lod_stats.h"
 #include "ps4_gnm_completion_fence.h"
 #include "ps4_gnm_depth_companion.h"
 #include "ps4_gnm_compute_hazard.h"
@@ -79,6 +87,7 @@
 #include "ps4_gnm_pipeline_archive.h"
 #include "ps4_gnm_pipeline_state.h"
 #include "ps4_gnm_prepare.h"
+#include "ps4_gnm_guest_record.h"
 #include "ps4_gnm_compile_options.h"
 #include "ps4_gnm_library_store.h"
 #include "ps4_gnm_loop_budget.h"
@@ -87,6 +96,7 @@
 #include "ps4_gnm_compile_status.h"
 #include "ps4_gnm_backend.h"
 #include "ps4_gnm_backend_metal3.h"
+#include "ps4_gnm_backend_replay.h"
 #include "ps4_gnm_tessellator.h"
 #include "ps4_gnm_upload_arena.h"
 #include "ps4_gnm_util_passes.h"
@@ -546,6 +556,8 @@ struct Shader {
     ps4gnm_lib_store::Key lib_key; // the MSL's key in the library store (lib_key.h1 == msl_hash)
     uint32_t lib_stage = 0;        // ps4gnm_lib_store::Stage of the function, 0: not stored
     bool from_store = false;       // fn was loaded from the library store
+    ps4gnm_guest::Id guest;        // what the game calls it (ps4_gnm_guest_key.h); none: not recorded
+    bool live_lib = false;         // its library had to be compiled in this session
     std::string variant_msl;       // RectList variants (no sh) loaded from the store: their MSL
     // Translated on the worker thread from the draw's guest memory read later than the draw, so
     // its specialization may describe another draw: never the base of the permutation lookup.
@@ -885,6 +897,7 @@ struct State {
         int status = 0;
         bool cache_store = false; // store the translation in the on-disk cache under cache_key
         ps4gnm_shader_cache::Key cache_key;
+        ps4gnm_guest::Tracer trace; // the guest memory the translation read
     };
     std::vector<std::shared_ptr<GcnJob>> async_gcn_done;
     std::unordered_set<uint64_t> gcn_pending;
@@ -1217,6 +1230,72 @@ struct CompileStats {
 };
 CompileStats g_compile;
 
+// The shaders and pipelines the title used (<title cache>/guest.rec); never destroyed.
+ps4gnm_guest::Recorder& g_guest = *new ps4gnm_guest::Recorder;
+
+// One line per thing play had to compile, with what it lacks from what is recorded (at most 200).
+void ReportLive(const char* what, uint64_t hash, const std::string& why) {
+    static std::atomic<int> n{0};
+    if (n.fetch_add(1) < 200)
+        fprintf(stderr, "[gnm-live-key] %s %016llx: %s\n", what, (unsigned long long)hash, why.c_str());
+}
+
+// How long a frame's draws may wait for pipelines that build in the background, before they are left
+// out of the picture. PS4_GNM_PSO_WAIT_MS (default 6; 0: not at all). Encoder thread but for `frame`.
+struct PsoWait {
+    std::atomic<uint64_t> frame{0}; // presents
+    uint64_t of = 0;
+    double spent_ms = 0;
+    std::atomic<uint64_t> waits{0}, met{0}, total_us{0};
+    double Left() {
+        static const double limit = [] {
+            const char* e = getenv("PS4_GNM_PSO_WAIT_MS");
+            return e && *e ? atof(e) : 6.0;
+        }();
+        const uint64_t f = frame.load(std::memory_order_relaxed);
+        if (f != of) {
+            of = f;
+            spent_ms = 0;
+        }
+        return limit - spent_ms;
+    }
+    // True if `done` was signalled within what the frame has left.
+    bool For(dispatch_semaphore_t done) {
+        const double left = Left();
+        if (left < 0.1) return false;
+        const double t0 = CFAbsoluteTimeGetCurrent();
+        const bool ok = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(left * NSEC_PER_MSEC))) == 0;
+        const double ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
+        spent_ms += ms;
+        waits++;
+        met += ok;
+        total_us += (uint64_t)(ms * 1000.0);
+        return ok;
+    }
+};
+PsoWait g_pso_wait;
+
+// For scripts (tools/shader_gate.sh), name=value: what play compiled (*live: how much), what it found ready,
+// and the time its frames stood still for a compile.
+std::string GateLine(uint64_t* live) {
+    const uint64_t libs = g_compile.lib_sync.n.load() + g_compile.lib_async.load() +
+                          (S.kernels ? S.kernels->Started(ps4gnm_kernels::Compiler::kDispatch) : 0);
+    const uint64_t render = g_compile.live_render.load(), compute = g_compile.live_compute.load();
+    const uint64_t in_frame_us = g_compile.lib_sync.us.load() + g_compile.pso_sync.us.load() +
+                                 g_compile.cpso_sync.us.load() + g_compile.kernel_wait.us.load() + g_pso_wait.total_us.load();
+    char b[400];
+    snprintf(b, sizeof(b),
+             "[gnm-gate] live=%llu live_libs=%llu live_render=%llu live_compute=%llu ready_libs=%llu skipped_draws=%llu "
+             "compile_ms_in_frames=%.0f pso_waits=%llu pso_waits_met=%llu verdict=%s",
+             (unsigned long long)(libs + render + compute), (unsigned long long)libs, (unsigned long long)render,
+             (unsigned long long)compute, (unsigned long long)(g_compile.lib_prewarmed.load() + g_compile.lib_store.n.load()),
+             (unsigned long long)SkippedFor(SkipReason::PendingCompile), in_frame_us / 1000.0,
+             (unsigned long long)g_pso_wait.waits.load(), (unsigned long long)g_pso_wait.met.load(),
+             libs + render + compute ? "FAIL" : "PASS");
+    if (live) *live = libs + render + compute;
+    return b;
+}
+
 void PrintCompileStats() {
     auto c = [](const CompileCounter& k, char* out, size_t n) {
         snprintf(out, n, "%llu (%.0f ms, max %.1f ms, %llu over 8 ms)", (unsigned long long)k.n.load(),
@@ -1255,6 +1334,7 @@ void PrintCompileStats() {
                     "%llu draws skipped for them\n",
             (unsigned long long)(libs + render + compute), (unsigned long long)libs, (unsigned long long)render,
             (unsigned long long)compute, (unsigned long long)SkippedFor(SkipReason::PendingCompile));
+    fprintf(stderr, "%s\n", GateLine(nullptr).c_str());
 }
 
 bool g_trace_reads = false;
@@ -1459,9 +1539,7 @@ struct UnmappedRanges {
     uint64_t gen = 0;
     std::vector<std::array<uint64_t, 2>> r; // sorted, disjoint [start, end)
 };
-bool GuestAddressMapped(void* c, uint64_t addr) {
-    GuestContext* ctx = (GuestContext*)c;
-    if (!ctx || addr == 0 || addr >= ctx->mem_size) return false;
+const UnmappedRanges& GuestUnmappedRanges(GuestContext* ctx) {
     static thread_local UnmappedRanges u;
     const uint64_t gen = recomp_vm_generation();
     if (gen != u.gen) {
@@ -1476,6 +1554,12 @@ bool GuestAddressMapped(void* c, uint64_t addr) {
             u.r.resize(n + 16); // grew since the count: ask again
         }
     }
+    return u;
+}
+bool GuestAddressMapped(void* c, uint64_t addr) {
+    GuestContext* ctx = (GuestContext*)c;
+    if (!ctx || addr == 0 || addr >= ctx->mem_size) return false;
+    const UnmappedRanges& u = GuestUnmappedRanges(ctx);
     auto it = std::upper_bound(u.r.begin(), u.r.end(), addr,
                                [](uint64_t a, const std::array<uint64_t, 2>& x) { return a < x[0]; });
     return it == u.r.begin() || addr >= (it - 1)->at(1);
@@ -1605,8 +1689,13 @@ void StartGpuMemSampler(uint64_t mem_size) {
     g_mem.on = true;
     const char* lv = getenv("PS4_GNM_MEM_LOG");
     const uint64_t period_s = lv ? strtoull(lv, nullptr, 10) : 10;
-    std::thread([period_s] {
+    // PS4_GNM_MEM_MAP=<seconds>: what the process memory consists of, one line per period (default 0, off:
+    // reading it holds up page faults of the game for some milliseconds).
+    const char* mv = getenv("PS4_GNM_MEM_MAP");
+    const uint64_t map_s = mv ? strtoull(mv, nullptr, 10) : 0;
+    std::thread([period_s, map_s] {
         pthread_setname_np("gnm-mem");
+        uint64_t map_last = 0;
         ps4_gpumem_log_state log{};
         ps4_gpumem_budget_state budget{};
         uint64_t peak_charged = 0, peak_wired = 0, peak_tex = 0;
@@ -1673,6 +1762,23 @@ void StartGpuMemSampler(uint64_t mem_size) {
                 fprintf(stderr, "[gnm-mem] sweeps: %.1f ms total, longest %.2f ms since the last line\n",
                         g_mem.sweep_ns.exchange(0, std::memory_order_relaxed) / 1e6,
                         g_mem.sweep_max_ns.exchange(0, std::memory_order_relaxed) / 1e6);
+                if (ps4gnm_pso_archive::Enabled()) {
+                    const ps4gnm_pso_archive::Stats ps = ps4gnm_pso_archive::GetStats();
+                    fprintf(stderr, "[gnm-mem] pipelines: %zu in memory's archives, %zu left on disk in %zu files; %llu of these asked for "
+                                    "(%llu loaded from their file), %zu files open for them (%llu MiB)\n",
+                            ps.known, ps.closed, ps.closed_files, (unsigned long long)ps.asked,
+                            (unsigned long long)ps.from_file, ps.open_files, (unsigned long long)(ps.open_bytes >> 20));
+                }
+            }
+            if (map_s && s.t_ns - map_last >= map_s * 1000000000ull) {
+                map_last = s.t_ns;
+                if (GuestContext* ctx = S.ctx) {
+                    const UnmappedRanges& u = GuestUnmappedRanges(ctx);
+                    char map[1024];
+                    ps4_gpumem_map_line(map, sizeof(map), ctx->mem_base, ctx->mem_size,
+                                        reinterpret_cast<const uint64_t(*)[2]>(u.r.data()), u.r.size());
+                    fprintf(stderr, "[gnm-mem] %s\n", map);
+                }
             }
             usleep(1000000);
         }
@@ -2212,6 +2318,16 @@ bool GuestBuffer(uint64_t addr, uint64_t size, GuestAccess access, __strong id<M
             if (end <= addr || end - addr < size) {
                 base = base64;
                 end = end64;
+            }
+            // PS4_GNM_WINDOW_TRIM=1: not over guest addresses with nothing mapped (ps4_gnm_guest_window_trim)
+            static const bool trim = [] {
+                const char* v = getenv("PS4_GNM_WINDOW_TRIM");
+                return v && strcmp(v, "1") == 0;
+            }();
+            if (trim) {
+                const UnmappedRanges& u = GuestUnmappedRanges(ctx);
+                ps4_gnm_guest_window_trim(addr, size, reinterpret_cast<const uint64_t(*)[2]>(u.r.data()), u.r.size(),
+                                          &base, &end);
             }
         }
     }
@@ -3352,8 +3468,229 @@ bool PrepareOff() {
     return (e && strcmp(e, "1") == 0) || !ps4gnm_lib_store::Enabled();
 }
 
+// The fast cores but two.
 unsigned PrepareJobs() {
-    return (unsigned)std::max<NSUInteger>(2, [[NSProcessInfo processInfo] activeProcessorCount] * 3 / 4);
+    int fast = 0;
+    size_t n = sizeof(fast);
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &fast, &n, nullptr, 0) != 0 || fast <= 0)
+        fast = (int)[[NSProcessInfo processInfo] activeProcessorCount];
+    return (unsigned)std::max(2, fast - 2);
+}
+
+// Names this build's translator and what the renderer does to its output: the executable's UUID (a hash of
+// its contents) and the settings of both. Another build translates the recorded shaders again, once (a
+// second or two, before play); a text that came out as before costs nothing more.
+uint64_t GuestAbi() {
+    ps4gnm_guest::Hasher h;
+    const auto* mh = (const struct mach_header_64*)_dyld_get_image_header(0);
+    const auto* lc = mh ? (const struct load_command*)(mh + 1) : nullptr;
+    for (uint32_t i = 0; mh && i < mh->ncmds; ++i, lc = (const struct load_command*)((const char*)lc + lc->cmdsize))
+        if (lc->cmd == LC_UUID) h.Bytes(((const struct uuid_command*)lc)->uuid, 16);
+    const char* id = gcn_shader_cache_id();
+    h.Bytes(id, strlen(id));
+    h.Bytes(&S.profile, sizeof(S.profile));
+    h.Bytes(&S.msl, sizeof(S.msl));
+    // PS4_GNM_GUEST_ABI (tests): as if it were another build
+    for (const char* e : {"PS4_GNM_LOOP_BUDGET", "PS4_GNM_KEEP_OPTNONE", "PS4_GNM_GUEST_ABI"})
+        if (const char* v = getenv(e)) h.Bytes(v, strlen(v) + 1);
+    return h.Done().a;
+}
+
+std::string FinalMsl(const gcn_shader* sh, uint32_t hw);
+gcn_compile_desc ShaderCompileDesc(gcn_hw_stage hw, gcn_sw_stage sw, const gcn_runtime_info& rt,
+                                   uint64_t code_addr, const uint32_t ud[16], bool emit_msl);
+
+// Opens the record of guest shaders, and keeps what it names from the caches' size limits.
+void OpenGuestRecord(const std::string& title_dir) {
+    const char* e = getenv("PS4_GNM_NO_GUEST_RECORD");
+    if (e && strcmp(e, "1") == 0) return;
+    if (!g_guest.Open(title_dir + "/guest.rec", GuestAbi())) return;
+    const ps4gnm_guest::Contents c = g_guest.Snapshot();
+    std::unordered_set<uint64_t> h1;
+    for (const auto& [abi, m] : c.texts)
+        for (const auto& [id, t] : m) h1.insert(t.h1);
+    std::vector<uint8_t> rec;
+    std::unordered_set<uint64_t> pipes;
+    ps4gnm_prepare::ReadFile(title_dir + "/msl/pipelines.rec", &rec);
+    for (const std::string& r : ps4gnm_pipeline_state::Records(rec.data(), rec.size())) {
+        pipes.insert(ps4gnm_pipeline_state::StableHash(r.data(), r.size()));
+        uint64_t k[2];
+        if (r.size() < sizeof(k)) continue;
+        memcpy(k, r.data(), sizeof(k));
+        h1.insert(k[0]);
+        if (r.size() != ps4gnm_pipeline_state::kComputeKeyBytes) h1.insert(k[1]);
+    }
+    fprintf(stderr, "[gnm-guest] record: %zu shaders, %zu pipelines, %zu programs (%zu damaged bytes)\n", c.shaders.size(),
+            c.pipelines.size(), c.code.size(), c.damaged_bytes);
+    ps4gnm_lib_store::SetProtected(std::move(h1));
+    ps4gnm_pso_archive::SetProtected(std::move(pipes));
+}
+
+// Before the game draws: translates the recorded shaders this build has not translated yet (a new build, or
+// sessions of another machine or source tree merged into the record), and compiles the texts that are new.
+void PrepareGuestTexts() {
+    namespace pg = ps4gnm_guest;
+    namespace sc = ps4gnm_shader_cache;
+    if (PrepareOff() || !g_guest.Enabled()) return;
+    const double t0 = CFAbsoluteTimeGetCurrent();
+    const pg::Contents c = g_guest.Snapshot();
+    const auto have = c.texts.find(g_guest.abi());
+    // the programs with something to translate; all of a program's permutations then, in order: one may have
+    // been translated beside the earlier ones (gcn_compile_desc.pool)
+    std::map<pg::Id, std::vector<size_t>> by_program;
+    std::vector<pg::Item> programs;
+    for (size_t i = 0; i < c.shaders.size(); ++i) {
+        const pg::Shader& s = c.shaders[i];
+        if (s.code_addr && c.Code(s)) by_program[pg::Id{s.code_hash[0], s.code_hash[1]}].push_back(i);
+    }
+    std::unordered_map<pg::Id, std::vector<const pg::Variant*>, pg::IdHash> variants; // by what they are made of
+    for (const pg::Variant& v : c.variants) variants[v.base].push_back(&v);
+    const auto variants_of = [&](const pg::Id& id) -> const std::vector<const pg::Variant*>& {
+        static const std::vector<const pg::Variant*>& none = *new std::vector<const pg::Variant*>;
+        auto it = variants.find(id);
+        return it == variants.end() ? none : it->second;
+    };
+    std::vector<const std::vector<size_t>*> work;
+    for (const auto& [prog, list] : by_program) {
+        // translated by this build, and its library is there (a record copied to another cache: it is not)
+        const auto ready = [&](const pg::Id& id) {
+            if (have == c.texts.end()) return false;
+            auto t = have->second.find(id);
+            if (t == have->second.end()) return false;
+            if (t->second.stage == pg::kFailed) return true; // not tried again by this build
+            ps4gnm_lib_store::Key k;
+            k.h1 = t->second.h1;
+            k.h2 = t->second.h2;
+            k.len = t->second.len;
+            return ps4gnm_lib_store::Has(k);
+        };
+        bool all = true;
+        for (size_t i : list) {
+            all = all && ready(c.shaders[i].id);
+            for (const pg::Variant* v : variants_of(c.shaders[i].id)) all = all && ready(v->id);
+        }
+        if (all) continue;
+        work.push_back(&list);
+        programs.push_back({c.shaders[list[0]].id, c.shaders[list[0]].code_size});
+    }
+    if (work.empty()) return;
+    const std::vector<size_t> order = pg::Order(programs, c.uses);
+    std::atomic<size_t> next{0};
+    std::atomic<size_t> translated{0}, failed{0};
+    std::vector<std::vector<uint8_t>> packs(work.size());
+    std::vector<std::vector<std::pair<pg::Id, ps4gnm_lib_store::Key>>> texts(work.size()); // of packs
+    std::vector<std::thread> threads;
+    for (unsigned j = 0; j < PrepareJobs(); ++j)
+        threads.emplace_back([&] {
+            for (size_t at; (at = next.fetch_add(1)) < order.size();) {
+                @autoreleasepool {
+                    std::map<pg::Id, gcn_shader*> made;
+                    for (size_t i : *work[order[at]]) {
+                        const pg::Shader& s = c.shaders[i];
+                        pg::Replay rp;
+                        rp.s = &s;
+                        rp.code = c.Code(s);
+                        gcn_compile_desc d = ShaderCompileDesc((gcn_hw_stage)s.rt.hw_stage, (gcn_sw_stage)s.rt.sw_stage, s.rt,
+                                                               s.code_addr, s.ud, true);
+                        d.read_guest = pg::Replay::Fn;
+                        d.read_ctx = &rp;
+                        std::vector<const gcn_shader*> pool;
+                        for (const pg::Id& p : s.pool)
+                            if (auto m = made.find(p); m != made.end()) pool.push_back(m->second);
+                        d.pool = pool.data();
+                        d.pool_count = (uint32_t)pool.size();
+                        gcn_shader* sh = nullptr;
+                        char err[256] = {0};
+                        if (gcn_compile(&d, &sh, err, sizeof(err)) != GCN_OK || !sh) {
+                            if (sh) gcn_shader_destroy(sh);
+                            g_guest.SetFailed(s.id, true);
+                            failed++;
+                            continue;
+                        }
+                        made[s.id] = sh;
+                        translated++;
+                        const auto text = [&](const pg::Id& id, const std::string& msl, uint32_t stage, uint32_t kind) {
+                            const ps4gnm_lib_store::Key k = ps4gnm_lib_store::Resolve(msl.data(), msl.size(), stage);
+                            g_guest.SetText(id, {k.h1, k.h2, k.len, stage});
+                            if (ps4gnm_lib_store::Has(k)) return;
+                            ps4gnm_prepare::PutText(&packs[at], kind, msl);
+                            texts[at].push_back({id, k});
+                        };
+                        text(s.id, FinalMsl(sh, s.rt.hw_stage), StoreStage(s.rt.hw_stage),
+                             s.rt.hw_stage == GCN_HW_PS   ? ps4gnm_prepare::kPixel
+                             : s.rt.hw_stage == GCN_HW_CS ? ps4gnm_prepare::kCompute
+                                                          : ps4gnm_prepare::kVertex);
+                        for (const pg::Variant* v : variants_of(s.id)) {
+                            gcn_rectlist_msl m{};
+                            const gcn_status vst =
+                                v->triangles ? gcn_shader_vertex_params_msl(sh, &S.msl, v->locations, v->barycentrics, &m,
+                                                                            err, sizeof(err))
+                                             : gcn_shader_rectlist_msl(sh, &S.msl, &m, err, sizeof(err));
+                            if (vst != GCN_OK) {
+                                g_guest.SetFailed(v->id, true);
+                                failed++;
+                                continue;
+                            }
+                            text(v->id, ps4gnm_rect::PrepareMsl(v->expand ? m.expand_msl : m.capture_msl, v->expand),
+                                 ps4gnm_lib_store::kVertex,
+                                 v->expand ? ps4gnm_prepare::kExpansion : ps4gnm_prepare::kCapture);
+                            gcn_rectlist_msl_free(&m);
+                        }
+                        sc::Key ck;
+                        if (sc::Enabled() && sc::MakeKey((gcn_hw_stage)s.rt.hw_stage, (gcn_sw_stage)s.rt.sw_stage, s.rt,
+                                                         s.code_addr, pg::Replay::Fn, &rp, &ck))
+                            sc::Store(ck, sh);
+                    }
+                    for (auto& [id, sh] : made) gcn_shader_destroy(sh);
+                }
+            }
+        });
+    for (std::thread& t : threads) t.join();
+    std::vector<uint8_t> pack; // in the order they are needed
+    for (const std::vector<uint8_t>& b : packs) pack.insert(pack.end(), b.begin(), b.end());
+    fprintf(stderr, "[gnm-guest] %zu recorded shaders translated by this build (%zu failed) in %.1f s\n", translated.load(),
+            failed.load(), CFAbsoluteTimeGetCurrent() - t0);
+    if (!pack.empty())
+        PreparePhase("recorded shaders",
+                     [&](auto tick) { return ps4gnm_prepare::Run(S.dev, pack, PrepareJobs(), 0, tick, true); });
+    for (const auto& list : texts)
+        for (const auto& [id, k] : list)
+            if (!ps4gnm_lib_store::Has(k)) g_guest.SetFailed(id, true); // Metal refused it
+}
+
+// The recorded pipelines as this build names their shaders (ps4_gnm_pipeline_state.h), those needed first
+// in front; pipelines with a shader this build did not translate are left out.
+std::vector<std::string> GuestPipelineStates(std::vector<ps4gnm_guest::Id>* ids) {
+    namespace pg = ps4gnm_guest;
+    std::vector<std::string> out;
+    if (!g_guest.Enabled()) return out;
+    const pg::Contents c = g_guest.Snapshot();
+    auto t = c.texts.find(g_guest.abi());
+    if (t == c.texts.end()) return out;
+    std::vector<pg::Item> items;
+    for (const pg::Pipeline& p : c.pipelines) {
+        auto v = t->second.find(p.vs);
+        items.push_back({p.id, v == t->second.end() ? 0 : v->second.len});
+    }
+    for (size_t i : pg::Order(items, c.uses)) {
+        const pg::Pipeline& p = c.pipelines[i];
+        auto v = t->second.find(p.vs);
+        if (v == t->second.end()) continue;
+        if (auto f = t->second.find(p.id); f != t->second.end() && f->second.stage == pg::kFailed) continue;
+        std::string state((const char*)&v->second.h1, 8);
+        if (p.kind == 'r') {
+            uint64_t ph = 0;
+            if (p.ps) {
+                auto f = t->second.find(p.ps);
+                if (f == t->second.end()) continue;
+                ph = f->second.h1;
+            }
+            state.append((const char*)&ph, 8);
+        }
+        out.push_back(state + p.rest);
+        ids->push_back(p.id);
+    }
+    return out;
 }
 
 // Before the game draws, with the calling thread waiting: compiles the libraries of shaders earlier
@@ -3374,13 +3711,24 @@ void PrepareTexts(const std::string& title_dir) {
 // The same for the pipelines of <msl cache>/pipelines.rec that the pipeline archive does not hold.
 void PreparePipelines() {
     if (PrepareOff() || !ps4gnm_pso_archive::Enabled() || ps4gnm_pso_archive::LookupOnly()) return;
+    // those of the guest record (in order of use), then the others
+    std::vector<ps4gnm_guest::Id> ids;
+    std::vector<std::string> states = GuestPipelineStates(&ids);
+    std::unordered_set<std::string> listed(states.begin(), states.end());
     std::vector<uint8_t> rec;
-    if (!ps4gnm_prepare::ReadFile(S.msl_cache_dir + "/pipelines.rec", &rec) || rec.empty()) return;
-    std::vector<uint64_t> built;
+    ps4gnm_prepare::ReadFile(S.msl_cache_dir + "/pipelines.rec", &rec);
+    for (std::string& r : ps4gnm_pipeline_state::Records(rec.data(), rec.size()))
+        if (listed.insert(r).second) states.push_back(std::move(r));
+    if (states.empty()) return;
+    std::vector<uint64_t> built, refused;
     PreparePhase("pipelines", [&](auto tick) {
-        return ps4gnm_prepare::RunPipelines(S.dev, ps4gnm_pipeline_state::Records(rec.data(), rec.size()), PrepareJobs(),
-                                            tick, &built);
+        return ps4gnm_prepare::RunPipelines(S.dev, states, PrepareJobs(), tick, &built, &refused);
     });
+    if (!refused.empty()) {
+        const std::unordered_set<uint64_t> no(refused.begin(), refused.end());
+        for (size_t i = 0; i < ids.size(); ++i) // not tried again at every start
+            if (no.count(ps4gnm_pipeline_state::StableHash(states[i].data(), states[i].size()))) g_guest.SetFailed(ids[i], true);
+    }
     for (uint64_t k : built)
         if (S.known_psos.insert(k).second)
             if (FILE* f = fopen(S.pso_list_path.c_str(), "ab")) {
@@ -3415,6 +3763,7 @@ void StartShaderWarmup() {
         char* end = nullptr;
         long long v = mb ? strtoll(mb, &end, 10) : 0;
         if (!mb || end == mb || *end || v <= 0 || v > (1ll << 20)) v = 1024;
+        OpenGuestRecord(title_dir);
         // the configuration is derived from these options (ps4gnm_lib_store::OptionsTag)
         ps4gnm_lib_store::Open(S.dev, title_dir, CompileOptions(), (uint64_t)v << 20);
         PrepareTexts(title_dir);
@@ -3576,6 +3925,9 @@ static id<MTLFunction> NewSpecializedFunction(id<MTLLibrary> lib, NSString* name
 Shader* FinishShader(gcn_shader* sh, gcn_hw_stage hw, uint64_t code_addr, uint64_t key, uint64_t fail_key,
                      bool allow_async, double t0);
 
+void NoteGuestShader(Shader* s, const ps4gnm_shader_cache::Key& key, uint64_t code_addr, const uint32_t ud[16],
+                     ps4gnm_guest::Tracer* trace, std::vector<ps4gnm_guest::Id> pool = {});
+
 void DrainAsyncCompiles() {
     // shader side (CP thread); finished pipelines are taken by DrainAsyncPsos (encoder)
     std::vector<State::AsyncLib> libs;
@@ -3601,8 +3953,10 @@ void DrainAsyncCompiles() {
             S.async_retry.insert(j->fail_key);
             continue;
         }
-        if (Shader* fs = FinishShader(j->sh, j->hw, j->code_addr, j->key, j->fail_key, true, CFAbsoluteTimeGetCurrent()))
+        if (Shader* fs = FinishShader(j->sh, j->hw, j->code_addr, j->key, j->fail_key, true, CFAbsoluteTimeGetCurrent())) {
             fs->from_worker = true;
+            if (j->cache_store) NoteGuestShader(fs, j->cache_key, j->code_addr, j->ud, &j->trace);
+        }
     }
     for (auto& r : libs) {
         auto it = S.libs_pending.find(r.mh);
@@ -3624,6 +3978,9 @@ void DrainAsyncCompiles() {
 bool UsesStoredFn(const Shader* s);
 bool ReplaceStoredFns(const Shader* vs, const Shader* ps);
 
+// Pipelines that build in the background: signalled when done (encoder thread).
+std::unordered_map<std::string, dispatch_semaphore_t>& g_pso_sems = *new std::unordered_map<std::string, dispatch_semaphore_t>;
+
 void DrainAsyncPsos() {
     std::vector<State::AsyncPso> psos;
     if (S.async_psos_ready.load(std::memory_order_acquire) == 0) return;
@@ -3635,6 +3992,7 @@ void DrainAsyncPsos() {
     }
     for (auto& r : psos) {
         S.psos_pending.erase(r.key);
+        g_pso_sems.erase(r.key);
         if (!r.pso && (r.retry_vs || r.retry_ps)) {
             // built with a stored function: compile its MSL; the next draw builds the pipeline again
             if (ReplaceStoredFns(r.retry_vs, r.retry_ps)) continue;
@@ -3798,10 +4156,11 @@ Shader* FinishShader(gcn_shader* sh, gcn_hw_stage hw, uint64_t code_addr, uint64
     const std::string msl_str = FinalMsl(sh, hw);
     const char* msl = msl_str.c_str();
     DumpMsl(s, msl);
-    const uint64_t mh = Fnv(msl, msl_str.size());
-    s->msl_hash = mh;
-    s->lib_key = ps4gnm_lib_store::MakeKey(msl, msl_str.size());
     s->lib_stage = StoreStage(hw);
+    // (the key of a stored text that differs in nothing that is compiled, if there is one)
+    s->lib_key = ps4gnm_lib_store::Resolve(msl, msl_str.size(), s->lib_stage);
+    const uint64_t mh = s->lib_key.h1;
+    s->msl_hash = mh;
     s->fail_key = fail_key;
     // The function, in this order: built earlier in the session, made ready by the warm-up, loaded
     // from the library store (about a millisecond, no compiler), compiled from the MSL.
@@ -3859,6 +4218,7 @@ Shader* FinishShader(gcn_shader* sh, gcn_hw_stage hw, uint64_t code_addr, uint64
         // until it is ready instead of stalling the frame (a cold Metal compile can take
         // 100+ ms per shader, and new areas bring dozens at once).
         s->pending = true;
+        s->live_lib = true;
         auto& waiters = S.libs_pending[mh];
         const bool first = waiters.empty();
         waiters.push_back(s);
@@ -3902,6 +4262,7 @@ Shader* FinishShader(gcn_shader* sh, gcn_hw_stage hw, uint64_t code_addr, uint64
         // while its kernel compiles: the compile starts here, and the encoder waits for it when
         // it reaches the dispatch. The CP thread goes on with the command stream meanwhile, and
         // kernels met before the encoder catches up compile in parallel.
+        s->live_lib = true;
         s->kjob = S.kernels->Start(mh, msl_str);
         if (s->kjob->Done() && !s->kjob->Wait()) {
             // the same MSL failed before in this session
@@ -3914,6 +4275,7 @@ Shader* FinishShader(gcn_shader* sh, gcn_hw_stage hw, uint64_t code_addr, uint64
         }
     } else if (!lib && !stored_fn) {
         NSError* e = nil;
+        s->live_lib = true;
         ps4gnm_compile::Scope in_frame;
         const double mtl_t0 = CFAbsoluteTimeGetCurrent();
         lib = [S.dev newLibraryWithSource:[NSString stringWithUTF8String:msl] options:CompileOptions() error:&e];
@@ -3970,6 +4332,107 @@ Shader* FinishShader(gcn_shader* sh, gcn_hw_stage hw, uint64_t code_addr, uint64
     }
     vec.push_back(s);
     return s;
+}
+
+// The hash of the specialization a shader was translated for (over every slot).
+uint64_t SpecOf(const gcn_shader* sh) {
+    uint64_t all[GCN_STAGE_RESOURCE_MASK_WORDS];
+    for (uint64_t& w : all) w = ~0ull;
+    return gcn_shader_spec_hash(sh, all);
+}
+
+// Records a shader that was just made by what the game says it is (ps4_gnm_guest_record.h). key: of the
+// translation cache. trace: the guest memory its translation read, or nullptr if it came from the cache: a
+// shader not recorded yet is then translated again in the background, which counts if it gives the same text.
+void NoteGuestShader(Shader* s, const ps4gnm_shader_cache::Key& key, uint64_t code_addr, const uint32_t ud[16],
+                     ps4gnm_guest::Tracer* trace, std::vector<ps4gnm_guest::Id> pool) {
+    namespace pg = ps4gnm_guest;
+    if (!s || !s->sh || !g_guest.Enabled() || !pg::Covered(key.hw, key.sw)) return;
+    pg::Shader g;
+    g.code_hash[0] = key.code_hash[0];
+    g.code_hash[1] = key.code_hash[1];
+    g.code_size = key.code_size;
+    g.rt = key.rt;
+    g.rt.hw_stage = key.hw;
+    g.rt.sw_stage = key.sw;
+    g.spec = SpecOf(s->sh);
+    g.code_addr = code_addr;
+    memcpy(g.ud, ud, sizeof(g.ud));
+    g.pool = std::move(pool);
+    const pg::TextKey text = {s->lib_key.h1, s->lib_key.h2, s->lib_key.len, s->lib_stage};
+    for (g.alt = 0; g.alt < 16; ++g.alt) {
+        g.id = pg::ShaderId(g.code_hash, g.code_size, g.rt, g.spec, g.alt);
+        pg::TextKey t;
+        if (!g_guest.Text(g.id, &t) || t.stage == pg::kFailed || (t.h1 == text.h1 && t.h2 == text.h2)) break;
+    }
+    if (s->live_lib) ReportLive("library", s->msl_hash, g_guest.Nearest(g));
+    s->guest = g.id;
+    g_guest.SetText(g.id, text);
+    g_guest.Used('s', g.id);
+    if (g_guest.Known(g.id)) return;
+    const auto code_of = [](const pg::Shader& x, gcn_read_guest_fn read, std::vector<uint8_t>* out) {
+        out->resize(x.code_size);
+        return read(S.ctx, x.code_addr, out->data(), out->size());
+    };
+    if (trace) {
+        std::vector<uint8_t> code;
+        if (trace->over || !code_of(g, ReadGuest, &code)) return;
+        g.reads = trace->Take(g.code_addr, g.code_size);
+        g_guest.Add(g, code.data(), code.size());
+        return;
+    }
+    // the copy through the kernel fails where the game has unmapped the memory meanwhile
+    static const gcn_read_guest_fn later = [](void* c, uint64_t addr, void* dst, uint64_t size) {
+        GuestContext* ctx = (GuestContext*)c;
+        if (!ctx || !ctx->mem_base || addr == 0 || addr >= ctx->mem_size || size > ctx->mem_size - addr) return false;
+        mach_vm_size_t got = 0;
+        return mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)(ctx->mem_base + addr), size,
+                                      (mach_vm_address_t)dst, &got) == KERN_SUCCESS && got == size;
+    };
+    static dispatch_queue_t q = dispatch_queue_create(
+        "ps4.gnm.guest_record", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+    const auto job = std::make_shared<pg::Shader>(std::move(g));
+    dispatch_async(q, ^{
+        pg::Tracer tr;
+        tr.read = later;
+        tr.ctx = S.ctx;
+        gcn_compile_desc d = ShaderCompileDesc((gcn_hw_stage)job->rt.hw_stage, (gcn_sw_stage)job->rt.sw_stage, job->rt,
+                                               job->code_addr, job->ud, true);
+        d.read_guest = pg::Tracer::Fn;
+        d.read_ctx = &tr;
+        gcn_shader* sh = nullptr;
+        char err[128] = {0};
+        std::vector<uint8_t> code;
+        if (gcn_compile(&d, &sh, err, sizeof(err)) == GCN_OK && sh && !tr.over && code_of(*job, later, &code)) {
+            const std::string msl = FinalMsl(sh, job->rt.hw_stage);
+            const ps4gnm_lib_store::Key k = ps4gnm_lib_store::Resolve(msl.data(), msl.size(), text.stage);
+            if (k.h1 == text.h1 && k.h2 == text.h2) {
+                job->reads = tr.Take(job->code_addr, job->code_size);
+                g_guest.Add(*job, code.data(), code.size());
+            }
+        }
+        if (sh) gcn_shader_destroy(sh);
+    });
+}
+
+// A pipeline of recorded shaders, for the record (encoder thread); no id: not all of them are.
+ps4gnm_guest::Pipeline GuestPipeline(char kind, const Shader* vs, const Shader* ps, const void* rest, size_t n) {
+    ps4gnm_guest::Pipeline p;
+    if (!vs || !vs->guest || (ps && !ps->guest)) return p;
+    p.kind = kind;
+    p.vs = vs->guest;
+    if (ps) p.ps = ps->guest;
+    p.rest.assign((const char*)rest, n);
+    p.id = ps4gnm_guest::PipelineId(kind, p.vs, p.ps, rest, n);
+    return p;
+}
+
+// When the pipeline is asked for (encoder thread): one that still builds at the quit is prepared by the next
+// start.
+void NoteGuestPipeline(const ps4gnm_guest::Pipeline& p) {
+    if (!p.id) return;
+    g_guest.AddPipeline(p);
+    g_guest.Used('p', p.id);
 }
 
 // Identifies the program currently stored at a shader address. Games reuse shader memory for
@@ -4123,7 +4586,9 @@ Shader* GetShader(gcn_hw_stage hw, gcn_sw_stage sw, const gcn_runtime_info& rt, 
                     fprintf(stderr, "[gnm-draw] gcn cache verify: shader 0x%llx (hw %u): %s\n",
                             (unsigned long long)code_addr, hw, why.c_str());
             }
-            return FinishShader(sh, hw, code_addr, key, fail_key, allow_async, t0);
+            Shader* made = FinishShader(sh, hw, code_addr, key, fail_key, allow_async, t0);
+            NoteGuestShader(made, ckey, code_addr, ud, nullptr);
+            return made;
         }
     }
 
@@ -4157,7 +4622,11 @@ Shader* GetShader(gcn_hw_stage hw, gcn_sw_stage sw, const gcn_runtime_info& rt, 
         job->cache_store = cacheable;
         if (cacheable) job->cache_key = ckey;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            const gcn_compile_desc jd = ShaderCompileDesc(job->hw, job->sw, job->rt, job->code_addr, job->ud, true);
+            gcn_compile_desc jd = ShaderCompileDesc(job->hw, job->sw, job->rt, job->code_addr, job->ud, true);
+            job->trace.read = jd.read_guest;
+            job->trace.ctx = jd.read_ctx;
+            jd.read_guest = ps4gnm_guest::Tracer::Fn;
+            jd.read_ctx = &job->trace;
             char jerr[1024] = {0};
             gcn_status st = gcn_compile(&jd, &job->sh, jerr, sizeof(jerr));
             if (st != GCN_OK) {
@@ -4177,8 +4646,19 @@ Shader* GetShader(gcn_hw_stage hw, gcn_sw_stage sw, const gcn_runtime_info& rt, 
 
     gcn_compile_desc d = ShaderCompileDesc(hw, sw, rt, code_addr, ud, emit_msl);
     const gcn_shader* pool[48]; // the cap on permutations above
-    for (const Shader* p : vec) pool[d.pool_count++] = p->sh;
+    std::vector<ps4gnm_guest::Id> pool_ids;
+    for (const Shader* p : vec) {
+        pool[d.pool_count++] = p->sh;
+        pool_ids.push_back(p->guest);
+    }
     d.pool = sc::VerifyMode() ? nullptr : pool; // a fresh translation there has no pool
+    ps4gnm_guest::Tracer trace;
+    if (cacheable) {
+        trace.read = d.read_guest;
+        trace.ctx = d.read_ctx;
+        d.read_guest = ps4gnm_guest::Tracer::Fn;
+        d.read_ctx = &trace;
+    }
     char err[1024] = {0};
     gcn_shader* sh = nullptr;
     const double t0 = CFAbsoluteTimeGetCurrent();
@@ -4192,7 +4672,9 @@ Shader* GetShader(gcn_hw_stage hw, gcn_sw_stage sw, const gcn_runtime_info& rt, 
         return nullptr;
     }
     if (cacheable) sc::Store(ckey, sh);
-    return FinishShader(sh, hw, code_addr, key, fail_key, allow_async, t0);
+    Shader* made = FinishShader(sh, hw, code_addr, key, fail_key, allow_async, t0);
+    if (cacheable) NoteGuestShader(made, ckey, code_addr, ud, &trace, std::move(pool_ids));
+    return made;
 }
 
 
@@ -4230,15 +4712,30 @@ static id<MTLFunction> StoredVariantFn(const Shader* s) {
 // (ps4gnm_rect::CompileLibrary). The
 // completion runs after RectListShaders has returned: it only reaches the heap objects r and the
 // returned Shader, never this function's or its caller's stack.
-static Shader* StartRectListShader(Shader::RectList* r, uint64_t code_addr, const char* src, bool expand) {
+// locations, barycentrics: VertexParamShaders'.
+static Shader* StartRectListShader(Shader::RectList* r, const Shader* vs, const char* src, bool expand,
+                                   uint64_t locations = 0, uint32_t barycentrics = 0) {
+    const uint64_t code_addr = vs->code_addr;
     const std::string msl = ps4gnm_rect::PrepareMsl(src, expand);
     Shader* s = new Shader();
     s->hw = GCN_HW_VS;
     s->code_addr = code_addr;
     s->uid = S.next_uid++;
-    s->msl_hash = Fnv(msl.data(), msl.size());
-    s->lib_key = ps4gnm_lib_store::MakeKey(msl.data(), msl.size());
     s->lib_stage = ps4gnm_lib_store::kVertex; // their pipelines put them into the store
+    s->lib_key = ps4gnm_lib_store::Resolve(msl.data(), msl.size(), s->lib_stage);
+    s->msl_hash = s->lib_key.h1;
+    if (vs->guest && g_guest.Enabled()) {
+        ps4gnm_guest::Variant v;
+        v.base = vs->guest;
+        v.expand = expand;
+        v.triangles = r->triangles;
+        v.locations = locations;
+        v.barycentrics = barycentrics;
+        v.id = s->guest = ps4gnm_guest::VariantId(v.base, v.expand, v.triangles, v.locations, v.barycentrics);
+        g_guest.AddVariant(v);
+        g_guest.SetText(v.id, {s->lib_key.h1, s->lib_key.h2, s->lib_key.len, s->lib_stage});
+        g_guest.Used('s', v.id);
+    }
     DumpMsl(s, msl.c_str());
     s->fn = StoredVariantFn(s);
     if (s->fn) {
@@ -4249,6 +4746,7 @@ static Shader* StartRectListShader(Shader::RectList* r, uint64_t code_addr, cons
     }
     s->pending = true;
     g_compile.lib_async++;
+    ReportLive("library", s->msl_hash, expand ? "an expansion vertex shader" : "a capture vertex shader");
     StoreMslInDiskCache(s->msl_hash, msl.c_str()); // (PrepareTexts: a library lost in this session)
     if (S.async_compile)
         ps4gnm_rect::CompileLibrary(S.dev, msl, &s->fn, &s->pending, r, code_addr, expand);
@@ -4295,8 +4793,8 @@ Shader::RectList* RectListShaders(Shader* vs, bool* pending) {
         r->vertex_stride = m.vertex_stride;
         r->capture_slot = m.capture_buffer;
         r->params_slot = m.params_buffer;
-        r->capture = StartRectListShader(r, vs->code_addr, m.capture_msl, false);
-        r->expand = StartRectListShader(r, vs->code_addr, m.expand_msl, true);
+        r->capture = StartRectListShader(r, vs, m.capture_msl, false);
+        r->expand = StartRectListShader(r, vs, m.expand_msl, true);
         gcn_rectlist_msl_free(&m);
         vs->rect = r;
     }
@@ -4336,8 +4834,8 @@ Shader::RectList* VertexParamShaders(Shader* vs, const Shader* ps, bool* pending
         r->vertex_stride = m.vertex_stride;
         r->capture_slot = m.capture_buffer;
         r->params_slot = m.params_buffer;
-        r->capture = StartRectListShader(r, vs->code_addr, m.capture_msl, false);
-        r->expand = StartRectListShader(r, vs->code_addr, m.expand_msl, true);
+        r->capture = StartRectListShader(r, vs, m.capture_msl, false, pv, bary);
+        r->expand = StartRectListShader(r, vs, m.expand_msl, true, pv, bary);
         gcn_rectlist_msl_free(&m);
         it->second = r;
     }
@@ -6568,6 +7066,7 @@ void DecodeStageImages(const Shader* s, const std::vector<uint32_t>& flat, Stage
     out->ok.assign(n, 0);
     out->approx.assign(n, 0);
     out->raw.resize(n);
+    ps4gnm_lod::Stats* const lod = ps4gnm_lod::Get();
     for (uint32_t i = 0; i < n; ++i) {
         uint32_t* t = out->raw[i].data();
         memset(t, 0, sizeof(out->raw[i]));
@@ -6575,6 +7074,7 @@ void DecodeStageImages(const Shader* s, const std::vector<uint32_t>& flat, Stage
         if (!DecodeImage(t, s->imgs[i].is_r128 ? 4 : 8, &out->img[i])) continue;
         out->ok[i] = 1;
         if (!out->img[i].valid) continue;
+        if (lod && !s->imgs[i].is_r128 && ps4gnm_lod::Counted(t)) lod->Bound(t);
         // ApproxImageBytes of recent T#s (a function of the T# alone, like the decode)
         struct Bytes {
             std::array<uint32_t, 8> raw;
@@ -8445,6 +8945,55 @@ void RecordPipelineState(const void* key, size_t n) {
     }
 }
 
+// What sets a pipeline that had to be built apart from the recorded ones with its shaders, or with its
+// vertex shader.
+std::string NearestPipeline(const std::string& key) {
+    namespace st = ps4gnm_pipeline_state;
+    st::State want, s;
+    if (!st::Parse(key.data(), key.size(), &want)) return "not a pipeline key";
+    static std::vector<st::State>& known = *new std::vector<st::State>; // of earlier sessions
+    static bool read = false;
+    if (!read) {
+        read = true;
+        std::vector<uint8_t> b;
+        ps4gnm_prepare::ReadFile(S.msl_cache_dir + "/pipelines.rec", &b);
+        for (const std::string& r : st::Records(b.data(), b.size()))
+            if (st::Parse(r.data(), r.size(), &s)) known.push_back(s);
+    }
+    std::string best;
+    size_t best_n = SIZE_MAX, with_vs = 0;
+    for (const st::State& o : known) {
+        if (o.vs != want.vs) continue;
+        ++with_vs;
+        if (o.ps != want.ps) continue;
+        std::string d;
+        size_t n = 0;
+        const auto diff = [&](const std::string& name, bool differs) {
+            if (!differs) return;
+            d += (n++ ? ", " : "") + name;
+        };
+        for (int i = 0; i < 8; ++i) {
+            const std::string c = "color" + std::to_string(i);
+            diff(c + ".format", o.colors[i].format != want.colors[i].format);
+            diff(c + ".write_mask", o.colors[i].write_mask != want.colors[i].write_mask);
+            diff(c + ".blend", memcmp(o.colors[i].blend, want.colors[i].blend, sizeof(want.colors[i].blend)) != 0);
+        }
+        diff("depth_format", o.depth_format != want.depth_format);
+        diff("samples", o.samples != want.samples);
+        diff("alpha_to_coverage", o.alpha_to_coverage != want.alpha_to_coverage);
+        diff("rasterizer_discard", o.discard != want.discard);
+        diff("vertex layout", o.attributes.size() != want.attributes.size() ||
+                                  (!want.attributes.empty() && memcmp(o.attributes.data(), want.attributes.data(),
+                                                                      want.attributes.size() * sizeof(want.attributes[0])) != 0));
+        if (n < best_n) {
+            best_n = n;
+            best = d;
+        }
+    }
+    if (best_n != SIZE_MAX) return best.empty() ? "recorded, not prepared" : "nearest recorded one differs in " + best;
+    return with_vs ? "new pixel shader for a known vertex shader" : "new vertex shader";
+}
+
 // True if the last GetGfxPipeline call returned nil because the pipeline builds in the
 // background (a nil for a pipeline whose build failed is a lost draw). Encoder thread.
 bool g_gfx_pipe_building = false;
@@ -8499,13 +9048,27 @@ id<MTLRenderPipelineState> GetGfxPipeline(const Shader* vs, const Shader* ps, co
         }
         return it->second;
     }
+    // One that builds in the background: the draw waits for a little while (PsoWait), then it is skipped
+    // until the pipeline is there.
+    const auto building = [&]() -> id<MTLRenderPipelineState> {
+        if (auto w = g_pso_sems.find(key); w != g_pso_sems.end()) {
+            dispatch_semaphore_t done = w->second;
+            if (g_pso_wait.For(done)) {
+                DrainAsyncPsos(); // (the completion handler queued the result before it signalled)
+                if (auto p = S.gfx_pipes.find(key); p != S.gfx_pipes.end()) return p->second;
+            }
+        }
+        g_gfx_pipe_building = true;
+        return nil;
+    };
+    if (S.psos_pending.count(key)) return building();
     // the same key with the shaders' MSL hashes instead of their session ids
     std::string stable_key = key;
     memcpy(&stable_key[0], &vs->msl_hash, 8);
     const uint64_t ps_mh = ps ? ps->msl_hash : 0;
     memcpy(&stable_key[8], &ps_mh, 8);
     const uint64_t stable = Fnv(stable_key.data(), stable_key.size());
-    const bool known = S.known_psos.count(stable) != 0;
+    const bool known = S.known_psos.count(stable) != 0 && !ps4gnm_pso_archive::InClosedFile(stable);
 
     MTLRenderPipelineDescriptor* d = [MTLRenderPipelineDescriptor new];
     d.vertexFunction = PipelineFn(vs);
@@ -8548,7 +9111,13 @@ id<MTLRenderPipelineState> GetGfxPipeline(const Shader* vs, const Shader* ps, co
         d.vertexDescriptor = vd;
     }
     ps4gnm_pso_archive::Attach(d);
-    if (!ps4gnm_pso_archive::Contains(stable) && !S.psos_pending.count(key)) g_compile.live_render++;
+    const ps4gnm_guest::Pipeline guest = GuestPipeline('r', vs, ps, stable_key.data() + 16, stable_key.size() - 16);
+    NoteGuestPipeline(guest);
+    const ps4gnm_guest::Id guest_id = guest.id;
+    if (!ps4gnm_pso_archive::Contains(stable)) {
+        g_compile.live_render++;
+        ReportLive("render pipeline", stable, NearestPipeline(stable_key));
+    }
     if (S.async_compile && !known && depth_fmt) { // without depth: GetDrawShader
         // Build a new pipeline in the background; the draw is skipped until it is ready.
         if (S.psos_pending.insert(key).second) {
@@ -8558,25 +9127,29 @@ id<MTLRenderPipelineState> GetGfxPipeline(const Shader* vs, const Shader* ps, co
             const Shader* rvs = UsesStoredFn(vs) ? vs : nullptr;
             const Shader* rps = UsesStoredFn(ps) ? ps : nullptr;
             ps4gnm_compile::Begin();
-            [S.dev newRenderPipelineStateWithDescriptor:d
-                                      completionHandler:^(id<MTLRenderPipelineState> ps_, NSError* err) {
-                                          ps4gnm_compile::End();
-                                          if (ps_) {
-                                              RememberPipeline(stable);
-                                              RecordPipelineState(sk.data(), sk.size());
-                                              ps4gnm_pso_archive::Add(stable, d);
-                                              StoreLibraries(vstore ? &vk : nullptr, pstore ? &pk : nullptr, d);
-                                          }
-                                          std::lock_guard<std::mutex> lk(S.async_mu);
-                                          S.async_psos_done.push_back(
-                                              {k, ps_, ps_ ? nil : err.localizedDescription, ps_ ? nullptr : rvs, ps_ ? nullptr : rps});
-                                          S.async_psos_ready.fetch_add(1, std::memory_order_release);
-                                      }];
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            g_pso_sems[key] = sem;
+            void (^built)(id<MTLRenderPipelineState>, NSError*) = ^(id<MTLRenderPipelineState> ps_, NSError* err) {
+                ps4gnm_compile::End();
+                if (ps_) {
+                    RememberPipeline(stable);
+                    RecordPipelineState(sk.data(), sk.size());
+                    g_guest.SetFailed(guest_id, false);
+                    ps4gnm_pso_archive::Add(stable, d);
+                    StoreLibraries(vstore ? &vk : nullptr, pstore ? &pk : nullptr, d);
+                }
+                std::lock_guard<std::mutex> lk(S.async_mu);
+                S.async_psos_done.push_back(
+                    {k, ps_, ps_ ? nil : err.localizedDescription, ps_ ? nullptr : rvs, ps_ ? nullptr : rps});
+                S.async_psos_ready.fetch_add(1, std::memory_order_release);
+                dispatch_semaphore_signal(sem);
+            };
+            if (ps4gnm_pso_archive::InClosedFile(stable)) ps4gnm_pso_archive::BuildClosed(stable, d, built);
+            else [S.dev newRenderPipelineStateWithDescriptor:d completionHandler:built];
             g_hitch.psos++;
             g_compile.pso_async++;
         }
-        g_gfx_pipe_building = true;
-        return nil;
+        return building();
     }
     NSError* e = nil;
     ps4gnm_compile::Scope in_frame;
@@ -8602,7 +9175,10 @@ id<MTLRenderPipelineState> GetGfxPipeline(const Shader* vs, const Shader* ps, co
                 (int)ps4gnm_pso_archive::Contains(stable), (int)(depth_fmt != 0), (int)vs->from_store,
                 (int)(ps && ps->from_store));
     if (p && !known) RememberPipeline(stable);
-    if (p) RecordPipelineState(stable_key.data(), stable_key.size());
+    if (p) {
+        RecordPipelineState(stable_key.data(), stable_key.size());
+        g_guest.SetFailed(guest_id, false);
+    }
     // known pipelines missing from the archive are added once (the next session loads them fast)
     if (p && !ps4gnm_pso_archive::Contains(stable)) ps4gnm_pso_archive::Add(stable, d);
     if (p) StoreLibraries(vs->lib_stage ? &vs->lib_key : nullptr, ps && ps->lib_stage ? &ps->lib_key : nullptr, d);
@@ -10583,6 +11159,7 @@ bool ShouldTrace() {
 // renderer's Present; tests/host/gnm_submit_flip_nonblocking_test.mm takes a slot from its own
 // thread): they read committed_seq under fence_mu instead. After ReleaseBackend there is no
 // residency left to keep.
+ps4gnm::ReplayBackend* g_replay = nullptr; // PS4_GNM_REPLAY: S.be, as what it is. Encoder state.
 void RequireEncoderState(const char* hook) {
     if (encq::t_depth > 0) return;
     fprintf(stderr, "[gnm-draw] FATAL: texture hook %s on a thread that does not hold the encoder's state\n", hook);
@@ -10758,7 +11335,20 @@ bool Init(GuestContext* ctx) {
                 fprintf(stderr, "[gnm-draw] FATAL: %s\n", ch.why.c_str());
                 ps4_host_quit(2);
             }
-            S.be.reset((ch.kind == GnmBackendKind::Metal4 ? MakeMetal4Backend() : MakeMetal3Backend()).release());
+            {
+                std::unique_ptr<GnmBackend> made =
+                    ch.kind == GnmBackendKind::Metal4 ? MakeMetal4Backend() : MakeMetal3Backend();
+                if (const char* v = getenv("PS4_GNM_REPLAY"); v && !strcmp(v, "1")) {
+                    if (ch.kind == GnmBackendKind::Metal4) {
+                        g_replay = new ps4gnm::ReplayBackend(std::move(made), [] { return encq::t_depth > 0; });
+                        made.reset(g_replay);
+                        fprintf(stderr, "[gnm-draw] Metal calls on a replay thread (PS4_GNM_REPLAY=1)\n");
+                    } else {
+                        fprintf(stderr, "[gnm-draw] PS4_GNM_REPLAY is Metal 4 only; ignored\n");
+                    }
+                }
+                S.be.reset(made.release());
+            }
             std::string why;
             if (!S.be->Init(S.dev, &why)) {
                 fprintf(stderr, "[gnm-draw] FATAL: the %s backend did not start: %s\n", BackendName(ch.kind), why.c_str());
@@ -10861,6 +11451,8 @@ bool Init(GuestContext* ctx) {
         if (const char* e = getenv("PS4_GNM_IMAGE_TABLE_CAP"); e && atoi(e) > 0)
             S.profile.open_table_entries = (uint32_t)std::min(atoi(e), 64);
 
+        if (getenv("PS4_GNM_NO_BOUNDS_EMIT")) S.profile.needs_buffer_bounds_checks = false; // debug A/B
+        gcn_msl_options_default(&S.msl);
         StartShaderWarmup();
         if (!S.msl_cache_dir.empty()) {
             // PS4_GNM_PSO_ARCHIVE_MB: archive size budget; not a positive number -> 384
@@ -10870,11 +11462,10 @@ bool Init(GuestContext* ctx) {
             if (!mb || mb_end == mb || *mb_end || mb_v <= 0 || mb_v > (1ll << 20)) mb_v = 384;
             const uint64_t budget = (uint64_t)mb_v << 20;
             if (ps4gnm_pso_archive::Open(S.dev, S.msl_cache_dir, budget)) ps4gnm_pso_archive::StartPeriodicSave(300);
-            PreparePipelines();
         }
-        if (getenv("PS4_GNM_NO_BOUNDS_EMIT")) S.profile.needs_buffer_bounds_checks = false; // debug A/B
-        gcn_msl_options_default(&S.msl);
         ps4gnm_shader_cache::Start(S.profile, S.msl);
+        PrepareGuestTexts();
+        if (!S.msl_cache_dir.empty()) PreparePipelines();
         gcn_set_log_level(4);
         if (const char* cf = getenv("PS4_GNM_CAPTURE_FRAME"); cf && *cf) cap::Setup(strtoull(cf, nullptr, 0), proc->mem_size);
         if (const char* t = getenv("PS4_GNM_TRACE")) {
@@ -16461,6 +17052,9 @@ void StartComputePsoAsync(Shader* cs, uint64_t wg) {
     cs->bg_pso_started = true;
     const std::shared_ptr<ps4gnm_kernels::Job> kjob = cs->kjob;
     const uint64_t uid = cs->uid, msl_hash = cs->msl_hash;
+    const ps4gnm_guest::Pipeline guest = GuestPipeline('c', cs, nullptr, &wg, sizeof(wg));
+    NoteGuestPipeline(guest);
+    const ps4gnm_guest::Id guest_id = guest.id;
     const bool store = cs->lib_stage == ps4gnm_lib_store::kKernel;
     const ps4gnm_lib_store::Key lib_key = cs->lib_key;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -16490,6 +17084,7 @@ void StartComputePsoAsync(Shader* cs, uint64_t wg) {
                                        if (!ps4gnm_pso_archive::Contains(cstable)) ps4gnm_pso_archive::Add(cstable, cpd);
                                        const uint64_t rk[2] = {msl_hash, wg};
                                        RecordPipelineState(rk, sizeof(rk));
+                                       g_guest.SetFailed(guest_id, false);
                                        if (store && !ps4gnm_lib_store::Has(lib_key))
                                            ps4gnm_lib_store::StoreCompute(lib_key, cpd);
                                        {
@@ -17242,7 +17837,12 @@ void DispatchEncode(DispatchRec*& rp) {
             if (!pso)
                 RLog("cpso-fail", "compute pipeline 0x%llx failed: %s", (unsigned long long)addr,
                      e.localizedDescription.UTF8String);
-            if (pso) RecordPipelineState(ck, sizeof(ck));
+            const ps4gnm_guest::Pipeline guest = GuestPipeline('c', cs, nullptr, &wg, sizeof(wg));
+            NoteGuestPipeline(guest);
+            if (pso) {
+                RecordPipelineState(ck, sizeof(ck));
+                g_guest.SetFailed(guest.id, false);
+            }
             S.cs_pipes[cs->uid] = pso;
             if (pso) cs->pso_ready.store(true, std::memory_order_release);
         }
@@ -17596,6 +18196,7 @@ FlipWaitCounters& FlipWaits() {
 template <class Describe> void PresentStats(Describe&& describe) {
     static uint64_t presents = 0;
     ps4gnm_compile::NoteFrame(SkippedFor(SkipReason::PendingCompile));
+    g_pso_wait.frame.fetch_add(1, std::memory_order_relaxed);
     S.be->NoteFrameEnd(); // the allocator trim's frame (Metal 4)
     static double last_t = CFAbsoluteTimeGetCurrent();
     // PS4_GNM_FPS_EVERY=<n> (debug, a divisor of 300): a short fps line every n presents, for runs
@@ -17630,6 +18231,14 @@ template <class Describe> void PresentStats(Describe&& describe) {
             an += snprintf(arm + an, sizeof(arm) - (size_t)an, ", tex memo %.0f hit %.0f miss", (double)g_tex_memo_hits / n,
                            (double)g_tex_memo_misses / n);
         g_tex_memo_hits = g_tex_memo_misses = 0;
+        if (g_replay) {
+            static uint64_t cpu0, full0, wakes0;
+            const ps4gnm::ReplayBackend::Report r = g_replay->GetReport();
+            an += snprintf(arm + an, sizeof(arm) - (size_t)an, ", replay %.1f ms CPU, %.0f wakes, %.1f full",
+                           (double)(r.cpu_ns - cpu0) / 1e6 / n, (double)(r.ring.wakes - wakes0) / n,
+                           (double)(r.ring.full_waits - full0) / n);
+            cpu0 = r.cpu_ns, full0 = r.ring.full_waits, wakes0 = r.ring.wakes;
+        }
         if (fw_t0 > 0)
             fprintf(stderr, "[gnm-fps] t=%.1f s present %llu: %.1f fps over %llu presents; per frame %.1f commits, %.1f waits, "
                             "%.1f ms waiting, %.1f GPU syncs for the CP, %.1f ms GPU busy, %.1f ms CP, %.1f ms encoder "
@@ -17644,6 +18253,15 @@ template <class Describe> void PresentStats(Describe&& describe) {
         PrintComputeHazards();
     }
     if (fps_every && (presents + 1) % (fps_every * 10) == 0) {
+        if (g_replay) { // totals since the start
+            const ps4gnm::ReplayBackend::Report r = g_replay->GetReport();
+            fprintf(stderr, "[gnm-replay] present %llu: %llu commands, %.1f MiB, ring full %llu times, wake-ups %llu, drains "
+                            "%llu; commits compared %llu, differ %llu\n",
+                    (unsigned long long)presents + 1, (unsigned long long)r.ring.commands,
+                    (double)r.ring.words * 8.0 / 1048576.0, (unsigned long long)r.ring.full_waits,
+                    (unsigned long long)r.ring.wakes, (unsigned long long)r.ring.drains, (unsigned long long)r.checked,
+                    (unsigned long long)r.differ);
+        }
         if (TriPrepPool* pool = ParPool()) { // totals since the start
             const TriPrepPool::Counts c = pool->GetCounts();
             fprintf(stderr, "[gnm-par] present %llu: tickets %llu, prepared and used %llu, built by the encoder first %llu, "
@@ -17656,6 +18274,7 @@ template <class Describe> void PresentStats(Describe&& describe) {
                     (unsigned long long)g_par_stats.checked.load(), (unsigned long long)g_par_stats.differ.load());
         }
     }
+    if (g_replay) g_replay->SetDirect(false);
     // PS4_GNM_ARENA_KEEP=<n>: free 4 MiB upload chunks kept, instead of UploadArena::kKeep
     static const size_t arena_keep = [] {
         const char* v = getenv("PS4_GNM_ARENA_KEEP");
@@ -18204,4 +18823,12 @@ extern "C" void ps4_gnm_notify_cpu_write(uint64_t addr, uint64_t size) {
 extern "C" void ps4_gnm_hitch_note_upload(double ms) {
     ps4draw::g_hitch.upload_ms += ms;
     ps4draw::g_hitch.uploads++;
+}
+
+// The compile totals of the session so far as one line (GateLine); returns the number of live compiles.
+extern "C" uint64_t ps4_gnm_compile_gate(char* out, size_t n) {
+    uint64_t live = 0;
+    const std::string s = ps4draw::GateLine(&live);
+    if (out && n) snprintf(out, n, "%s", s.c_str());
+    return live;
 }
