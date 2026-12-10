@@ -58,8 +58,16 @@ struct Progress {
 };
 // Compiles the texts of the pack into the open store (ps4gnm_lib_store::Open) on `jobs` threads,
 // skipping those with an entry. tick (optional) runs on the calling thread about twice a second.
+// seen: the game asked for them in an earlier session (the entries are then not marked unused).
 Progress Run(id<MTLDevice> dev, const std::vector<uint8_t>& pack, unsigned jobs, size_t limit,
-             const std::function<void(const Progress&)>& tick);
+             const std::function<void(const Progress&)>& tick, bool seen = false);
+
+// What the stage of a text is, from its entry point (kVertex for an expansion shader too); 0: none found.
+uint32_t KindOf(const std::string& msl);
+
+// The texts of the MSL cache directory without an entry in the open store, as a pack: shaders an earlier
+// session compiled whose library was not written (the process was killed, or no pipeline was built).
+std::vector<uint8_t> MissingTexts(const std::string& msl_dir);
 
 // Builds the pipelines of pipelines.rec records (ps4_gnm_pipeline_state.h) whose shaders the open
 // store holds into the open archive (ps4gnm_pso_archive::Open), skipping those it has. present also

@@ -191,15 +191,14 @@ struct Buffers {
     NSUInteger args_off = 0;
 };
 
-// Encodes both draws on the backend's open render encoder. Before the call the caller has bound
-// everything the guest vertex shader reads on the vertex stage (resources and vertex buffers) and
-// the fragment shader's resources, and set the draw's fixed-function state. Afterwards the
-// encoder's pipeline is `expand` and vertex buffer slots 0, 1, 2, capture_slot and params_slot
-// hold `b`.
-inline void Encode(ps4gnm::GnmBackend& be, id<MTLRenderPipelineState> capture, id<MTLRenderPipelineState> expand,
-                   const Geometry& g, const Buffers& b) {
+// Measurement only : one more barrier per draw, which nothing needs, to see what the
+// GPU pays for one.
+inline bool needless_barrier = false;
+
+// The first of the two draws, with its pipeline set and everything the guest vertex shader reads
+// bound (Encode): fills b.vertices.
+inline void EncodeCapture(ps4gnm::GnmBackend& be, const Geometry& g, const Buffers& b) {
     using namespace ps4gnm;
-    be.SetRenderPipeline(capture);
     be.BindBuffer(GnmStage::Vertex, b.capture_slot, b.vertices, b.vertices_off);
     be.BindBuffer(GnmStage::Vertex, b.params_slot, b.params, b.params_off);
     GnmDraw d;
@@ -224,17 +223,36 @@ inline void Encode(ps4gnm::GnmBackend& be, id<MTLRenderPipelineState> capture, i
         d.indirect_buffer = b.args;
         d.indirect_offset = b.args_off + offsetof(IndirectRecord, capture);
     }
+    if (needless_barrier && !b.args) be.Barrier(kGnmStageVertex, kGnmStageVertex, kGnmScopeBuffers);
     be.Draw(d);
+}
+
+// The second one, for a Geometry the CPU knows (no Buffers::args).
+inline ps4gnm::GnmDraw ExpandDraw(const Geometry& g) {
+    ps4gnm::GnmDraw e;
+    e.count = g.expand_count ? g.expand_count : g.count / 3 * 6;
+    e.instances = g.instances;
+    e.base_instance = g.base_instance;
+    return e;
+}
+
+// Encodes both draws on the backend's open render encoder. Before the call the caller has bound
+// everything the guest vertex shader reads on the vertex stage (resources and vertex buffers) and
+// the fragment shader's resources, and set the draw's fixed-function state. Afterwards the
+// encoder's pipeline is `expand` and vertex buffer slots 0, 1, 2, capture_slot and params_slot
+// hold `b`.
+inline void Encode(ps4gnm::GnmBackend& be, id<MTLRenderPipelineState> capture, id<MTLRenderPipelineState> expand,
+                   const Geometry& g, const Buffers& b) {
+    using namespace ps4gnm;
+    be.SetRenderPipeline(capture);
+    EncodeCapture(be, g, b);
     // The expansion's vertex shader reads what the capture's vertex shader wrote.
     be.Barrier(kGnmStageVertex, kGnmStageVertex, kGnmScopeBuffers);
     be.SetRenderPipeline(expand);
     be.BindBuffer(GnmStage::Vertex, 0, b.vertices, b.vertices_off);
     be.BindBuffer(GnmStage::Vertex, 1, b.slots, b.slots_off);
     be.BindBuffer(GnmStage::Vertex, 2, b.params, b.params_off);
-    GnmDraw e;
-    e.count = g.expand_count ? g.expand_count : g.count / 3 * 6;
-    e.instances = g.instances;
-    e.base_instance = g.base_instance;
+    GnmDraw e = ExpandDraw(g);
     if (b.args) {
         e.kind = GnmDrawKind::Indirect;
         e.indirect_buffer = b.args;

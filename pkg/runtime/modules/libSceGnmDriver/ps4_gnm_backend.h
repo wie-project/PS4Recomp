@@ -291,6 +291,13 @@ public:
         before_ctx_ = ctx;
     }
 
+    // Called by EndEncoder before it ends a render encoder, which still takes commands: the renderer
+    // encodes what it kept for later there (FlushLater). Encoder thread.
+    void SetBeforeRenderEnd(GnmBeforeCommandFn fn, void* ctx) {
+        before_end_ = fn;
+        end_ctx_ = ctx;
+    }
+
     // ---- pipeline and fixed-function state (on the open encoder)
     virtual void SetRenderPipeline(id<MTLRenderPipelineState> p) = 0;
     virtual void SetDepthStencil(id<MTLDepthStencilState> d) = 0;
@@ -371,6 +378,11 @@ protected:
     }
     GnmBeforeCommandFn before_cmd_ = nullptr;
     void* before_ctx_ = nullptr;
+    void BeforeEnd() {
+        if (before_end_ && enc_[(int)enc_target_].open == GnmEncoder::Render) before_end_(end_ctx_);
+    }
+    GnmBeforeCommandFn before_end_ = nullptr;
+    void* end_ctx_ = nullptr;
 
     // The backend's bookkeeping behind OpenEncoder / EncoderSerial: the target its encoder calls go
     // to (UseTarget), an encoder opened there (e: what it is, None if its creation failed; the

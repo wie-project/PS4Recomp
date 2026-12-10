@@ -1036,6 +1036,7 @@ uint64_t Metal4Backend::BytesAddress(const void* p, size_t n) {
 }
 
 void Metal4Backend::EndEncoder() {
+    BeforeEnd();
     TargetState& x = Cur();
     if (x.renc) [x.renc endEncoding];
     if (x.cenc) [x.cenc endEncoding];

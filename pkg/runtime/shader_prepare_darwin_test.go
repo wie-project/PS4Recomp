@@ -25,4 +25,9 @@ func TestMetalShaderPrepare(t *testing.T) {
 		t.Fatalf("build native Metal regression: %v\n%s", err, out)
 	}
 	runMetalTestBinary(t, bin, t.TempDir())
+	// a session's new libraries: in the store after a quit, or at the next start if it was killed
+	killed := t.TempDir()
+	runMetalTestBinary(t, bin, killed, "killed")
+	runMetalTestBinary(t, bin, killed, "next")
+	runMetalTestBinary(t, bin, t.TempDir(), "quit")
 }

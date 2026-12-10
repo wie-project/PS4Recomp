@@ -1702,6 +1702,16 @@ static void StopGfxWatchdog() {
     pthread_mutex_unlock(&g_wake_mu);
 }
 
+// ps4_host_quit: from then on the threads that process the guest's command streams wait for good (the
+// process ends), so that the CP and the encoder stop taking the CPU the shader caches' writers need.
+static std::atomic<bool> g_held_for_quit{false};
+extern "C" void ps4_gnm_hold_for_quit(void) {
+    g_held_for_quit.store(true, std::memory_order_release);
+}
+static void WaitIfHeldForQuit() {
+    while (g_held_for_quit.load(std::memory_order_acquire)) usleep(100000);
+}
+
 static void StartGfxWatchdog() {
     static bool started = false;
     if (started) return;
@@ -1722,6 +1732,7 @@ static void StartGfxWatchdog() {
                 return;
             }
             pthread_mutex_unlock(&g_wake_mu);
+            WaitIfHeldForQuit();
             std::scoped_lock lock(g_state.mutex);
             if ((g_gfx.active && g_gfx.suspended_at) || AnyComputeSuspended()) {
                 @autoreleasepool {
@@ -1776,6 +1787,7 @@ int32_t ps4_gnm_metal_process_compute_packets(GuestContext *ctx, const uint32_t 
             fprintf(stderr, "[ps4-gnm] compute queue submit from thread '%s'\n", nm);
         }
     }
+    WaitIfHeldForQuit();
     std::scoped_lock lock(g_state.mutex);
     CpTimer cp_timer;
     const uint32_t slot = queue_slot % kMaxComputeQueues;
@@ -1816,6 +1828,7 @@ int32_t ps4_gnm_metal_process_command_buffers(GuestContext *ctx, uint32_t count,
                                              const uint64_t *ccb_gpu_addrs, const uint32_t *ccb_sizes_in_bytes) {
     if (!ctx || count == 0) return 0;
     EnsureRegDefaults();
+    WaitIfHeldForQuit();
     std::scoped_lock lock(g_state.mutex);
     CpTimer cp_timer;
     if (g_gnm_stats < 0) g_gnm_stats = getenv("PS4_GNM_STATS") != NULL;

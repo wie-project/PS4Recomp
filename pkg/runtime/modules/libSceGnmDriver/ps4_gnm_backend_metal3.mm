@@ -273,6 +273,7 @@ void Metal3Backend::BeginCopies() {
 
 // EndEncoders (:1671-1679) and every [e endEncoding] / [bl endEncoding]
 void Metal3Backend::EndEncoder() {
+    BeforeEnd();
     TargetState& x = Cur();
     if (x.fence) {
         id<MTLFence> f = fences_[x.fence - first_fence_].fence;

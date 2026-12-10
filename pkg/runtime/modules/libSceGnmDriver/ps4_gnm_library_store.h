@@ -132,6 +132,10 @@ void StoreRender(const Key* vs, const Key* ps, MTLRenderPipelineDescriptor* d);
 void StoreCompute(const Key& cs, MTLComputePipelineDescriptor* d);
 // Waits until queued writes are done (at most timeout_s). False on timeout.
 bool Flush(double timeout_s);
+// Raises the priority of the queued writes without waiting for them.
+void Hurry();
+// Entries queued and not written yet.
+size_t Queued();
 // One "[gnm-lib-store] ..." line with session totals.
 void PrintStats();
 

@@ -8,6 +8,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 #include <string>
 #include <vector>
 
@@ -184,11 +185,98 @@ void TestPipelines(const char* dir) {
     Check(p.present == 2 && p.stored == 0 && built.size() == 2, "there already");
 }
 
+// ---- A session's libraries that did not reach the store ----
+
+constexpr int kSession = 24;
+std::string SessionText(int i) {
+    return "#include <metal_stdlib>\nusing namespace metal;\nkernel void main0(device uint* b [[buffer(0)]], uint i "
+           "[[thread_position_in_grid]]) { b[i] = i * " + std::to_string(i + 3) + "u; }\n";
+}
+
+// What the renderer does for each new shader: its text into the MSL cache, its library, a pipeline.
+void CompileSession(id<MTLDevice> dev, const std::string& msl_dir) {
+    [[NSFileManager defaultManager] createDirectoryAtPath:@(msl_dir.c_str()) withIntermediateDirectories:YES attributes:nil
+                                                    error:nil];
+    for (int i = 0; i < kSession; ++i) {
+        const std::string t = SessionText(i);
+        const ls::Key k = ls::MakeKey(t.data(), t.size());
+        char name[32];
+        snprintf(name, sizeof(name), "/%016llx.metal", (unsigned long long)k.h1);
+        if (FILE* f = fopen((msl_dir + name).c_str(), "wb")) {
+            fwrite(t.data(), 1, t.size(), f);
+            fclose(f);
+        }
+        NSError* e = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:@(t.c_str()) options:ps4gnm::ShaderCompileOptions() error:&e];
+        MTLComputePipelineDescriptor* d = [MTLComputePipelineDescriptor new];
+        d.computeFunction = [lib newFunctionWithName:@"main0"];
+        ls::StoreCompute(k, d);
+    }
+}
+
+int SessionStored() {
+    int n = 0;
+    for (int i = 0; i < kSession; ++i) {
+        const std::string t = SessionText(i);
+        ls::Key full;
+        uint32_t stage;
+        bool unused = true;
+        n += ls::Peek(ls::MakeKey(t.data(), t.size()), &full, &stage, &unused) && !unused;
+    }
+    return n;
+}
+
+// Killed right after the compiles: nothing waits for the store's writers.
+void TestKilled(id<MTLDevice> dev, const std::string& dir) {
+    Check(ls::Open(dev, dir, ps4gnm::ShaderCompileOptions(), 64u << 20), "store opened");
+    CompileSession(dev, dir + "/msl");
+    if (!g_failed) _exit(0);
+}
+
+// The next start: all of them are there before the game draws, and only once.
+void TestNextStart(id<MTLDevice> dev, const std::string& dir) {
+    Check(ls::Open(dev, dir, ps4gnm::ShaderCompileOptions(), 64u << 20), "store opened");
+    const std::vector<uint8_t> pack = pr::MissingTexts(dir + "/msl");
+    Check(!pack.empty(), "the killed session lost libraries");
+    const pr::Progress p = pr::Run(dev, pack, 4, 0, nullptr, true);
+    Check(p.failed == 0 && p.stored == p.total, "lost libraries compiled");
+    Check(SessionStored() == kSession, "every library of the killed session is there");
+    Check(pr::MissingTexts(dir + "/msl").empty(), "nothing left for the start after that");
+}
+
+// A quit with the save budget: everything queued is written.
+void TestQuit(id<MTLDevice> dev, const std::string& dir) {
+    Check(ls::Open(dev, dir, ps4gnm::ShaderCompileOptions(), 64u << 20), "store opened");
+    CompileSession(dev, dir + "/msl");
+    ls::Hurry();
+    Check(ls::Flush(20) && ls::Queued() == 0, "quit: all written");
+    Check(SessionStored() == kSession, "quit: every library is there");
+}
+
+void TestKinds() {
+    Check(pr::KindOf(kCs) == pr::kCompute && pr::KindOf(kVs) == pr::kVertex && pr::KindOf(kCapture) == pr::kCapture &&
+              pr::KindOf(kPs) == pr::kPixel, "stages by entry point");
+    Check(pr::KindOf("x\n[[ early_fragment_tests ]] fragment void main0(main0_in in [[stage_in]])\n") == pr::kPixel &&
+              pr::KindOf("no shader") == 0, "a fragment attribute; no entry point");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 3) {
+        @autoreleasepool {
+            id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+            if (!dev) return 77;
+            if (!strcmp(argv[2], "killed")) TestKilled(dev, argv[1]);
+            else if (!strcmp(argv[2], "next")) TestNextStart(dev, argv[1]);
+            else if (!strcmp(argv[2], "quit")) TestQuit(dev, argv[1]);
+            else return 2;
+        }
+        return g_failed;
+    }
     if (argc != 2) return 2;
     @autoreleasepool {
+        TestKinds();
         TestPack();
         TestInterface();
         TestStore(argv[1]);

@@ -2364,6 +2364,19 @@ static inline int16_t S16(uint32_t v) {
     return (int16_t)(v & 0xFFFF);
 }
 
+void RenderStateMemo::Decode(const uint32_t* regs, RenderState* out) {
+    constexpr uint32_t kBefore = kIndxOffset - kFirst, kAfter = kEnd - kIndxOffset - 1; // dwords around it
+    if (!valid_ || prim_ != regs[reg::VGT_PRIMITIVE_TYPE] || memcmp(ctx_, regs + kFirst, kBefore * 4) != 0 ||
+        memcmp(ctx_ + kBefore + 1, regs + kIndxOffset + 1, kAfter * 4) != 0) {
+        memcpy(ctx_, regs + kFirst, sizeof(ctx_));
+        prim_ = regs[reg::VGT_PRIMITIVE_TYPE];
+        DecodeRenderState(regs, &rs_);
+        valid_ = true;
+        ++decodes_;
+    }
+    *out = rs_;
+}
+
 void DecodeRenderState(const uint32_t* regs, RenderState* rs) {
     *rs = RenderState{};
     const uint32_t cc = regs[reg::CB_COLOR_CONTROL];
@@ -3383,7 +3396,12 @@ bool TextureCache::HintNear(uint64_t addr, uint64_t size) const {
     return false;
 }
 
+void TextureCache::TouchSampled(const void* entry) const {
+    TouchLocked(static_cast<const Entry*>(entry)); // the encoder's own fields: lookups and evictions are its
+}
+
 void TextureCache::TrackLocked(const Entry* e, int sign) {
+    NoteLookupChange();
     const bool sampled = e->kind == Entry::Sampled;
     if (sampled) sampled_ranges_dirty_ = true;
     else {
@@ -3579,6 +3597,12 @@ bool TextureCache::ComputeGuestDigestLocked(Entry* e, uint64_t* out) {
         const uint64_t probes = (!e->surf.is_block && e->levels == 1) ? 64 : 16;
         constexpr uint64_t kBlock = 64;
         const uint64_t span = n - kBlock;
+        // the probes are far apart, so each is a cache miss: all of them are asked for first
+        for (uint64_t k = 0; k < probes; ++k) {
+            const uint64_t off = ((k * span) / (probes - 1)) & ~7ull;
+            __builtin_prefetch(p + off);
+            __builtin_prefetch(p + off + kBlock - 1);
+        }
         for (uint64_t k = 0; k < probes; ++k) {
             const uint64_t off = ((k * span) / (probes - 1)) & ~7ull;
             for (uint64_t j = 0; j < kBlock; j += 8) {
@@ -3797,6 +3821,7 @@ void TextureCache::MarkStale(uint64_t address, id<MTLTexture> tex) {
     auto range = entries_.equal_range(address);
     for (auto it = range.first; it != range.second; ++it)
         if (it->second->tex == tex) {
+            NoteLookupChange();
             it->second->dirty = true;
             it->second->gpu_upload_epoch = 0;
             it->second->cpu_digest_valid = false;
@@ -4081,6 +4106,7 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
         return image_layout_valid;
     };
     TimedLock lk(mutex_);
+    last_sampled_ = nullptr;
 
     const bool is_1d_array_as_2d = img.type == ImageType::Color1DArray && img.num_layers > 2048;
     const bool is3d = img.mtl_texture_type == MTLTextureType3D;
@@ -4362,6 +4388,10 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
             }
             TouchLocked(e);
             stats.hits++;
+            // a linear one is looked at again at every lookup (above)
+            if (!e->dirty && e->surf.tile_mode != TileMode::DisplayLinearAligned &&
+                e->surf.tile_mode != TileMode::DisplayLinearGeneral)
+                last_sampled_ = e;
             return e->tex;
         }
     }
@@ -4644,12 +4674,14 @@ void TextureCache::InvalidateRange(uint64_t addr, uint64_t size, bool include_rt
     // digest once per submission epoch and re-upload only if the guest bytes actually changed.
     if (addr == 0 && size >= mem_size_ && !include_rts && write_epoch == ~0ull) {
         cpu_submit_epoch_.fetch_add(1, std::memory_order_relaxed);
+        NoteLookupChange();
         return;
     }
     TimedLock lk(mutex_);
     const uint64_t end = addr + size;
     auto invalidate_sampled = [&](Entry* e) {
         if (e->gpu_upload_epoch > write_epoch) return; // copied on the GPU after that write
+        if (!e->dirty) NoteLookupChange(); // (the memo holds no dirty one)
         e->dirty = true;
         e->cpu_digest_valid = false;
         e->readable_known = false;
@@ -4724,6 +4756,7 @@ void TextureCache::InvalidateWrites(std::vector<WriteRange>& w) {
         while (j > 0 && max_end[j - 1] > a) {
             const WriteRange& r = w[--j];
             if (r.addr + r.size > a && e->gpu_upload_epoch <= r.epoch) {
+                if (!e->dirty) NoteLookupChange();
                 e->dirty = true;
                 e->cpu_digest_valid = false;
                 stats.invalidations++;
@@ -4733,13 +4766,18 @@ void TextureCache::InvalidateWrites(std::vector<WriteRange>& w) {
     }
 }
 
+// The lookups of GPU-owned surfaces below are asked for every image of every draw, and most images
+// are nowhere near one: HintNear answers those without the lock (an entry's granules are set before
+// the lock it was added under is released, so none that could be found is missed).
 id<MTLTexture> TextureCache::FindColorTarget(uint64_t address) const {
+    if (!HintNear(address, 1)) return nil;
     TimedLock lk(mutex_);
     const Entry* e = LastWrittenLocked(address, Entry::Color, [](const Entry*) { return true; });
     return e ? (TouchLocked(e), e->tex) : nil;
 }
 
 id<MTLTexture> TextureCache::FindColorTarget(uint64_t address, uint32_t width, uint32_t height) const {
+    if (!HintNear(address, 1)) return nil;
     TimedLock lk(mutex_);
     const Entry* e = LastWrittenLocked(address, Entry::Color,
                                        [&](const Entry* c) { return c->tex.width == width && c->tex.height == height; });
@@ -4849,12 +4887,14 @@ id<MTLTexture> TextureCache::FindDepthSibling(const DepthTarget& db, id<MTLTextu
 }
 
 id<MTLTexture> TextureCache::FindDepthTarget(uint64_t address) const {
+    if (!HintNear(address, 1)) return nil;
     TimedLock lk(mutex_);
     const Entry* e = LastWrittenLocked(address, Entry::Depth, [](const Entry*) { return true; });
     return e ? (TouchLocked(e), e->tex) : nil;
 }
 
 id<MTLTexture> TextureCache::FindDepthTarget(uint64_t address, uint32_t samples) const {
+    if (!HintNear(address, 1)) return nil;
     TimedLock lk(mutex_);
     const Entry* e = LastWrittenLocked(address, Entry::Depth,
                                        [&](const Entry* c) { return c->tex.sampleCount == std::max(1u, samples); });
@@ -4862,7 +4902,7 @@ id<MTLTexture> TextureCache::FindDepthTarget(uint64_t address, uint32_t samples)
 }
 
 bool TextureCache::DepthHoldsImage(const ImageDesc& img) const {
-    if (img.pixel.compressed) return false;
+    if (img.pixel.compressed || !HintNear(img.address, 1)) return false;
     TimedLock lk(mutex_);
     const auto extent = [&](const Entry* c) { return c->width >= img.width && c->height >= img.height; };
     const Entry* d = LastWrittenLocked(img.address, Entry::Depth, [&](const Entry* c) {
