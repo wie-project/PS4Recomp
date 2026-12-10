@@ -25,6 +25,7 @@
 
 #include <atomic>
 #include <functional>
+#include <string>
 #include <vector>
 
 #include "recomp_runtime.h"
@@ -151,6 +152,27 @@ AsyncComputeCounts GetAsyncComputeCounts();
 // dispatches see what the guest memory dispatches handed out so far write.
 void ComputeBarrier(int queue);
 void GmCpSync(int queue);
+// The GPU half of ComputeBarrier only (no GmCpSync): PS4_GNM_STRICT_BARRIERS=gpu.
+void ComputeBarrierGpuHalf(int queue);
+// PS4_GNM_BARRIER_CENSUS (CP thread): counts a sync packet of `kind` (0 EOP, 1 RELEASE_MEM, 2 EOS,
+// 3 WRITE_DATA) and whether each half of ComputeBarrier would have had work to do there;
+// TakeBarrierCensus returns the counts since the last call.
+void BarrierCensus(int queue, int kind);
+std::string TakeBarrierCensus();
+// CP thread: no queued, encoded or in-flight GPU work writes the indirect draw record
+// [addr, addr + n) (and no guest memory dispatch is pending): the CPU copy is final.
+bool IndirectRecordFinal(uint64_t addr, uint32_t n);
+// The same where the CP knows it without waiting for the encoder thread; false: ask
+// IndirectRecordFinal.
+bool IndirectRecordSettled(uint64_t addr, uint32_t n);
+std::string TakeIndirectFinalCensus();
+// Counts a draw made from the CPU copy of its record at once (empty: it draws nothing).
+void NoteIndirectDirect(bool empty);
+// Notes guest memory a dispatch or DMA writes, before the CP queues it, for the checks above. CP
+// thread.
+void MarkGpuPages(uint64_t addr, uint64_t size);
+// PS4_GNM_FILL_HLE: how the replicate fill kernel's dispatches ran since the last call.
+std::string TakeFillCensus();
 // Commit the open command buffer; wait for all submitted work to finish when `wait`.
 void Flush(bool wait);
 // The end of a compute submission (CP thread): its work is committed now, or held in the open

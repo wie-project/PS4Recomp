@@ -61,9 +61,12 @@
 #include "ps4_gnm_draw.h"
 #include "ps4_gnm_completion_fence.h"
 #include "ps4_gnm_depth_companion.h"
+#include "ps4_gnm_flat_hazard.h"
 #include "ps4_gnm_guest_window.h"
 #include "ps4_gnm_membudget.h"
+#include "ps4_gnm_frame_gaps.h"
 #include "ps4_gnm_pending_writes.h"
+#include "ps4_gnm_record_writes.h"
 #include "ps4_gnm_buffer_fill.h"
 #include "ps4_gnm_copy_shader.h"
 #include "ps4_gnm_rectlist.h"
@@ -87,6 +90,8 @@
 
 extern "C" uint64_t ps4_gnm_take_cp_ns(void);
 extern "C" void ps4_gnm_print_sync_stats(void);
+extern "C" uint64_t ps4_gnm_sync_total(void);
+extern "C" uint64_t ps4_gnm_peek_cp_ns(void);
 extern "C" void ps4_fiber_print_stats(int frames);
 extern "C" void ps4_sync_print_stats(int frames);
 
@@ -784,8 +789,9 @@ struct State {
     } async;
     // ranges written by committed command buffers, by sequence number (dropped once completed)
     std::deque<std::pair<uint64_t, std::vector<GpuWrite>>> inflight_written;
-    // gpu_written and inflight_written by range, latest write only: what OverlapsPendingWrite asks
-    GnmPendingWrites pending_writes;
+    // gpu_written and inflight_written by range, latest write only: what OverlapsPendingWrite asks,
+    // and the CP thread (IndirectRecordSettled)
+    GnmSharedPendingWrites pending_writes;
     // The same, kept for the T# table hazard check (ResolveFlatHazards) until no draw or dispatch
     // whose tables the CP copied before they completed is left to encode (PruneTableWrites).
     // One index per queue: an open write on one queue must survive the other's commit.
@@ -2324,8 +2330,11 @@ void RefreshGuestNewer(uint64_t address, id<MTLTexture> tex, bool write_site) {
     }
 }
 
+void MarkEncodedPages(uint64_t addr, uint64_t size);
+
 void NoteGpuWrite(uint64_t addr, uint64_t size) {
     if (!size) return;
+    MarkEncodedPages(addr, size);
     // the same range written again by this command buffer: only its latest write matters (the
     // hazard check and the texture invalidation both take the latest epoch of a range)
     uint32_t& slot = S.gpu_written_slot[((addr >> 8) ^ size) & 63];
@@ -5738,29 +5747,27 @@ bool ResolveFlatHazards(const FlatStage* st, uint32_t n, uint64_t snap, bool* re
     if (refreshed) *refreshed = false;
     PruneTableWrites();
     if (S.table_writes[kTgtMain].Empty() && S.table_writes[kTgtAsync].Empty()) return true;
-    const Shader* hit_s = nullptr;
     GpuWrite hit{};
-    uint64_t hit_read[2] = {}, pending_seq = 0;
-    for (uint32_t k = 0; k < n && !hit_s; ++k) {
-        if (!st[k].s || !st[k].reads) continue;
-        for (const auto& read : *st[k].reads) {
-            if (!OverlapsWriteAfter(read[0], read[1], snap, &hit, &pending_seq)) continue;
-            hit_s = st[k].s;
-            hit_read[0] = read[0];
-            hit_read[1] = read[1];
-            break;
-        }
-    }
-    if (!hit_s) return true;
-    g_table_stats.hazard_drains.fetch_add(1, std::memory_order_relaxed);
-    // Other stages or ranges may depend on later writes than the first hit, on either queue.
     // Only a write that has not completed yet needs the GPU drained: one that completed after the
     // CP's snapshot is already in guest memory, so reading the data again (below) is enough.
     // Draining on a completed write stalled the encoder once per draw of a batch that reads the
     // same range, which is what the open-sea chapter's per-frame compute-written constants do.
-    const uint64_t done = CompletedSeq();
-    const bool pending = pending_seq == UINT64_MAX || pending_seq > done;
-    if (!pending) g_table_stats.hazard_completed.fetch_add(1, std::memory_order_relaxed);
+    // Every read of every stage is judged (JudgeFlatHazard): other stages or ranges may depend on
+    // later writes than the first hit, on either queue.
+    const auto judge = [&] {
+        return JudgeFlatHazard(st, n, CompletedSeq(), [&](uint64_t a, uint64_t size, uint64_t* newest) {
+            GpuWrite w{};
+            if (!OverlapsWriteAfter(a, size, snap, &w, newest)) return false;
+            if (!hit.size) hit = w;
+            return true;
+        });
+    };
+    const FlatHazard hazard = judge();
+    if (!hazard.hit) return true;
+    const Shader* hit_s = st[hazard.stage].s;
+    const std::array<uint64_t, 2> hit_read = hazard.read;
+    bool pending = hazard.pending;
+    g_table_stats.hazard_drains.fetch_add(1, std::memory_order_relaxed);
     char key[64];
     snprintf(key, sizeof(key), "flat-hazard-%llx", (unsigned long long)hit_s->code_addr);
     RLog(key, "shader 0x%llx: flattened read 0x%llx+0x%llx written by GPU work pending when the CP read it "
@@ -5768,17 +5775,25 @@ bool ResolveFlatHazards(const FlatStage* st, uint32_t n, uint64_t snap, bool* re
          (unsigned long long)hit_s->code_addr, (unsigned long long)hit_read[0], (unsigned long long)hit_read[1],
          (unsigned long long)hit.addr, (unsigned long long)hit.size,
          pending ? "draining" : "the write completed since");
-    if (pending) {
-        Commit();
-        WaitAll();
-        if (S.hung) return false;
+    for (;;) {
+        if (pending) {
+            Commit();
+            WaitAll();
+            if (S.hung) return false;
+        }
+        for (uint32_t k = 0; k < n; ++k) {
+            const Shader* s = st[k].s;
+            if (!s) continue;
+            BuildFlat(s, st[k].ud, st[k].flat, st[k].reads);
+            if (st[k].img) DecodeStageImages(s, *st[k].flat, st[k].img);
+        }
+        // Read again without a drain, the data may name other ranges than the CP's copy did (a
+        // pointer the completed write changed), and a write of one of those may still be pending.
+        if (pending) break;
+        pending = judge().pending;
+        if (!pending) break;
     }
-    for (uint32_t k = 0; k < n; ++k) {
-        const Shader* s = st[k].s;
-        if (!s) continue;
-        BuildFlat(s, st[k].ud, st[k].flat, st[k].reads);
-        if (st[k].img) DecodeStageImages(s, *st[k].flat, st[k].img);
-    }
+    if (!pending) g_table_stats.hazard_completed.fetch_add(1, std::memory_order_relaxed);
     for (uint32_t k = 0; k < n; ++k) {
         const Shader* s = st[k].s;
         if (!s) continue;
@@ -5955,9 +5970,10 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
                 static int nlog = 0;
                 if (nlog < 200 && wa >= bd.base_address && wa < bd.base_address + bd.size_bytes + 0x100000) {
                     nlog++;
-                    fprintf(stderr, "[gnm-watchw] submit %llu shader 0x%llx buf %u: base 0x%llx size 0x%x stride %u "
+                    fprintf(stderr, "[gnm-watchw] submit %llu shader 0x%llx (pgm 0x%llx) buf %u: base 0x%llx size 0x%x stride %u "
                             "nrec %u swz %d tid %d groups %u thr %u%s\n", (unsigned long long)S.submit_idx,
-                            (unsigned long long)s->code_addr, i, (unsigned long long)bd.base_address, bd.size_bytes,
+                            (unsigned long long)s->code_addr, (unsigned long long)s->info.pgm_hash, i,
+                            (unsigned long long)bd.base_address, bd.size_bytes,
                             bd.stride, bd.num_records, (int)bd.swizzle_enable, (int)bd.add_tid_enable,
                             bc.num_workgroups, (*bc.regs)[0x2E07] & 0xffff, wa < bd.base_address + bd.size_bytes ? " (inside)" : " (just past end)");
                 }
@@ -8962,6 +8978,9 @@ std::atomic<uint64_t> g_record_unchecked{0};     // IndirectRecordOffsets: GPU-w
 std::atomic<uint64_t> g_quad_pool_reserved{0};   // quad index pool bytes allocated so far (QuadRegion)
 std::atomic<uint64_t> g_quad_region_max{0};      // the largest region in the current perf window
 std::atomic<uint64_t> g_args_patched{0}, g_args_copied{0}; // IndirectRecordOffsets: on the GPU, on the CPU
+// PS4_GNM_INDIRECT_SGPR: user-SGPR draws on the GPU (the indirect permutation), and those that took
+// the CPU path while it was not ready
+std::atomic<uint64_t> g_indirect_sgpr_gpu{0}, g_indirect_sgpr_pending{0}, g_indirect_sgpr_tri{0};
 const volatile uint32_t* QuadNeed();             // the kernel's records of non-indexed draws that did not fit
 
 const char* IndirectFallbackName(IndirectFallback r) {
@@ -9005,6 +9024,15 @@ std::string TakeIndirectFallbacks() {
                  (unsigned long long)(v - last[i]));
         out += item;
         last[i] = v;
+    }
+    {
+        const uint64_t gpu = g_indirect_sgpr_gpu.exchange(0), pending = g_indirect_sgpr_pending.exchange(0);
+        const uint64_t tri = g_indirect_sgpr_tri.exchange(0);
+        if (gpu || pending || tri) {
+            snprintf(item, sizeof(item), "%suser-sgpr draws on the GPU %llu (CPU: while compiling %llu, triangle expansion %llu)",
+                     out.empty() ? "" : "; ", (unsigned long long)gpu, (unsigned long long)pending, (unsigned long long)tri);
+            out += item;
+        }
     }
     static uint64_t last_reserved = 0, last_patched = 0, last_copied = 0;
     const uint64_t reserved = g_quad_pool_reserved.load(std::memory_order_relaxed);
@@ -10452,6 +10480,195 @@ void ComputeBarrier(int queue) {
     encq::DeferTransparent([queue] { ComputeBarrierImpl(queue); });
 }
 
+// The GPU half of ComputeBarrier alone (PS4_GNM_STRICT_BARRIERS=gpu): the memory barrier in the
+// open concurrent compute encoder, without moving the CP's guest memory ticket watermark.
+void ComputeBarrierGpuHalf(int queue) {
+    encq::DeferTransparent([queue] { ComputeBarrierImpl(queue); });
+}
+
+namespace {
+// PS4_GNM_BARRIER_CENSUS=1: per queue (gfx, compute) and sync packet kind (EOP, RELEASE_MEM, EOS,
+// WRITE_DATA): the packets, and those at which each half of ComputeBarrier had work to do (GPU: an
+// open concurrent compute encoder with a dispatch since its last barrier; CP: a guest memory
+// dispatch ticket issued since the queue's last GmCpSync and not final yet).
+std::atomic<uint64_t> g_bc_packets[2][4], g_bc_gpu_work[2][4], g_bc_cp_work[2][4];
+// PS4_GNM_INDIRECT_CPU_FINAL: indirect records judged on the CPU (IndirectRecordFinal)
+std::atomic<uint64_t> g_ind_final{0}, g_ind_written{0}, g_ind_tickets{0}, g_ind_clean{0}, g_ind_settled{0};
+std::atomic<uint64_t> g_ind_direct{0}, g_ind_empty{0}; // NoteIndirectDirect
+} // namespace
+
+// CP thread: whether GmCpSync(queue) now would order later CP reads after a guest memory dispatch
+// its last sync did not cover.
+static bool GmCpSyncWouldOrder(int queue) {
+    GmCpPrune();
+    const auto& c = g_gm_cp;
+    return !c.pending.empty() && c.pending.back() > c.visible[queue];
+}
+
+void BarrierCensus(int queue, int kind) {
+    const int q = queue == kQueueCompute ? 1 : 0, k = kind & 3;
+    g_bc_packets[q][k].fetch_add(1, std::memory_order_relaxed);
+    if (GmCpSyncWouldOrder(queue)) g_bc_cp_work[q][k].fetch_add(1, std::memory_order_relaxed);
+    encq::DeferTransparent([q, k] {
+        if (!S.enabled.load(std::memory_order_acquire) || g_async_compute) return;
+        if (S.be->OpenEncoder() == GnmEncoder::Compute && S.be->EncoderDirty())
+            g_bc_gpu_work[q][k].fetch_add(1, std::memory_order_relaxed);
+    });
+}
+
+std::string TakeBarrierCensus() {
+    static const char* const kq[2] = {"gfx", "compute"};
+    static const char* const kk[4] = {"eop", "release_mem", "eos", "write_data"};
+    std::string out;
+    for (int q = 0; q < 2; ++q)
+        for (int k = 0; k < 4; ++k) {
+            const uint64_t n = g_bc_packets[q][k].exchange(0);
+            const uint64_t g = g_bc_gpu_work[q][k].exchange(0), c = g_bc_cp_work[q][k].exchange(0);
+            if (!n) continue;
+            char item[96];
+            snprintf(item, sizeof(item), "%s%s %s %llu (gpu %llu, cp %llu)", out.empty() ? "" : ", ", kq[q], kk[k],
+                     (unsigned long long)n, (unsigned long long)g, (unsigned long long)c);
+            out += item;
+        }
+    return out.empty() ? "none" : out;
+}
+
+// Guest pages (4 KiB) GPU work ever wrote, a bit each, in two maps: the writes the CP knows when it
+// queues the work (a dispatch's written buffers, a CP DMA's destination: MarkGpuPages) and every
+// write the encoder notes (NoteGpuWrite). Never cleared: memory unmapped later keeps its bits, which
+// only makes IndirectRecordFinal look closer there.
+enum GpuPageMap { kPagesQueued = 0, kPagesEncoded = 1 };
+std::atomic<std::atomic<uint64_t>*> g_gpu_pages[2] = {};
+std::atomic<uint64_t> g_gpu_page_words{0}; // 64 pages each; the same value from every thread that sets it
+
+// The writes of queued work (MarkGpuPages), for IndirectRecordSettled. CP thread.
+static const bool g_indirect_final_on = getenv("PS4_GNM_INDIRECT_CPU_FINAL") != nullptr;
+static GnmQueuedWrites& g_queued_writes = *new GnmQueuedWrites;
+
+static std::atomic<uint64_t>* GpuPages(GpuPageMap map) {
+    auto& slot = g_gpu_pages[map];
+    auto* w = slot.load(std::memory_order_acquire);
+    if (w || !S.ctx || !S.ctx->mem_size) return w;
+    const uint64_t words = (S.ctx->mem_size + 0x3FFFF) >> 18;
+    auto* fresh = (std::atomic<uint64_t>*)calloc(words, sizeof(std::atomic<uint64_t>));
+    if (!fresh) return nullptr;
+    g_gpu_page_words = words;
+    std::atomic<uint64_t>* expected = nullptr;
+    if (!slot.compare_exchange_strong(expected, fresh, std::memory_order_acq_rel)) {
+        free(fresh);
+        return expected;
+    }
+    return fresh;
+}
+
+static void MarkPages(GpuPageMap map, uint64_t addr, uint64_t size) {
+    auto* w = GpuPages(map);
+    if (!w || !size || addr + size < addr) return;
+    const uint64_t first = addr >> 12, last = (addr + size - 1) >> 12;
+    for (uint64_t i = first >> 6; i <= last >> 6 && i < g_gpu_page_words; ++i) {
+        uint64_t m = ~0ull;
+        if (i == first >> 6) m &= ~0ull << (first & 63);
+        if (i == last >> 6) m &= ~0ull >> (63 - (last & 63));
+        if ((w[i].load(std::memory_order_relaxed) & m) != m) w[i].fetch_or(m, std::memory_order_release);
+    }
+}
+
+namespace {
+void MarkEncodedPages(uint64_t addr, uint64_t size) { MarkPages(kPagesEncoded, addr, size); }
+} // namespace
+
+void MarkGpuPages(uint64_t addr, uint64_t size) {
+    MarkPages(kPagesQueued, addr, size);
+    if (g_indirect_final_on && size && addr + size > addr) g_queued_writes.Note(addr, size);
+}
+
+// What GPU work did with the pages of [addr, addr + size): Clean, it never wrote one; Queued, the CP
+// knew every write of them when it queued the work; Other, the encoder noted a write of one the CP
+// did not know of (a draw's buffer stores, a store through a V# the GPU wrote, ...).
+enum class GpuPageUse { Clean, Queued, Other };
+static GpuPageUse GpuPagesOf(uint64_t addr, uint64_t size) {
+    auto* q = GpuPages(kPagesQueued);
+    auto* e = GpuPages(kPagesEncoded);
+    if (!q || !e || !size || addr + size < addr) return GpuPageUse::Other;
+    const uint64_t first = addr >> 12, last = (addr + size - 1) >> 12;
+    if (last >> 6 >= g_gpu_page_words) return GpuPageUse::Other;
+    uint64_t any = 0;
+    for (uint64_t i = first >> 6; i <= last >> 6; ++i) {
+        uint64_t m = ~0ull;
+        if (i == first >> 6) m &= ~0ull << (first & 63);
+        if (i == last >> 6) m &= ~0ull >> (63 - (last & 63));
+        const uint64_t qb = q[i].load(std::memory_order_acquire) & m, eb = e[i].load(std::memory_order_acquire) & m;
+        if (eb & ~qb) return GpuPageUse::Other;
+        any |= qb;
+    }
+    return any ? GpuPageUse::Queued : GpuPageUse::Clean;
+}
+
+// CP thread: IndirectRecordFinal's answer where it needs no word from the encoder thread. False: not
+// known here. Pages whose writes the CP knew when it queued them are checked exactly: no queued job
+// the encoder has not run yet writes the record, and neither does an encoded one that has not
+// completed (the job count and the completed seq are read first, see ps4_gnm_record_writes.h).
+bool IndirectRecordSettled(uint64_t addr, uint32_t n) {
+    if (!S.enabled.load(std::memory_order_acquire) || S.hung) return false;
+    GmCpPrune();
+    if (!g_gm_cp.pending.empty()) return false;
+    switch (GpuPagesOf(addr, n)) {
+    case GpuPageUse::Clean: g_ind_clean.fetch_add(1, std::memory_order_relaxed); return true;
+    case GpuPageUse::Other: return false;
+    case GpuPageUse::Queued: break;
+    }
+    static const bool settle = [] {
+        const char* v = getenv("PS4_GNM_INDIRECT_SETTLE"); // 0: the encoder is asked, as before
+        return !v || strcmp(v, "0") != 0;
+    }();
+    if (!settle) return false;
+    const uint64_t done = encq::done.load(std::memory_order_acquire), completed = S.completed_pub.load();
+    if (g_queued_writes.Overlaps(addr, n, encq::pushed.load(std::memory_order_relaxed), done)) return false;
+    if (S.pending_writes.OverlapsShared(addr, n, completed)) return false;
+    g_ind_settled.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+// CP thread: true when no GPU work that is queued, encoded or in flight writes the indirect draw
+// record [addr, addr + n): its CPU copy is what the GPU would read, so a draw made from the CPU
+// copy (DrawIndirectRecord's fallback) needs no drain first. Where IndirectRecordSettled does not
+// know, the encoder first runs the work queued so far, so every write it encodes is in
+// S.pending_writes. A guest memory dispatch that is not final counts as writing the record (its
+// write set is a prediction).
+bool IndirectRecordFinal(uint64_t addr, uint32_t n) {
+    if (!S.enabled.load(std::memory_order_acquire) || S.hung) return false;
+    if (IndirectRecordSettled(addr, n)) return true;
+    bool written = true;
+    encq::Run([&] {
+        PruneCompletedWrites();
+        written = OverlapsPendingWrite(addr, n);
+    });
+    GmCpPrune();
+    const bool tickets = !g_gm_cp.pending.empty();
+    if (written) g_ind_written.fetch_add(1, std::memory_order_relaxed);
+    else if (tickets) g_ind_tickets.fetch_add(1, std::memory_order_relaxed);
+    else g_ind_final.fetch_add(1, std::memory_order_relaxed);
+    return !written && !tickets;
+}
+
+std::string TakeIndirectFinalCensus() {
+    char out[320];
+    snprintf(out, sizeof(out),
+             "in pages the GPU never wrote %llu, settled without the encoder %llu, final on the CPU (checked) %llu, "
+             "written by pending GPU work %llu, guest memory tickets pending %llu; drawn from the CPU copy at once "
+             "%llu (empty: %llu)",
+             (unsigned long long)g_ind_clean.exchange(0), (unsigned long long)g_ind_settled.exchange(0),
+             (unsigned long long)g_ind_final.exchange(0), (unsigned long long)g_ind_written.exchange(0),
+             (unsigned long long)g_ind_tickets.exchange(0), (unsigned long long)g_ind_direct.exchange(0),
+             (unsigned long long)g_ind_empty.exchange(0));
+    return out;
+}
+
+void NoteIndirectDirect(bool empty) {
+    g_ind_direct.fetch_add(1, std::memory_order_relaxed);
+    if (empty) g_ind_empty.fetch_add(1, std::memory_order_relaxed);
+}
+
 // GPU surfaces marked guest newer by AsyncCompute work's write of [addr, addr + n) (FlushBufferStores)
 void NoteBufferWriteMarking(uint64_t addr, uint64_t n) {
     if (!S.tex) return;
@@ -11100,7 +11317,9 @@ void OnSubmit() {
     // GPU fences) can overwrite guest vertex/constant memory immediately after sceGnmSubmit*
     // returns while the background encoder thread is still reading it.
     static const bool async_no_fence = getenv("PS4_GNM_ASYNC_NO_FENCE") != nullptr;
-    if (!async_no_fence && !g_gpu_fence_state.HasSubmitSideFence()) encq::Sync();
+    if (!(async_no_fence) && !g_gpu_fence_state.HasSubmitSideFence()) encq::Sync();
+    if (g_indirect_final_on)
+        g_queued_writes.Prune(encq::pushed.load(std::memory_order_relaxed), encq::done.load(std::memory_order_acquire));
 }
 
 // The test hooks' wait: the open command buffer waits on the GPU until ev reaches value, and
@@ -11799,9 +12018,39 @@ bool Draw(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
             // shader takes from Metal's base vertex / base instance instead.
             const auto& in = vs->info;
             IndirectFallback why = IndirectFallback::Count;
-            if ((args.base_vertex_ud >= 0 && (!in.has_fetch_shader || args.base_vertex_ud != in.vertex_offset_sgpr)) ||
-                (args.start_instance_ud >= 0 &&
-                 (!in.has_fetch_shader || args.start_instance_ud != in.instance_offset_sgpr)))
+            const bool bv_sgpr = args.base_vertex_ud >= 0 && (!in.has_fetch_shader || args.base_vertex_ud != in.vertex_offset_sgpr);
+            const bool si_sgpr =
+                args.start_instance_ud >= 0 && (!in.has_fetch_shader || args.start_instance_ud != in.instance_offset_sgpr);
+            bool sgpr_by_gpu = false;
+            // PS4_GNM_INDIRECT_SGPR=1 (lane C): shadPS4's indirect draw permutation instead
+            // (RuntimeInfo vs.is_indirect, vertex/instance_sgpr_offset): the recompiled shader sets
+            // those user SGPRs from Metal's base vertex / base instance, which the GPU takes from
+            // the record, and takes them off the vertex / instance index when no fetch shader
+            // offset adds them. The recompiler requires a fetch shader offset, if there is one, to
+            // be that same SGPR. While the permutation compiles, the draw takes the CPU path. Only
+            // the plain indirect path draws the record as it is (Metal's base vertex / instance =
+            // the record's); RectLists, quad lists, emulated primitives and triangle expansions
+            // (r.tri, below) draw through kernels with offsets of their own, so they take the CPU path.
+            static const bool indirect_sgpr = getenv("PS4_GNM_INDIRECT_SGPR") != nullptr;
+            if (indirect_sgpr && (bv_sgpr || si_sgpr) && !rs.raster.needs_emulation &&
+                rs.raster.prim != PrimitiveType::RectList && rs.raster.prim != PrimitiveType::QuadList &&
+                (!bv_sgpr || !in.has_fetch_shader || in.vertex_offset_sgpr < 0) &&
+                (!si_sgpr || !in.has_fetch_shader || in.instance_offset_sgpr < 0)) {
+                gcn_runtime_info ind_rt = vs_rt;
+                ind_rt.vs_sw.is_indirect = true;
+                ind_rt.vs_sw.vertex_sgpr_offset = args.base_vertex_ud >= 0 ? (uint16_t)(0x4C + args.base_vertex_ud) : 0;
+                ind_rt.vs_sw.instance_sgpr_offset =
+                    args.start_instance_ud >= 0 ? (uint16_t)(0x4C + args.start_instance_ud) : 0;
+                Shader* ivs = GetDrawShader(GCN_HW_VS, GCN_SW_VERTEX, ind_rt, vs_addr, vs_ud, rs.depth.bound);
+                if (ivs && ivs->fn) {
+                    vs = ivs;
+                    vs_rt = ind_rt;
+                    sgpr_by_gpu = true;
+                } else {
+                    g_indirect_sgpr_pending.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            if ((bv_sgpr || si_sgpr) && !sgpr_by_gpu)
                 why = IndirectFallback::UserSgpr;
             else if (regs[0xA102] != 0)
                 why = IndirectFallback::IndxOffset;
@@ -11879,6 +12128,16 @@ bool Draw(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
                 return true;
             }
             r.tri = tri;
+        }
+        if (indirect && vs_rt.vs_sw.is_indirect) {
+            // PS4_GNM_INDIRECT_SGPR's permutation draws only on the plain indirect path (above)
+            if (r.tri) {
+                g_indirect_sgpr_tri.fetch_add(1, std::memory_order_relaxed);
+                NoteIndirectFallback(IndirectFallback::UserSgpr, rs.raster.prim);
+                cap::SetSkipped(kCapIndirectFallback);
+                return false;
+            }
+            g_indirect_sgpr_gpu.fetch_add(1, std::memory_order_relaxed);
         }
 
         if (indirect) {
@@ -15486,6 +15745,150 @@ Shader* CsVariantFallback(Shader* cs, const gcn_runtime_info& rt, const uint32_t
 }
 } // namespace
 
+// ---- PS4_GNM_FILL_HLE: a small "replicate fill" compute kernel done on the CPU ----
+// Program hash 0x50784801: for each thread i of one row of 64-thread groups below ctl[0], user
+// SGPR 6 (dword 6 of the flattened user data) and the destination's dwords:
+//   dst[i] = src[i % ctl[1]]   (0 past the source)
+// A title refills its small resource tables with it every frame and the CP reads them (the
+// flattened user data of the draws after it): the GPU's write could only reach the CP through a
+// drain (ResolveFlatHazards), a CPU fill at the dispatch's place in the command stream reaches
+// it at once. Left to the GPU: an indirect dispatch, more than one row of groups, another group
+// size, a fill over 64 KiB, a zero modulus, buffers that are not plain dword buffers, a control or
+// source range overlapping the destination, and any range pending GPU work writes. The technique is
+// known from other ports of such titles; the risk is GPU work before the dispatch that reads the
+// destination and has not run yet. PS4_GNM_FILL_HLE=1: the first kFillChecks fills run on the GPU and are
+// compared with the formula once the GPU completed; from then on the CPU fills when at least 90 %
+// matched. PS4_GNM_FILL_HLE=2: the CPU fills from the start.
+namespace {
+constexpr uint64_t kFillHash = 0x50784801;
+constexpr uint32_t kFillMaxBytes = 64 * 1024, kFillChecks = 128;
+std::atomic<int> g_fill_state{0};   // 0 checking, 1 the CPU fills, -1 left to the GPU
+std::atomic<uint32_t> g_fill_checked{0}, g_fill_mod_ok{0}, g_fill_mask_ok{0};
+std::atomic<uint64_t> g_fill_cpu{0}, g_fill_gpu{0}, g_fill_refused{0}; // per stats window
+thread_local std::function<void()> t_fill_check; // the check of the dispatch just handed to the encoder
+} // namespace
+
+static int FillHleMode() {
+    static const int mode = [] {
+        const char* v = getenv("PS4_GNM_FILL_HLE");
+        return v ? atoi(v) : 0;
+    }();
+    return mode;
+}
+
+std::string TakeFillCensus() {
+    char out[200];
+    snprintf(out, sizeof(out), "on the CPU %llu, on the GPU %llu, refused %llu (checks %u: %u match i %% m, %u match i & m)",
+             (unsigned long long)g_fill_cpu.exchange(0), (unsigned long long)g_fill_gpu.exchange(0),
+             (unsigned long long)g_fill_refused.exchange(0), g_fill_checked.load(), g_fill_mod_ok.load(), g_fill_mask_ok.load());
+    return out;
+}
+
+// CP thread. True: the dispatch was done on the CPU (nothing is encoded). In the checking phase
+// the dispatch is left to the GPU and t_fill_check is set: run it after the dispatch is queued.
+static bool TryFillOnCpu(GuestContext* ctx, const Shader* cs, const std::vector<uint32_t>& flat, const uint32_t* regs,
+                         uint32_t dim_x, uint32_t dim_y, uint32_t dim_z, uint64_t indirect_addr) {
+    const int mode = FillHleMode();
+    if (!mode || cs->info.pgm_hash != kFillHash || g_fill_state.load() < 0) return false;
+    const auto refuse = [&](const char* why) {
+        g_fill_refused.fetch_add(1, std::memory_order_relaxed);
+        static std::atomic<uint32_t> logged{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 12)
+            fprintf(stderr, "[gnm-draw] fill kernel left to the GPU: %s (%u x %u x %u groups)\n", why, dim_x, dim_y, dim_z);
+        return false;
+    };
+    if (indirect_addr || dim_y != 1 || dim_z != 1 || !dim_x || dim_x > 4096 || (regs[0x2E07] & 0xFFFF) != 64 ||
+        (regs[0x2E08] & 0xFFFF) != 1 || (regs[0x2E09] & 0xFFFF) != 1)
+        return refuse("not one row of 64-thread groups");
+    gcn_buffer_desc in[2]{}, dst{};
+    uint32_t in_slot[2] = {~0u, ~0u}, n_in = 0, n_out = 0;
+    for (uint32_t i = 0; i < cs->bufs.size(); ++i) {
+        const gcn_buffer_binding& b = cs->bufs[i];
+        if (b.type != GCN_BUFFER_GUEST) continue;
+        uint32_t v[4];
+        gcn_buffer_desc d{};
+        if (!gcn_shader_fetch_buffer_sharp(cs->sh, i, flat.data(), cs->code_addr, v)) return refuse("null buffer");
+        gcn_decode_buffer(v, &d);
+        if (!d.valid || d.swizzle_enable || d.add_tid_enable || (d.stride != 0 && d.stride != 4) || (d.base_address & 3) ||
+            !d.size_bytes || !GuestRangeOk(d.base_address, d.size_bytes))
+            return refuse("a buffer that is not plain mapped dwords");
+        if (b.is_written) {
+            if (n_out++) return refuse("two written buffers");
+            dst = d;
+        } else {
+            if (n_in == 2) return refuse("three read buffers");
+            in[n_in] = d;
+            in_slot[n_in++] = b.buffer_slot;
+        }
+    }
+    if (n_in != 2 || n_out != 1) return refuse("not two read buffers and one written");
+    if (in_slot[0] > in_slot[1]) std::swap(in[0], in[1]);
+    const gcn_buffer_desc& ctl = in[0];
+    const gcn_buffer_desc& src = in[1];
+    const auto* mem = (const uint8_t*)ctx->mem_base;
+    const auto rd = [&](uint64_t a) { return __atomic_load_n((const uint32_t*)(mem + a), __ATOMIC_RELAXED); };
+    const uint32_t c0 = ctl.size_bytes >= 4 ? rd(ctl.base_address) : 0;
+    const uint32_t c1 = ctl.size_bytes >= 8 ? rd(ctl.base_address + 4) : 0;
+    const uint32_t ud6 = flat.size() > 6 ? flat[6] : 0;
+    const uint64_t n = std::min<uint64_t>({c0, ud6, (uint64_t)dim_x * 64, dst.size_bytes / 4});
+    if (!c1 || !n || n * 4 > kFillMaxBytes) return refuse(!c1 ? "zero modulus" : !n ? "empty fill" : "over 64 KiB");
+    const uint64_t src_dw = src.size_bytes / 4, dst_bytes = n * 4;
+    const uint64_t src_used = std::min<uint64_t>(src.size_bytes, (uint64_t)c1 * 4);
+    const auto overlap = [](uint64_t a, uint64_t an, uint64_t b, uint64_t bn) { return a < b + bn && b < a + an; };
+    if (overlap(ctl.base_address, 8, dst.base_address, dst_bytes) ||
+        overlap(src.base_address, src_used, dst.base_address, dst_bytes))
+        return refuse("a source overlaps the destination");
+    bool pending = false;
+    encq::Run([&] {
+        PruneCompletedWrites();
+        pending = OverlapsPendingWrite(ctl.base_address, 8) || OverlapsPendingWrite(src.base_address, src_used) ||
+                  OverlapsPendingWrite(dst.base_address, dst_bytes);
+    });
+    GmCpPrune();
+    if (pending || !g_gm_cp.pending.empty()) return refuse("pending GPU writes");
+    std::vector<uint32_t> words(n), masked;
+    for (uint64_t i = 0; i < n; ++i) {
+        const uint64_t k = i % c1;
+        words[i] = k < src_dw ? rd(src.base_address + k * 4) : 0;
+    }
+    if (mode < 2 && g_fill_state.load() == 0) { // the GPU does it: check the formula against its result
+        masked.resize(n);
+        for (uint64_t i = 0; i < n; ++i) {
+            const uint64_t k = i & c1;
+            masked[i] = k < src_dw ? rd(src.base_address + k * 4) : 0;
+        }
+        g_fill_gpu.fetch_add(1, std::memory_order_relaxed);
+        t_fill_check = [w = std::move(words), m = std::move(masked), at = dst.base_address] {
+            std::vector<uint32_t> got(w.size());
+            if (!ReadGuest(S.ctx, at, got.data(), got.size() * 4)) return;
+            const bool mod_ok = memcmp(got.data(), w.data(), got.size() * 4) == 0;
+            const bool mask_ok = memcmp(got.data(), m.data(), got.size() * 4) == 0;
+            if (mod_ok) g_fill_mod_ok.fetch_add(1);
+            if (mask_ok) g_fill_mask_ok.fetch_add(1);
+            const uint32_t checked = g_fill_checked.fetch_add(1) + 1;
+            if (!mod_ok && checked <= 4) {
+                size_t i = 0;
+                while (i < got.size() && got[i] == w[i]) ++i;
+                fprintf(stderr, "[gnm-draw] fill check: 0x%llx+0x%zx: dword %zu is 0x%x, the formula gives 0x%x%s\n",
+                        (unsigned long long)at, got.size() * 4, i, got[i], w[i], mask_ok ? " (the mask form matches)" : "");
+            }
+            if (checked == kFillChecks) {
+                const int st = g_fill_mod_ok.load() * 10 >= checked * 9 ? 1 : -1;
+                g_fill_state.store(st);
+                fprintf(stderr, "[gnm-draw] fill kernel 0x%llx: %u of %u checks match (mask form %u): %s\n",
+                        (unsigned long long)kFillHash, g_fill_mod_ok.load(), checked, g_fill_mask_ok.load(),
+                        st > 0 ? "the CPU fills from now on" : "left to the GPU");
+            }
+        };
+        return false;
+    }
+    NotifyGuestWrite(dst.base_address, dst_bytes, false, 0);
+    uint32_t* out = (uint32_t*)(ctx->mem_base + dst.base_address);
+    for (uint64_t i = 0; i < n; ++i) __atomic_store_n(out + i, words[i], __ATOMIC_RELAXED);
+    g_fill_cpu.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
 void Dispatch(GuestContext* ctx, const uint32_t* regs, uint32_t dim_x, uint32_t dim_y, uint32_t dim_z,
               uint64_t indirect_addr, const char* queue, int queue_kind) {
     if (!Init(ctx) || S.hung) return;
@@ -15521,6 +15924,20 @@ void Dispatch(GuestContext* ctx, const uint32_t* regs, uint32_t dim_x, uint32_t 
         r.reads = S.flat_reads[2];
         DecodeStageImages(cs, r.flat, &r.img);
         r.cs = cs;
+        // PS4_GNM_INDIRECT_CPU_FINAL: the buffers this dispatch writes, before the encoder notes
+        // them (IndirectRecordFinal's page check runs on this thread meanwhile)
+        static const bool mark_pages = getenv("PS4_GNM_INDIRECT_CPU_FINAL") != nullptr;
+        if (mark_pages)
+            for (uint32_t i = 0; i < cs->bufs.size(); ++i) {
+                uint32_t v[4];
+                gcn_buffer_desc d{};
+                if (!cs->bufs[i].is_written || !gcn_shader_fetch_buffer_sharp(cs->sh, i, r.flat.data(), cs->code_addr, v))
+                    continue;
+                gcn_decode_buffer(v, &d);
+                if (d.base_address && d.size_bytes) MarkGpuPages(d.base_address, d.size_bytes);
+            }
+        t_fill_check = nullptr;
+        if (TryFillOnCpu(ctx, cs, r.flat, regs, dim_x, dim_y, dim_z, indirect_addr)) return;
         r.dim_x = dim_x;
         r.dim_y = dim_y;
         r.dim_z = dim_z;
@@ -15546,6 +15963,7 @@ void Dispatch(GuestContext* ctx, const uint32_t* regs, uint32_t dim_x, uint32_t 
         table_read.armed = false; // DispatchEncode ends it
         if (cp_waits) encq::Run(job);
         else encq::Defer(std::move(job));
+        if (t_fill_check) AfterGpu(std::exchange(t_fill_check, nullptr), queue_kind);
     }
 }
 
@@ -16308,6 +16726,38 @@ template <class Describe> void PresentStats(Describe&& describe) {
     static uint64_t presents = 0;
     S.be->NoteFrameEnd(); // the allocator trim's frame (Metal 4)
     static double last_t = CFAbsoluteTimeGetCurrent();
+    // PS4_GNM_FPS_EVERY=<n> (debug, a divisor of 300): a short fps line every n presents, for runs
+    // too slow or too short for the 300-present perf line. t: seconds since the first present.
+    static const uint64_t fps_every = [] {
+        const char* v = getenv("PS4_GNM_FPS_EVERY");
+        return v ? strtoull(v, nullptr, 10) : 0ull;
+    }();
+    static uint64_t fw_commits0, fw_waits0, fw_syncs0, fw_gpu0, fw_cp0, fw_enc0, fw_enc_cpu0;
+    static double fw_wait0, fw_t0, fw_first;
+    static FrameGaps& gaps = *new FrameGaps;
+    if (fps_every) gaps.Present(CFAbsoluteTimeGetCurrent() * 1000.0);
+    const bool fps_reset = fps_every && (presents + 1) % 300 == 0;
+    if (fps_every && (presents + 1) % fps_every == 0) {
+        const double now = CFAbsoluteTimeGetCurrent();
+        if (!fw_first) fw_first = now;
+        const uint64_t syncs = ps4_gnm_sync_total();
+        const uint64_t gpu = S.gpu_ns.load(std::memory_order_relaxed), cp = ps4_gnm_peek_cp_ns();
+        const uint64_t enc = encq::busy_ns.load(std::memory_order_relaxed), enc_cpu = encq::cpu_ns.load(std::memory_order_relaxed);
+        const double n = (double)fps_every;
+        const FrameGaps::Stats gs = gaps.Take();
+        char arm[32] = "";
+        if (fw_t0 > 0)
+            fprintf(stderr, "[gnm-fps] t=%.1f s present %llu: %.1f fps over %llu presents; per frame %.1f commits, %.1f waits, "
+                            "%.1f ms waiting, %.1f GPU syncs for the CP, %.1f ms GPU busy, %.1f ms CP, %.1f ms encoder "
+                            "(%.1f ms CPU); gap p50 %.1f p95 %.1f max %.1f step %.1f ms%s\n",
+                    now - fw_first, (unsigned long long)presents + 1, n / (now - fw_t0), (unsigned long long)fps_every,
+                    (double)(S.n_commits - fw_commits0) / n, (double)(S.n_waits - fw_waits0) / n, (S.wait_ms - fw_wait0) / n,
+                    (double)(syncs - fw_syncs0) / n, (double)(gpu - fw_gpu0) / 1e6 / n, (double)(cp - fw_cp0) / 1e6 / n,
+                    (double)(enc - fw_enc0) / 1e6 / n, (double)(enc_cpu - fw_enc_cpu0) / 1e6 / n, gs.p50, gs.p95, gs.max,
+                    gs.step, arm);
+        fw_t0 = now, fw_commits0 = S.n_commits, fw_waits0 = S.n_waits, fw_wait0 = S.wait_ms, fw_syncs0 = syncs;
+        fw_gpu0 = gpu, fw_cp0 = cp, fw_enc0 = enc, fw_enc_cpu0 = enc_cpu;
+    }
     if ((presents + 1) % 300 == 0) {
         const double now = CFAbsoluteTimeGetCurrent();
         static uint64_t fw_s0, fw_t0, fw_w0, skip0, pend0;
@@ -16409,6 +16859,8 @@ template <class Describe> void PresentStats(Describe&& describe) {
         ps4_fiber_print_stats(300);
         ps4_sync_print_stats(300);
         S.wait_ms = 0;
+        // the perf line above took (exchanged) these counters
+        if (fps_reset) fw_commits0 = fw_waits0 = fw_gpu0 = fw_cp0 = fw_enc0 = fw_enc_cpu0 = 0, fw_wait0 = 0;
     }
     if (++presents % 300 == 1) {
         char from[96];
