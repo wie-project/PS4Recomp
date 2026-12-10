@@ -547,7 +547,7 @@ bool Peek(const Key& k, Key* full, uint32_t* stage, bool* unused) {
     return true;
 }
 
-id<MTLFunction> Load(const Key& k, uint32_t stage, std::string* why) {
+id<MTLFunction> Load(const Key& k, uint32_t stage, std::string* why, bool mark) {
     if (!G.enabled) return nil;
     {
         std::lock_guard<std::mutex> lk(G.mu);
@@ -618,7 +618,7 @@ id<MTLFunction> Load(const Key& k, uint32_t stage, std::string* why) {
         return nil;
     }
     G.loads++;
-    MarkUsed(k, was_unused);
+    if (mark) MarkUsed(k, was_unused);
     return fn;
 }
 

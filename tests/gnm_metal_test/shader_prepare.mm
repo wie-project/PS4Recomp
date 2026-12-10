@@ -104,6 +104,8 @@ void TestStore(const char* dir) {
     p = pr::Run(dev, pack, 1, 4, nullptr);
     Check(p.total == 4 && p.present == 4 && p.stored == 0, "there already");
     Check(Unused(kCs) && Unused(kVs) && Unused(kCapture) && Unused(kPs), "prepared entries are unused");
+    Check(ls::Load(ls::MakeKey(kCs, strlen(kCs)), ls::kKernel, nullptr, false) && ls::Flush(10) && Unused(kCs),
+          "loading one ahead does not make it used");
     id<MTLFunction> cs = Load(kCs, ls::kKernel), vs = Load(kVs, ls::kVertex), ps = Load(kPs, ls::kFragment);
     Check(cs && vs && ps && Load(kCapture, ls::kVertex), "functions load by stage");
     NSError* e = nil;
