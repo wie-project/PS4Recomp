@@ -18,5 +18,5 @@ func TestGnmRecordWrites(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("building record write regression: %v\n%s", err, out)
 	}
-	runHostCases(t, bin, []string{"life", "noted-before-push", "randomized", "threads", "gaps"})
+	runHostCases(t, bin, []string{"life", "noted-before-push", "randomized", "threads", "known", "fills", "fill-check", "gaps"})
 }

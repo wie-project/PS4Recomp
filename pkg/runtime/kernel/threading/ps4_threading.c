@@ -24,6 +24,7 @@
 
 #include "recomp_runtime.h"
 #include "ps4_threading.h"
+#include "ps4_guest_qos.h"
 #include <inttypes.h>
 #include <errno.h>
 #include <sched.h>
@@ -624,17 +625,14 @@ void ps4_thread_cleanup_pop_host(PthreadCleanupEntry *e) {
 
 #if defined(__APPLE__)
 static void guest_worker_apply_qos(const char *name) {
-  static const char kPrefix[] = "NdJobWorkerThread";
-  if (strncmp(name, kPrefix, sizeof kPrefix - 1) != 0) return;
-  const char *e = getenv("PS4_GUEST_WORKER_QOS");
-  if (!e || !e[0]) e = "initiated";
-  if (strcmp(e, "default") == 0) return;
-  qos_class_t cls;
-  if (strcmp(e, "utility") == 0) cls = QOS_CLASS_UTILITY;
-  else if (strcmp(e, "initiated") == 0) cls = QOS_CLASS_USER_INITIATED;
-  else if (strcmp(e, "interactive") == 0) cls = QOS_CLASS_USER_INTERACTIVE;
-  else return;
-  pthread_set_qos_class_self_np(cls, 0);
+  static const qos_class_t kClass[] = {
+      [PS4_QOS_UTILITY] = QOS_CLASS_UTILITY,
+      [PS4_QOS_INITIATED] = QOS_CLASS_USER_INITIATED,
+      [PS4_QOS_INTERACTIVE] = QOS_CLASS_USER_INTERACTIVE,
+  };
+  const Ps4GuestQos q =
+      ps4_guest_thread_qos(name, getenv("PS4_GUEST_WORKER_QOS"), getenv("PS4_GUEST_LOADER_QOS"));
+  if (q != PS4_QOS_UNCHANGED) pthread_set_qos_class_self_np(kClass[q], 0);
 }
 #endif
 

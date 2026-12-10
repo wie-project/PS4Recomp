@@ -20,6 +20,7 @@
 #include "ps4_gnm_metal.h"
 #include "ps4_gnm_draw.h"
 #include "ps4_gnm_resources.h"
+#include "ps4_gnm_shader_cache.h"
 #include "ps4_gnm_ib.h"
 #include "ps4_gnm_lod_stats.h"
 #include "ps4_gnm_wait_queue.h"
@@ -1808,6 +1809,8 @@ int32_t ps4_gnm_metal_process_compute_packets(GuestContext *ctx, const uint32_t 
             fprintf(stderr, "[ps4-gnm] compute queue submit from thread '%s'\n", nm);
         }
     }
+    if (ps4gnm_shader_cache::AheadEnabled())
+        ps4gnm_shader_cache::AheadSubmit((const uint8_t *)ctx->mem_base, ctx->mem_size, words, size_dw);
     WaitIfHeldForQuit();
     std::scoped_lock lock(g_state.mutex);
     CpTimer cp_timer;
@@ -1849,6 +1852,12 @@ int32_t ps4_gnm_metal_process_command_buffers(GuestContext *ctx, uint32_t count,
                                              const uint64_t *ccb_gpu_addrs, const uint32_t *ccb_sizes_in_bytes) {
     if (!ctx || count == 0) return 0;
     EnsureRegDefaults();
+    if (ps4gnm_shader_cache::AheadEnabled() && dcb_gpu_addrs && dcb_sizes_in_bytes)
+        for (uint32_t b = 0; b < count; b++)
+            if (dcb_gpu_addrs[b] && dcb_sizes_in_bytes[b])
+                ps4gnm_shader_cache::AheadSubmit((const uint8_t *)ctx->mem_base, ctx->mem_size,
+                                                 (const uint32_t *)GuestMemPtr(ctx, dcb_gpu_addrs[b], dcb_sizes_in_bytes[b]),
+                                                 dcb_sizes_in_bytes[b] / 4);
     WaitIfHeldForQuit();
     std::scoped_lock lock(g_state.mutex);
     CpTimer cp_timer;

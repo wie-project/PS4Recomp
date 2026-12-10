@@ -68,6 +68,7 @@ Metal4Backend::Metal4Backend() {
 Metal4Backend::~Metal4Backend() {
     // Command buffers still being recorded are dropped, not committed.
     for (TargetState& x : t_) {
+        if (x.renc) DecideStores(x);
         if (x.renc) [x.renc endEncoding];
         if (x.cenc) [x.cenc endEncoding];
         if (x.cb) [x.cb endCommandBuffer];
@@ -642,6 +643,7 @@ GnmBackendStats Metal4Backend::Stats() const {
     s.resident = res_.Count();
     s.resident_textures = res_.Count(GnmResidencyClass::Texture);
     s.resident_bytes = res_.AllocatedSize();
+    s.unstored = unstored_.load(std::memory_order_relaxed);
     return s;
 }
 
@@ -721,6 +723,25 @@ bool Metal4Backend::BeginRender(const GnmPassDesc& d) {
         rp.visibilityResultBuffer = d.visibility;
         rp.visibilityResultType = MTLVisibilityResultTypeReset; // as Metal 3: reset when the encoder is made
     }
+    x.tracked = x.unwritten = 0;
+    if (d.tracks_writes) { // EndEncoder says what is stored
+        for (int i = 0; i < 8; ++i) {
+            if (!d.color[i].tex || d.color[i].store != GnmStore::Store) continue;
+            rp.colorAttachments[i].storeAction = MTLStoreActionUnknown;
+            x.tracked |= 1u << i;
+            if (d.color[i].load == GnmLoad::Load) x.unwritten |= 1u << i;
+        }
+        if (d.depth.tex) {
+            rp.depthAttachment.storeAction = MTLStoreActionUnknown;
+            x.tracked |= PassUse::kDepth;
+            if (d.depth.load == GnmLoad::Load) x.unwritten |= PassUse::kDepth;
+        }
+        if (d.stencil.tex) {
+            rp.stencilAttachment.storeAction = MTLStoreActionUnknown;
+            x.tracked |= PassUse::kStencil;
+            if (d.stencil.load == GnmLoad::Load) x.unwritten |= PassUse::kStencil;
+        }
+    }
     x.renc = [x.cb renderCommandEncoderWithDescriptor:rp];
     x.part.rendered = true;
     if (!x.renc) return false; // as Metal3Backend: no encoder, no serial change
@@ -734,7 +755,13 @@ bool Metal4Backend::BeginRender(const GnmPassDesc& d) {
     [x.renc setArgumentTable:x.table[(int)GnmStage::Vertex] atStages:MTLRenderStageVertex];
     [x.renc setArgumentTable:x.table[(int)GnmStage::Fragment] atStages:MTLRenderStageFragment];
     // what Metal 3 orders between encoders by itself: everything before (render, compute, copies) first
-    if (!no_barriers_)
+    const bool early = early_vertex_[(int)cur_].Begin(g_gpu_opt.On(kGpuOptEarlyVertex) && !no_barriers_);
+    if (early) { // its vertex work only after the compute, copies and vertex work before (Draw does the rest)
+        [x.renc barrierAfterQueueStages:kAllStages & ~MTLStageFragment beforeStages:MTLStageVertex | MTLStageFragment
+                      visibilityOptions:kGuestVisibility];
+        [x.renc barrierAfterQueueStages:MTLStageFragment beforeStages:MTLStageFragment
+                      visibilityOptions:kGuestVisibility];
+    } else if (!no_barriers_)
         [x.renc barrierAfterQueueStages:kAllStages beforeStages:MTLStageVertex | MTLStageFragment
                       visibilityOptions:kGuestVisibility];
     NoteEncoderOpened(GnmEncoder::Render);
@@ -973,6 +1000,8 @@ void Metal4Backend::Draw(const GnmDraw& d) {
             CheckResident(d.indirect_buffer, "indirect buffer");
     }
     TargetState& x = Cur();
+    if (early_vertex_[(int)cur_].TakeWait())
+        [x.renc barrierAfterQueueStages:MTLStageFragment beforeStages:MTLStageVertex visibilityOptions:kGuestVisibility];
     switch (d.kind) {
     case GnmDrawKind::Direct:
         [x.renc drawPrimitives:d.prim vertexStart:d.vertex_start vertexCount:d.count instanceCount:d.instances
@@ -1035,9 +1064,28 @@ uint64_t Metal4Backend::BytesAddress(const void* p, size_t n) {
     return g.chunk.buf.gpuAddress + off;
 }
 
+// The store actions a pass that tracks its writes left open: what it loaded and did not write stays
+// as it is in memory (the tiles hold the same, and a draw of the pass may be sampling it there).
+void Metal4Backend::DecideStores(TargetState& x) {
+    if (!x.tracked) return;
+    const uint32_t ds = x.tracked & (PassUse::kDepth | PassUse::kStencil);
+    if ((x.unwritten & ds) != ds) x.unwritten &= ~ds; // both planes or none
+    const auto action = [&](uint32_t bit) {
+        if (!(x.unwritten & bit)) return MTLStoreActionStore;
+        unstored_.fetch_add(1, std::memory_order_relaxed);
+        return MTLStoreActionDontCare;
+    };
+    for (uint32_t i = 0; i < 8; ++i)
+        if (x.tracked & 1u << i) [x.renc setColorStoreAction:action(1u << i) atIndex:i];
+    if (ds & PassUse::kDepth) [x.renc setDepthStoreAction:action(PassUse::kDepth)];
+    if (ds & PassUse::kStencil) [x.renc setStencilStoreAction:action(PassUse::kStencil)];
+    x.tracked = x.unwritten = 0;
+}
+
 void Metal4Backend::EndEncoder() {
     BeforeEnd();
     TargetState& x = Cur();
+    if (x.renc) DecideStores(x);
     if (x.renc) [x.renc endEncoding];
     if (x.cenc) [x.cenc endEncoding];
     x.renc = nil;
@@ -1099,6 +1147,7 @@ void Metal4Backend::OpTexture(GnmBackend* b, GnmStage st, uint32_t slot, __unsaf
     const MTLResourceID none = {};
     TargetState& x = m->Cur();
     Keep(x, t); // the table holds only its gpuResourceID
+    if (st == GnmStage::Vertex) m->NoteVertexTexture(t);
     [x.table[(int)st] setTexture:t ? t.gpuResourceID : none atIndex:slot];
 }
 void Metal4Backend::OpSampler(GnmBackend* b, GnmStage st, uint32_t slot, __unsafe_unretained id<MTLSamplerState> s) {
@@ -1108,10 +1157,19 @@ void Metal4Backend::OpSampler(GnmBackend* b, GnmStage st, uint32_t slot, __unsaf
 // A resource reached through an argument buffer: Metal 4 has no useResource; a buffer is resident
 // because every window, arena chunk and built-in is in a residency set from its creation, a texture
 // as a bound one is (GnmResidency). PS4_GNM_RESIDENCY_CHECK=1 checks that here.
-void Metal4Backend::OpUse(GnmBackend* b, GnmStage, __unsafe_unretained id<MTLResource> buf, bool) {
+void Metal4Backend::OpUse(GnmBackend* b, GnmStage st, __unsafe_unretained id<MTLResource> buf, bool) {
     Metal4Backend* m = static_cast<Metal4Backend*>(b);
     if (m->check_residency_) m->CheckResident(buf, "use");
-    if ([buf conformsToProtocol:@protocol(MTLTexture)]) Keep(m->Cur(), (id<MTLTexture>)buf);
+    if (![buf conformsToProtocol:@protocol(MTLTexture)]) return;
+    Keep(m->Cur(), (id<MTLTexture>)buf);
+    if (st == GnmStage::Vertex) m->NoteVertexTexture((id<MTLTexture>)buf);
+}
+
+// kGpuOptEarlyVertex: a texture a vertex shader is given. A render target may still be drawn by the
+// passes before, so the pass's vertex work waits for their fragment work after all.
+void Metal4Backend::NoteVertexTexture(__unsafe_unretained id<MTLTexture> t) {
+    if (t && g_gpu_opt.On(kGpuOptEarlyVertex) && t.usage & MTLTextureUsageRenderTarget)
+        early_vertex_[(int)cur_].VertexReadsTarget();
 }
 
 } // namespace ps4gnm

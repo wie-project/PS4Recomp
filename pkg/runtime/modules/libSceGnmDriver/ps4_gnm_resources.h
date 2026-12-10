@@ -41,6 +41,7 @@
 
 #include "ps4_gnm_membudget.h"
 #include "ps4_gnm_capture.h"
+#include "ps4_gnm_gpu_opt.h"
 
 namespace ps4gnm {
 
@@ -983,6 +984,19 @@ public:
     // (ShaderWrite for storage binds, PixelFormatView for cross-family format views) before a
     // render/compute pass begins.
     void EnsureColorTargetUsage(const ImageDesc& img, bool is_storage);
+    // Lean targets (kGpuOptLeanTargets, ps4_gnm_gpu_opt.h): the colour targets at a sampled image's
+    // address get the usage the view of them needs. Before the pass that samples them begins.
+    void EnsureViewUsage(const ImageDesc& img);
+    // Lean targets now; targets made again with more usage; views refused because the pass was open
+    struct UsageStats {
+        int64_t lean = 0;
+        uint64_t upgrades = 0, late_views = 0;
+    };
+    UsageStats GetUsageStats() const {
+        return {lean_n_.load(std::memory_order_relaxed), usage_upgrades_.load(std::memory_order_relaxed),
+                late_views_.load(std::memory_order_relaxed)};
+    }
+    bool AnyLean() const { return lean_n_.load(std::memory_order_relaxed) > 0; }
     // A 3D T# over a volume the GPU rendered layer by layer (a 2D array color target): copies the
     // layers into a 3D texture, which GetTexture then returns. Must run before encoding starts.
     void PrepareVolume(const ImageDesc& img);
@@ -1118,6 +1132,15 @@ private:
     bool UploadLocked(Entry* e);
     bool UploadLockedImpl(Entry* e);
     bool UpgradeEntryUsageLocked(Entry* e, MTLTextureUsage needed);
+    bool RemakeLocked(Entry* e, MTLTextureUsage usage);
+    static uint64_t UsageKey(const Entry* e);
+    static bool CanBeLean(const Entry* e);
+    MTLTextureUsage TargetUsageOf(const Entry* e) const;
+    void MatchUsageLocked(Entry* e);
+    void NoteLeanLocked(Entry* e);
+    TargetUsage target_usage_;
+    std::atomic<int64_t> lean_n_{0}; // entries with Entry::lean
+    std::atomic<uint64_t> usage_upgrades_{0}, late_views_{0};
     bool ComputeGuestDigestLocked(Entry* e, uint64_t* out);
     id<MTLTexture> GetTextureImpl(const ImageDesc& img, const uint64_t* gpu_epochs, GpuUpload* up,
                                   uint64_t refresh_min_bytes = 0);

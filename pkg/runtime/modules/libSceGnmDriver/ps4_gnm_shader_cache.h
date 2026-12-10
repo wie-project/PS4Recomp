@@ -13,6 +13,8 @@
  *   PS4_GNM_NO_GCN_CACHE      disable only this cache
  *   PS4_GNM_GCN_RAM_MB=<n>    keep compressed copies of the entries in memory, n MiB at most
  *                             (0, the default: none); a hit then reads no file
+ *   PS4_GNM_GCN_AHEAD=1       read the entries of the programs a command buffer names on other threads
+ *                             while the command processor works its way to them (0, the default: off)
  *   PS4_GNM_GCN_CACHE_VERIFY  translate every cache hit again and compare (debug)
  */
 #pragma once
@@ -58,6 +60,11 @@ bool MakeKey(gcn_hw_stage hw, gcn_sw_stage sw, const gcn_runtime_info& rt, uint6
 // number of permutations of the program.
 gcn_shader* Lookup(const Key& key, uint64_t code_addr, const uint32_t ud[16],
                    gcn_read_guest_fn read, void* ctx);
+
+// PS4_GNM_GCN_AHEAD=1: a command buffer is about to be processed (ps4_gnm_gcn_ahead.h). Returns at once;
+// the words are read on another thread, through the kernel, so they may go away meanwhile.
+bool AheadEnabled();
+void AheadSubmit(const uint8_t* mem_base, uint64_t mem_size, const uint32_t* words, uint32_t dwords);
 
 // Stores a freshly translated shader (any thread). The file is written asynchronously.
 void Store(const Key& key, const gcn_shader* sh);
