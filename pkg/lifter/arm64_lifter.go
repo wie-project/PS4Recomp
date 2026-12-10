@@ -2,6 +2,7 @@ package lifter
 
 import (
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -1316,9 +1317,38 @@ func (l *Arm64Lifter) liftInstructionInternal(inst disasm.Instruction, nextPC ui
 			}
 			var targets []uint64
 			if jt, ok := fn.JumpTables[inst.Address]; ok && len(jt) > 0 {
-				for _, t := range jt {
-					if fn.Blocks != nil && fn.Blocks[t] != nil {
-						targets = append(targets, t)
+				// This jump's own table first, then the targets of the function's other tables:
+				// a table base register set on two paths (NHL 24 fn 0x64b1850: R11 = table A or B
+				// at the JMP at 0x64b1b4e) is resolved to one table only, and a target of the
+				// other one would otherwise end in "Unresolved indirect jump".
+				seen := make(map[uint64]bool)
+				add := func(list []uint64) {
+					for _, t := range list {
+						if !seen[t] && fn.Blocks != nil && fn.Blocks[t] != nil {
+							seen[t] = true
+							targets = append(targets, t)
+						}
+					}
+				}
+				add(jt)
+				// Only for functions whose tables have few targets in all: in a large function
+				// the compare chains (one per jump) would grow past the CBZ range.
+				if len(fn.JumpTables) > 1 && len(fn.JumpTables) <= 8 {
+					others := make([]uint64, 0, len(fn.JumpTables))
+					union := make(map[uint64]bool)
+					for a, list := range fn.JumpTables {
+						if a != inst.Address {
+							others = append(others, a)
+						}
+						for _, t := range list {
+							union[t] = true
+						}
+					}
+					if len(union) <= 64 {
+						sort.Slice(others, func(i, j int) bool { return others[i] < others[j] })
+						for _, a := range others {
+							add(fn.JumpTables[a])
+						}
 					}
 				}
 			} else if len(fn.Blocks) > 1 && len(fn.Blocks) <= 512 {
