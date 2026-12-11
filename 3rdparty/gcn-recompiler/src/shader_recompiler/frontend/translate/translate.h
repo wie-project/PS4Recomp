@@ -67,6 +67,15 @@ public:
 
     // fall_through: the first instruction of the block a conditional branch falls through to
     // (nullptr if none); see WqmExecBranch in translate.cpp.
+    // A jump table case (Gcn::Block cond Switch): the block branches when SGPR `sgpr` equals
+    // `value`. Called after Translate; the block may hold no instructions.
+    void EmitSwitchCondition(IR::Block* block, u32 sgpr, u32 value);
+
+    // Instructions (by pc) not to translate: the loads of resolved jump tables (Gcn::CFG).
+    void SetSkippedLoads(std::vector<u32> pcs) {
+        skipped_loads = std::move(pcs);
+    }
+
     void Translate(IR::Block* block, u32 pc, IR::Condition cond,
                    std::span<const GcnInst> inst_list, const GcnInst* fall_through = nullptr);
     void TranslateInstruction(const GcnInst& inst);
@@ -429,6 +438,7 @@ private:
     bool opcode_missing = false;
     bool valid_mask_exported = false;
     u32 pc{};
+    std::vector<u32> skipped_loads;
 };
 
 } // namespace Shader::Gcn

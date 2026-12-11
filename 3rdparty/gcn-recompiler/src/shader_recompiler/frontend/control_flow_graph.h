@@ -4,7 +4,10 @@
 #pragma once
 
 #include <algorithm>
+#include <functional>
+#include <map>
 #include <span>
+#include <vector>
 #include <string>
 #include <boost/container/small_vector.hpp>
 #include <boost/intrusive/set.hpp>
@@ -49,6 +52,9 @@ struct Block : Hook {
     Block* branch_false{};
     IR::Block* ir_block{};
     bool is_dummy{};
+    // cond == Switch: branch_true is taken when SGPR switch_sgpr equals switch_value.
+    s32 switch_sgpr{-1};
+    u32 switch_value{};
 };
 
 class CFG {
@@ -57,7 +63,30 @@ class CFG {
     using iterator = BlockList::iterator;
 
 public:
-    explicit CFG(Common::ObjectPool<Block>& block_pool, std::span<const GcnInst> inst_list);
+    /// Reads bytes of the shader's memory at a byte offset from the program start, also past the
+    /// end of the program (jump tables are stored there). May be empty.
+    using CodeReader = std::function<bool(u32 offset, void* dst, u32 size)>;
+
+    explicit CFG(Common::ObjectPool<Block>& block_pool, std::span<const GcnInst> inst_list,
+                 CodeReader read_code = {});
+
+    /// A resolved S_SETPC_B64 jump table: SGPR `sgpr` holds the byte offset of the table slot
+    /// (min(index, K) << 3). Cases are (slot offset, target pc); the last one is also taken for
+    /// any other value. The S_LOAD_DWORDX2 that read the slot (at pc `load_pc`) is not translated.
+    struct JumpTable {
+        u32 sgpr;
+        u32 load_pc;
+        std::vector<std::pair<u32, u32>> cases;
+    };
+
+    /// The pcs of the jump-table loads the translation skips (see JumpTable).
+    [[nodiscard]] std::vector<u32> SkippedLoads() const {
+        std::vector<u32> pcs;
+        for (const auto& [index, table] : jump_tables) {
+            pcs.push_back(table.load_pc);
+        }
+        return pcs;
+    }
 
     [[nodiscard]] iterator begin() {
         return blocks.begin();
@@ -74,6 +103,8 @@ private:
     void LinkBlocks();
     void SplitDivergenceScopes();
     void RemoveUnreachableBlocks();
+    void LowerJumpTables();
+    void LowerJumpTable(Block& block, const JumpTable& table);
 
     void AddLabel(Label address) {
         const auto it = std::ranges::find(labels, address);
@@ -96,6 +127,8 @@ public:
     std::span<const GcnInst> inst_list;
     std::vector<u32> index_to_pc;
     boost::container::small_vector<Label, 16> labels;
+    CodeReader read_code;
+    std::map<u32, JumpTable> jump_tables; ///< by the index of their S_SETPC_B64
     BlockList blocks;
 };
 
