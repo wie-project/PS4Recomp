@@ -6,10 +6,22 @@
 
 #import <Metal/Metal.h>
 
+#include "ps4_gnm_shader_math.h"
+
 namespace ps4gnm {
 
-inline MTLCompileOptions* ShaderCompileOptions() {
+// msl: the text to compile. One marked for relaxed maths (ps4_gnm_shader_math.h) gets it: the mark is
+// in the text's hash, so the store's configuration (of no text) is the same for both.
+inline MTLCompileOptions* ShaderCompileOptions(const char* msl = nullptr) {
     MTLCompileOptions* opt = [MTLCompileOptions new];
+    if (@available(macOS 15.0, *))
+        if (HasRelaxedMath(msl)) {
+            opt.mathMode = MTLMathModeRelaxed;
+            opt.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsFast;
+            opt.preserveInvariance = YES;
+            opt.enableLogging = YES;
+            return opt;
+        }
     // Kept as before (not mathMode): the options are part of the system Metal cache's key, so a
     // different spelling of the same options could make the player's cache miss once.
 #pragma clang diagnostic push

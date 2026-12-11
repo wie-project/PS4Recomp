@@ -93,6 +93,7 @@ constexpr size_t kTimerMin = 16;
 constexpr uint32_t kMaxRecordKeys = 1u << 20;
 
 std::unordered_set<uint64_t> g_keep; // SetProtected
+std::atomic<size_t> g_pending{0};    // Pending
 
 IndexHeader CurrentHeader(id<MTLDevice> dev) {
     IndexHeader h;
@@ -325,7 +326,11 @@ void AddImpl(uint64_t key, Desc* d, AddFn add) {
         if (!A.keys.insert(key).second) return;
     }
     Desc* copy = [d copy];
+    g_pending++;
     dispatch_async(A.q, ^{
+        struct Done {
+            ~Done() { g_pending--; }
+        } done_;
         NSError* e = nil;
         if (!A.adding) {
             std::lock_guard<std::mutex> lk(A.mu);
@@ -691,6 +696,10 @@ void Add(uint64_t key, MTLComputePipelineDescriptor* d) {
 
 void SetSaveBatch(size_t n) {
     g_save_batch = n ? n : kSaveBatch;
+}
+
+size_t Pending() {
+    return g_pending;
 }
 
 bool SaveNow(double timeout_s) {

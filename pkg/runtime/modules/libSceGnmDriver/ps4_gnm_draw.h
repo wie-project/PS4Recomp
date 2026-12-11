@@ -173,6 +173,7 @@ void NoteIndirectDirect(bool empty);
 void MarkGpuPages(uint64_t addr, uint64_t size);
 // PS4_GNM_FILL_HLE: how the replicate fill kernel's dispatches ran since the last call.
 std::string TakeFillCensus();
+std::string TakeQuickCensus();
 // Commit the open command buffer; wait for all submitted work to finish when `wait`.
 void Flush(bool wait);
 // The end of a compute submission (CP thread): its work is committed now, or held in the open

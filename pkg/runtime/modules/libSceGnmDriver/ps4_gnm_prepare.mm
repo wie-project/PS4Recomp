@@ -159,7 +159,7 @@ bool Prepare(Context& c, const Text& t, const ps4gnm_lib_store::Key& key) {
     NSError* e = nil;
     const bool rect = t.kind == kCapture || t.kind == kExpansion;
     id<MTLLibrary> lib = [c.dev newLibraryWithSource:@(t.msl.c_str())
-                                             options:rect ? ps4gnm_rect::LibraryOptions() : ps4gnm::ShaderCompileOptions()
+                                             options:rect ? ps4gnm_rect::LibraryOptions() : ps4gnm::ShaderCompileOptions(t.msl.c_str())
                                                error:&e];
     id<MTLFunction> fn = Main0(lib);
     if (!fn) {
@@ -349,10 +349,12 @@ Progress RunPipelines(id<MTLDevice> dev, const std::vector<std::string>& states,
                 }
             }
         });
+    // a pipeline counts as stored once the archive has it: that takes longer than building it
     const auto read = [&] {
-        pr.done = done;
+        const size_t built_n = stored, waiting = std::min(built_n, ar::Pending());
+        pr.done = done - waiting;
         pr.present = present;
-        pr.stored = stored;
+        pr.stored = built_n - waiting;
         pr.failed = failed;
     };
     while (done < states.size()) {
@@ -363,7 +365,17 @@ Progress RunPipelines(id<MTLDevice> dev, const std::vector<std::string>& states,
     for (std::thread& t : threads) t.join();
     // The archive adds on one thread, 20 to 50 a second: thousands take minutes. A pipeline reported as
     // built must be in it: the renderer builds those inside a frame.
-    if (!ar::SaveNow(3600)) fprintf(stderr, "[gnm-prepare] the pipeline archive was not saved\n");
+    std::atomic<bool> saved{false};
+    std::thread save([&] {
+        if (!ar::SaveNow(3600)) fprintf(stderr, "[gnm-prepare] the pipeline archive was not saved\n");
+        saved = true;
+    });
+    while (!saved) {
+        usleep(200000);
+        read();
+        if (tick) tick(pr);
+    }
+    save.join();
     ar::SetSaveBatch(0);
     read();
     if (tick) tick(pr);

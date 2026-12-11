@@ -122,6 +122,18 @@ if (GCN_BUILD_TOOLS)
         target_link_libraries(gcn_sharps_fit PRIVATE ${GCN_SPIRV_CROSS_DIR}/libspirv-cross.a)
     endif()
     add_test(NAME gcn_sharps_fit COMMAND gcn_sharps_fit)
+    # The pointer walk with fills queued that the GPU has not done yet (the GNM driver's header).
+    add_executable(gcn_known_reads tests/known_reads.cpp)
+    target_link_libraries(gcn_known_reads PRIVATE gcn_recompiler)
+    target_include_directories(gcn_known_reads PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${EXT}/fmt/include
+                               ${EXT}/magic_enum/include ${EXT}/boost ${EXT}/sirit/include
+                               ${EXT}/sirit/externals/SPIRV-Headers/include
+                               ${CMAKE_CURRENT_SOURCE_DIR}/../../pkg/runtime/modules/libSceGnmDriver)
+    target_compile_definitions(gcn_known_reads PRIVATE FMT_USE_NONTYPE_TEMPLATE_ARGS=0)
+    if (GCN_BUILD_MSL)
+        target_link_libraries(gcn_known_reads PRIVATE ${GCN_SPIRV_CROSS_DIR}/libspirv-cross.a)
+    endif()
+    add_test(NAME gcn_known_reads COMMAND gcn_known_reads)
     # C-only smoke test proving the API is callable from C.
     add_executable(gcn_c_smoke tools/c_smoke.c)
     target_link_libraries(gcn_c_smoke PRIVATE gcn_recompiler)

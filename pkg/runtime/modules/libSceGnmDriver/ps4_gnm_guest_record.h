@@ -100,6 +100,24 @@ struct Contents {
     }
 };
 
+// The state of a recorded pipeline (ps4_gnm_pipeline_state.h) with its shaders named as in `texts` (one build's
+// of Contents::texts). Empty: a shader of it has none there.
+inline std::string PipelineState(const Pipeline& p, const std::unordered_map<Id, TextKey, IdHash>& texts) {
+    auto v = texts.find(p.vs);
+    if (v == texts.end()) return {};
+    std::string state((const char*)&v->second.h1, 8);
+    if (p.kind == 'r') {
+        uint64_t ps = 0;
+        if (p.ps) {
+            auto f = texts.find(p.ps);
+            if (f == texts.end()) return {};
+            ps = f->second.h1;
+        }
+        state.append((const char*)&ps, 8);
+    }
+    return state + p.rest;
+}
+
 // Adds the records in data to *c. Damaged stretches are skipped.
 void Parse(const uint8_t* data, size_t n, Contents* c);
 bool Load(const std::string& path, Contents* c);

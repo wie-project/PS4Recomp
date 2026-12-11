@@ -1046,6 +1046,8 @@ public:
 
     // True if [addr, addr+size) overlaps a GPU-owned (render target / storage) texture.
     bool OverlapsGpuTexture(uint64_t addr, uint64_t size) const;
+    // False if certainly no GPU-owned texture is at [addr, addr + size) (no lock; coarse).
+    bool NearGpuTexture(uint64_t addr, uint64_t size) const { return HintNear(addr, size); }
     // For a memo of sampled texture lookups (ps4_gnm_draw.mm, TexMemo). Changes whenever a lookup of
     // a CPU texture might return another texture or have to look at guest memory again: an entry
     // made, replaced or dropped, one found stale, a new submission.
