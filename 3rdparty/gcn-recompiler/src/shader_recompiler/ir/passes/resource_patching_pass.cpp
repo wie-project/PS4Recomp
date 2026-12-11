@@ -2322,7 +2322,12 @@ IR::U32 CalculateBufferAddress(IR::IREmitter& ir, const IR::Inst& inst, const In
         const IR::U32 vgpr_index = IR::GetBufferIndexArg(&inst);
         index = ir.IAdd(index, vgpr_index);
     }
-    if (buffer.add_tid_enable) {
+    // PS4Recomp (FIX 38): outside compute, ADD_TID_ENABLE has been seen only on null V#s (base 0,
+    // NHL 24 vertex shaders), whose dword3 is not a real buffer word. Those reads are out of range
+    // whatever the index, so the bit is dropped there instead of failing the whole shader.
+    if (buffer.add_tid_enable && info.sw_stage != SwStage::Compute && buffer.base_address == 0) {
+        LOG_WARNING(Render_Recompiler, "ignoring ADD_TID_ENABLE on a null V# outside compute");
+    } else if (buffer.add_tid_enable) {
         ASSERT_MSG(info.sw_stage == SwStage::Compute,
                    "Thread ID buffer addressing is not supported outside of compute (V# base {:#x} "
                    "stride {} num_records {:#x} dword3 {:#010x}).",
@@ -2497,6 +2502,7 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
         case AmdGpu::ImageType::Color2D:
         case AmdGpu::ImageType::Color2DMsaa:
         case AmdGpu::ImageType::Color2DArray:
+        case AmdGpu::ImageType::Color2DMsaaArray:
         case AmdGpu::ImageType::Cube:
             return ir.CompositeConstruct(read(0), read(8));
         case AmdGpu::ImageType::Color3D:
@@ -2547,6 +2553,7 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
         case AmdGpu::ImageType::Color2D:
         case AmdGpu::ImageType::Color2DMsaa:
         case AmdGpu::ImageType::Color2DArray:
+        case AmdGpu::ImageType::Color2DMsaaArray:
         case AmdGpu::ImageType::Cube:
             // (du/dx, dv/dx), (du/dy, dv/dy)
             addr_reg = addr_reg + 4;
@@ -2624,6 +2631,12 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
         case AmdGpu::ImageType::Color2DMsaa:  // x, y
             addr_reg = addr_reg + 2;
             return ir.CompositeConstruct(get_coord(addr_reg - 2, 0), get_coord(addr_reg - 1, 1));
+        case AmdGpu::ImageType::Color2DMsaaArray: // x, y, slice
+            // PS4Recomp (FIX 38): a sample of a multisampled array is a fetch of sample 0 (like
+            // Color2DMsaa); the slice is an index, never normalized: round it to the nearest layer.
+            addr_reg = addr_reg + 3;
+            return ir.CompositeConstruct(get_coord(addr_reg - 3, 0), get_coord(addr_reg - 2, 1),
+                                         ir.ConvertFToU(32, ir.FPRoundEven(get_addr_reg(addr_reg - 1))));
         case AmdGpu::ImageType::Color2DArray: // x, y, slice
         case AmdGpu::ImageType::Cube:         // x, y, face
         case AmdGpu::ImageType::Color3D:      // x, y, z
