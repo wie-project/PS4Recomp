@@ -777,6 +777,10 @@ struct CeState {
     bool Done() const { return stack.empty(); }
 };
 
+// A type-3 NOP whose count field is 0x3FFF (0xffff1000, Mesa's PKT3_NOP_PAD) is a one-dword
+// filler: the CP skips just the header. Frostbite pads compute rings with it before each IB.
+static inline bool IsNopPad(uint32_t header) { return header == 0xffff1000u; }
+
 static std::atomic<bool> s_logged_ce{false};
 
 // Runs the CE until it blocks on WAIT_ON_DE_COUNTER_DIFF (unless `force`) or finishes.
@@ -790,7 +794,7 @@ static bool RunCe(GuestContext *ctx, CeState &ce, bool force) {
             continue;
         }
         const uint32_t header = f.words[f.pc];
-        if ((header >> 30) != 3) {
+        if ((header >> 30) != 3 || IsNopPad(header)) {
             f.pc++;
             continue;
         }
@@ -982,6 +986,10 @@ static bool ProcessGfxPackets(GuestContext *ctx, GfxStream &st) {
         }
         uint32_t type = (header >> 30) & 0x3;
 
+        if (IsNopPad(header)) {
+            st.frames.back().pc = pc + 1;
+            continue;
+        }
         if (type == 3) {
             uint32_t opcode = (header >> 8) & 0xFF;
             uint32_t payload_dw = ((header >> 16) & 0x3FFF) + 1;
@@ -1280,7 +1288,7 @@ static bool ProcessComputePackets(ComputeSubmit &sub, bool skip_wait) {
             pk.step = header ? (((header >> 16) & 0x3FFF) + 2) : 1;
             return;
         }
-        if (type != 3) {
+        if (type != 3 || IsNopPad(header)) {
             pk.step = 1;
             return;
         }
