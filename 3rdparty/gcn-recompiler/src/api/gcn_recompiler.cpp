@@ -906,7 +906,17 @@ GCN_API gcn_status gcn_compile(const gcn_compile_desc* desc, gcn_shader** out, c
 
             Pools pools;
             RuntimeInfo rt = sh->runtime;
-            const auto program = TranslateProgram(code, pools, sh->info, rt, sh->profile);
+            // jump tables (S_SETPC_B64) are read from the program or the guest memory after it
+            const auto read_code = [&](u32 off, void* dst, u32 n) -> bool {
+                if (u64(off) + n <= code.size() * 4) {
+                    std::memcpy(dst, reinterpret_cast<const u8*>(code.data()) + off, n);
+                    return true;
+                }
+                return desc->read_guest &&
+                       desc->read_guest(desc->read_ctx, desc->code_addr + off, dst, n);
+            };
+            const auto program =
+                TranslateProgram(code, pools, sh->info, rt, sh->profile, read_code);
             if (pool && LostTable(*pool, sh->info.image_tables)) {
                 continue; // the draw needs the room for its own entries
             }

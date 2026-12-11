@@ -1435,6 +1435,17 @@ void Translator::Translate(IR::Block* block, u32 start_pc, IR::Condition cond,
     for (const auto& inst : inst_list) {
         pc += inst.length;
 
+        // A resolved jump table's load: its value is only used by the S_SETPC_B64, which the
+        // control flow graph turned into compares on the slot offset.
+        if (!skipped_loads.empty() &&
+            std::ranges::find(skipped_loads, pc - inst.length) != skipped_loads.end()) {
+            const IR::ScalarReg dst{inst.dst[0].code};
+            for (u32 i = 0; i < 2; ++i) {
+                ir.SetScalarReg(dst + i, ir.Imm32(0));
+            }
+            continue;
+        }
+
         // Special case for emitting fetch shader.
         if (inst.opcode == Opcode::S_SWAPPC_B64) {
             ASSERT(info.hw_stage == HwStage::Vertex || info.hw_stage == HwStage::Export ||
@@ -1449,9 +1460,16 @@ void Translator::Translate(IR::Block* block, u32 start_pc, IR::Condition cond,
         // taken (Scc0) by the lanes of the quads without a live lane
         const IR::U1 runs_on{ir.InverseBallot(WholeQuadMask(GetSrc64(wqm->src[0])))};
         block->branch_cond = ir.ConditionRef(ir.LogicalNot(runs_on));
-    } else if (cond != IR::Condition::True && cond != IR::Condition::False) {
+    } else if (cond != IR::Condition::True && cond != IR::Condition::False &&
+               cond != IR::Condition::Switch) {
         block->branch_cond = ir.ConditionRef(ir.Condition(cond));
     }
+}
+
+void Translator::EmitSwitchCondition(IR::Block* block, u32 sgpr, u32 value) {
+    ir = IR::IREmitter{*block, block->end()};
+    block->branch_cond =
+        ir.ConditionRef(ir.IEqual(ir.GetScalarReg(IR::ScalarReg(sgpr)), ir.Imm32(value)));
 }
 
 void Translator::TranslateInstruction(const GcnInst& inst) {

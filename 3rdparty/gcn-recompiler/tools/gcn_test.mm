@@ -1058,6 +1058,14 @@ void RunDump(const std::string& bin, const Options& opt, Result& res) {
     gcn_stage_from_regs(regs.data(), regs.size(), hw, &reg_addr, d.user_data);
     d.code_addr = code_addr ? code_addr : reg_addr;
     mem.Add(d.code_addr, code.data(), code.size()); // the shader itself is guest memory too
+    // <name>.tail.bin: the guest bytes right after the program (jump tables live there),
+    // written by PS4_DUMP_SHADERS
+    if (std::ifstream tail{base + ".tail.bin", std::ios::binary}) {
+        std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(tail)), {});
+        if (!bytes.empty()) {
+            mem.Add(d.code_addr + code.size(), bytes.data(), bytes.size());
+        }
+    }
     d.code = reinterpret_cast<const uint32_t*>(code.data());
     d.code_size = uint32_t(code.size() & ~3u);
     d.runtime = &rt;

@@ -730,6 +730,17 @@ static void DumpShaderAtDraw(GuestContext *ctx, const char *stage, uint32_t pgm_
     if (!f) return;
     fwrite(code, 4, n, f);
     fclose(f);
+    // the bytes after the program: S_SETPC_B64 jump tables live there (gcn_test reads .tail.bin)
+    {
+        const uint64_t tail_addr = addr + n * 4;
+        size_t tail = tail_addr < ctx->mem_size ? (size_t)(ctx->mem_size - tail_addr) : 0;
+        if (tail > 4096) tail = 4096;
+        snprintf(path, sizeof(path), "%s/%s_%llx.tail.bin", dir, stage, (unsigned long long)addr);
+        if (tail && (f = fopen(path, "wb"))) {
+            fwrite(ctx->mem_base + tail_addr, 1, tail, f);
+            fclose(f);
+        }
+    }
     snprintf(path, sizeof(path), "%s/%s_%llx.txt", dir, stage, (unsigned long long)addr);
     f = fopen(path, "w");
     if (!f) return;

@@ -4,6 +4,7 @@
 #pragma once
 
 #include "common/object_pool.h"
+#include "shader_recompiler/frontend/control_flow_graph.h"
 #include "shader_recompiler/ir/basic_block.h"
 #include "shader_recompiler/ir/program.h"
 
@@ -27,8 +28,10 @@ struct Pools {
     }
 };
 
+// read_code: reads the shader's memory past the program (jump tables), see Gcn::CFG::CodeReader.
 [[nodiscard]] IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools,
                                            Info& info, RuntimeInfo& runtime_info,
-                                           const Profile& profile);
+                                           const Profile& profile,
+                                           Gcn::CFG::CodeReader read_code = {});
 
 } // namespace Shader
