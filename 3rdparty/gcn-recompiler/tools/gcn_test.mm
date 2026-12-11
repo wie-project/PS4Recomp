@@ -59,6 +59,7 @@ struct FakeMem {
 
     static bool Read(void* ctx, uint64_t addr, void* dst, uint64_t size) {
         auto* m = static_cast<FakeMem*>(ctx);
+        if (getenv("GCN_TEST_TRACE_READS")) fprintf(stderr, "read %#llx +%llu\n", (unsigned long long)addr, (unsigned long long)size);
         for (const auto& r : m->regions) {
             if (addr >= r.base && addr + size <= r.base + r.data.size()) {
                 std::memcpy(dst, r.data.data() + (addr - r.base), size);
@@ -69,14 +70,27 @@ struct FakeMem {
             return false;
         }
         auto* d = static_cast<uint32_t*>(dst);
-        if (size == 256) {
+        if (size == 256 && !getenv("GCN_TEST_FAKE_SHARP")) {
             for (uint64_t i = 0; i < size / 4; i++) {
                 d[i] = 0xBE802000u; // s_setpc_b64 s[0:1] -> empty fetch shader
             }
             return true;
         }
-        static const uint32_t tsharp[8] = {0x00001000, 0x00A00000, 0x003FC0FF, 0x90000FAC,
-                                           0x001FE000, 0, 0, 0};
+        static uint32_t tsharp[8] = {0x00001000, 0x00A00000, 0x003FC0FF, 0x90000FAC,
+                                     0x001FE000, 0, 0, 0};
+        // GCN_TEST_FAKE_SHARP="d0 d1 ... d7" (hex): use these 8 dwords instead (TEST ONLY)
+        static const bool overridden = [] {
+            if (const char* e = getenv("GCN_TEST_FAKE_SHARP")) {
+                for (int i = 0; i < 8 && *e; i++) {
+                    char* end;
+                    tsharp[i] = (uint32_t)strtoul(e, &end, 16);
+                    e = end;
+                }
+                return true;
+            }
+            return false;
+        }();
+        (void)overridden;
         auto* b = static_cast<uint8_t*>(dst);
         for (uint64_t i = 0; i < size; i++) {
             const uint64_t a = addr + i;
@@ -1044,6 +1058,14 @@ void RunDump(const std::string& bin, const Options& opt, Result& res) {
     gcn_stage_from_regs(regs.data(), regs.size(), hw, &reg_addr, d.user_data);
     d.code_addr = code_addr ? code_addr : reg_addr;
     mem.Add(d.code_addr, code.data(), code.size()); // the shader itself is guest memory too
+    // <name>.tail.bin: the guest bytes right after the program (jump tables live there),
+    // written by PS4_DUMP_SHADERS
+    if (std::ifstream tail{base + ".tail.bin", std::ios::binary}) {
+        std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(tail)), {});
+        if (!bytes.empty()) {
+            mem.Add(d.code_addr + code.size(), bytes.data(), bytes.size());
+        }
+    }
     d.code = reinterpret_cast<const uint32_t*>(code.data());
     d.code_size = uint32_t(code.size() & ~3u);
     d.runtime = &rt;

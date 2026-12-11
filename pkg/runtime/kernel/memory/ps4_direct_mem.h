@@ -106,6 +106,8 @@ int sceKernelMtypeprotect(GuestContext *ctx, const void *addr, size_t size, int 
 int sceKernelConfiguredFlexibleMemorySize(GuestContext *ctx, uint64_t *sizeOut);
 size_t sceKernelAvailableFlexibleMemorySize(GuestContext *ctx);
 int sceKernelBatchMap(GuestContext *ctx, OrbisKernelBatchMapEntry *entries, int numEntries, int *numEntriesOut);
+int sceKernelBatchMap2(GuestContext *ctx, OrbisKernelBatchMapEntry *entries, int numEntries, int *numEntriesOut,
+                       int flags);
 int sceKernelVirtualQuery(GuestContext *ctx, const void *addr, int flags, OrbisKernelVirtualQueryInfo *info, size_t infoSize);
 int sceKernelQueryMemoryProtection(GuestContext *ctx, const void *addr, void **start, void **end, int *prot);
 
@@ -123,6 +125,7 @@ void shim_sceKernelReleaseDirectMemory(GuestContext *ctx);
 void shim_sceKernelCheckedReleaseDirectMemory(GuestContext *ctx);
 void shim_sceKernelDirectMemoryQuery(GuestContext *ctx);
 void shim_sceKernelMapDirectMemory(GuestContext *ctx);
+void shim_sceKernelMapDirectMemory2(GuestContext *ctx);
 void shim_sceKernelGetDirectMemorySize(GuestContext *ctx);
 void shim_sceKernelAvailableDirectMemorySize(GuestContext *ctx);
 void shim_sceKernelMapFlexibleMemory(GuestContext *ctx);
@@ -132,6 +135,7 @@ void shim_sceKernelSetVirtualRangeName(GuestContext *ctx);
 void shim_sceKernelMprotect(GuestContext *ctx);
 void shim_sceKernelMtypeprotect(GuestContext *ctx);
 void shim_sceKernelBatchMap(GuestContext *ctx);
+void shim_sceKernelBatchMap2(GuestContext *ctx);
 void shim_sceKernelConfiguredFlexibleMemorySize(GuestContext *ctx);
 void shim_sceKernelAvailableFlexibleMemorySize(GuestContext *ctx);
 void shim_sceKernelVirtualQuery(GuestContext *ctx);

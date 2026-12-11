@@ -37,7 +37,6 @@ var shimAliases = map[string]string{
 	"_longjmp":   "shim_guest_nonlocal_jump",
 	"siglongjmp": "shim_guest_nonlocal_jump",
 	// Direct Memory & VMM
-	"sceKernelMapDirectMemory2":       "shim_sceKernelMapDirectMemory",
 	"sceKernelMapNamedDirectMemory":   "shim_sceKernelMapDirectMemory",
 	"sceKernelMapNamedFlexibleMemory": "shim_sceKernelMapNamedFlexibleMemory",
 	"sceKernelReserveVirtualRange":    "shim_sceKernelReserveVirtualRange",
@@ -393,6 +392,7 @@ var shimAliases = map[string]string{
 	"crb5j7mkk1c": "shim__is_signal_return",
 	"djxxOmW6-aw": "shim___progname",
 	"FJmglmTMdr4": "shim_getargv",
+	"iKJMWrAumPE": "shim_getargc",
 	"k+AXqu2-eBc": "shim_getpagesize",
 	"lbQKqsERhtE": "shim_sceDiscMapIsRequestOnHDD",
 	"fJgP+wqifno": "shim_Func_7C980FFB0AA27E7A",
@@ -1329,6 +1329,8 @@ var knownDirectShims = []string{
 	// libkernel/ps4_kernel_sys.c)
 	"sceKernelSetFsstParam",
 	"sceKernelBatchMap",
+	"sceKernelBatchMap2",
+	"sceKernelMapDirectMemory2",
 	"sceKernelMtypeprotect",
 	"sem_timedwait",
 	// libSceMusicPlayerService (libSceMusicPlayerService/ps4_music_player_service.c)
@@ -2510,6 +2512,7 @@ var knownDirectShims = []string{
 	"_is_signal_return",
 	"__progname",
 	"getargv",
+	"getargc",
 	"getpagesize",
 	"sceDiscMapIsRequestOnHDD",
 	"Func_7C980FFB0AA27E7A",

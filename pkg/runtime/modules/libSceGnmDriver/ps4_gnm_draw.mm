@@ -914,6 +914,11 @@ struct State {
     std::unordered_map<uint64_t, id<MTLSamplerState>> samplers;
     std::unordered_map<uint64_t, GuestWin> guest_bufs; // key: window base | windows << 48
     std::unordered_map<uint64_t, MetaState> meta; // cmask / htile address -> state
+    // CMASK of fast-clear color targets drawn into since that CMASK was last written by the guest
+    // (address -> bytes). Metal draws do not update CMASK in guest memory as the CB does on the
+    // console; a dispatch that reads it (NHL 24 builds its UI coverage mask from the UI target's
+    // CMASK) first gets it filled with 0xFF ("not cleared"), see MaterializeDrawnCmask.
+    std::unordered_map<uint64_t, uint64_t> cmask_drawn;
     std::unordered_map<uint64_t, ColorTarget> dcc; // DCC address -> the color target last drawn with it
     // fills with a DCC clear code of memory that is no known target's DCC (ClearUndrawnDcc)
     struct DccFill {
@@ -7854,6 +7859,16 @@ uint64_t CmaskSliceBytesOf(const ColorTarget& c) {
     return tile_max ? (uint64_t)(tile_max + 1u) * 128ull : 0;
 }
 
+// A draw renders into fast-clear color target c: on the console the CB marks the CMASK tiles it
+// touches as not cleared. Remembered for MaterializeDrawnCmask (only the first slice).
+void MarkCmaskDrawn(const ColorTarget& c) {
+    if (!c.fast_clear || !c.cmask_address || c.base_slice != 0) return;
+    const uint64_t bytes = CmaskSliceBytesOf(c);
+    if (!bytes || bytes > (4ull << 20)) return;
+    uint64_t& n = S.cmask_drawn[c.cmask_address];
+    if (bytes > n) n = bytes;
+}
+
 // seq (optional): the command buffer the clear belongs to. slice / slice_bytes: the draw's
 // slice of an array whose metadata holds slice_bytes per slice (0: not known, one slice).
 // The clear covers cleared_bytes / slice_bytes slices from the base. That count does not depend on
@@ -12350,6 +12365,7 @@ void EncodeTessDraw(DrawRec& r) {
         if (!c.enabled || !(mrt_mask & (1u << i))) continue;
         if (!c.mtl_format) continue;
         if (c.fast_clear || c.compression) RegisterMeta(c.cmask_address);
+        MarkCmaskDrawn(c);
         RegisterDcc(c);
         const bool pending_write = c.num_samples == 1 && S.detile_pso != nil &&
                                    BackendHas(kGnmCapCompute | kGnmCapCopies) &&
@@ -12816,6 +12832,7 @@ void EncodeGsDraw(DrawRec& r) {
         if (!c.enabled || !(mrt_mask & (1u << i))) continue;
         if (!c.mtl_format) continue;
         if (c.fast_clear || c.compression) RegisterMeta(c.cmask_address);
+        MarkCmaskDrawn(c);
         RegisterDcc(c);
         const bool pending_write = c.num_samples == 1 && S.detile_pso != nil &&
                                    BackendHas(kGnmCapCompute | kGnmCapCopies) &&
@@ -13748,6 +13765,7 @@ void DrawEncode(DrawRec& r) {
                 continue;
             }
             if (c.fast_clear || c.compression) RegisterMeta(c.cmask_address);
+        MarkCmaskDrawn(c);
             RegisterDcc(c);
             const bool pending_write = c.num_samples == 1 && S.detile_pso != nil &&
                                        BackendHas(kGnmCapCompute | kGnmCapCopies) &&
@@ -15759,6 +15777,54 @@ void AsyncSnapWrite(const Shader* s, const std::vector<uint32_t>& flat) {
 }
 } // namespace
 
+// Before a dispatch: the CMASK of a fast-clear color target that draws rendered into since the
+// guest last wrote that CMASK is filled with 0xFF on the GPU when the dispatch reads it, as the
+// console's CB would have marked the drawn tiles (the whole slice is marked: tiles no draw touched
+// hold the clear color, so a reader that treats them as drawn sees the same pixels). A dispatch
+// that writes it (the per-frame CMASK clear) makes it the guest's again.
+// NHL 24 (Frostbite) builds the UI coverage mask its final composite uses from the UI target's
+// CMASK; left all zero, no UI was ever composited (menus invisible).
+static void MaterializeDrawnCmask(const Shader* cs, const std::vector<uint32_t>& flat) {
+    if (!cs) return;
+    for (uint32_t i = 0; i < cs->bufs.size() && !S.cmask_drawn.empty(); ++i) {
+        const gcn_buffer_binding& bb = cs->bufs[i];
+        if (bb.type != GCN_BUFFER_GUEST) continue;
+        uint32_t v[4];
+        gcn_buffer_desc bd{};
+        if (!gcn_shader_fetch_buffer_sharp(cs->sh, i, flat.data(), cs->code_addr, v)) continue;
+        gcn_decode_buffer(v, &bd);
+        if (!bd.base_address || !bd.size_bytes || bd.size_bytes >= 0x80000000u) continue;
+        const uint64_t lo = bd.base_address, hi = lo + bd.size_bytes;
+        for (auto it = S.cmask_drawn.begin(); it != S.cmask_drawn.end();) {
+            const uint64_t a = it->first, n = it->second;
+            if (!(lo < a + n && hi > a)) { ++it; continue; }
+            if (bb.is_written) { // the guest rewrites it (a clear): drawn state starts over
+                it = S.cmask_drawn.erase(it);
+                continue;
+            }
+            if (S.async.in_scope) { ++it; continue; } // not on asynchronous compute
+            id<MTLBuffer> mb = nil;
+            uint64_t off = 0;
+            if (GuestBuffer(a, n, GuestAccess::Write, &mb, &off)) {
+                static int logged;
+                if (logged < 8) {
+                    logged++;
+                    fprintf(stderr, "[gnm-cmask] shader 0x%llx reads drawn CMASK 0x%llx (%llu bytes): marked not cleared\n",
+                            (unsigned long long)cs->code_addr, (unsigned long long)a, (unsigned long long)n);
+                }
+                EndEncoders();
+                EnsureCmd();
+                S.be->BeginCopies();
+                S.be->FillBuffer(mb, off, n, 0xFF);
+                S.be->EndEncoder();
+                S.pending = true;
+                NoteGpuWrite(a, n);
+            }
+            it = S.cmask_drawn.erase(it);
+        }
+    }
+}
+
 void DispatchEncode(DispatchRec*& rp) {
     const AliasJob alias_job;
     DispatchRec& r = *rp;
@@ -15880,6 +15946,7 @@ void DispatchEncode(DispatchRec*& rp) {
 
         if (TryHleBufferCopy(r, async_route)) return;
         std::vector<uint32_t>& flat = r.flat;
+        if (!S.cmask_drawn.empty()) MaterializeDrawnCmask(cs, flat);
         // A compute fill of DCC memory: one written buffer there and one constant buffer with the value.
         if (!indirect_addr) {
             int n_guest = 0;

@@ -17,6 +17,9 @@ enum class Condition : u32 {
     Vccnz,
     Execz,
     Execnz,
+    // A case of a resolved jump table (S_SETPC_B64): the block's switch SGPR equals its switch value
+    // (Gcn::Block::switch_sgpr / switch_value). The translator emits the compare.
+    Switch,
 };
 
 constexpr std::string_view NameOf(Condition condition) {
@@ -37,6 +40,8 @@ constexpr std::string_view NameOf(Condition condition) {
         return "Execz";
     case Condition::Execnz:
         return "Execnz";
+    case Condition::Switch:
+        return "Switch";
     default:
         UNREACHABLE();
     }

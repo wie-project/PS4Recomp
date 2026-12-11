@@ -258,7 +258,9 @@ Id EmitImageQueryDimensions(EmitContext& ctx, IR::Inst* inst, u32 handle, Id lod
         const Id image = ctx.OpLoad(texture.image_type, texture.id);
         const Id zero = ctx.u32_zero_value;
         const auto mips{[&] { return has_mips ? ctx.OpImageQueryLevels(ctx.U32[1], image) : zero; }};
-        const bool uses_lod{texture.view_type != AmdGpu::ImageType::Color2DMsaa && !texture.is_storage};
+        const bool is_ms{texture.view_type == AmdGpu::ImageType::Color2DMsaa ||
+                         texture.view_type == AmdGpu::ImageType::Color2DMsaaArray};
+        const bool uses_lod{!is_ms && !texture.is_storage};
         const auto query{[&](Id type) {
             return uses_lod ? ctx.OpImageQuerySizeLod(type, image, lod)
                             : ctx.OpImageQuerySize(type, image);
@@ -277,6 +279,8 @@ Id EmitImageQueryDimensions(EmitContext& ctx, IR::Inst* inst, u32 handle, Id lod
         case AmdGpu::ImageType::Color2D:
         case AmdGpu::ImageType::Color2DMsaa:
             return ctx.OpCompositeConstruct(ctx.U32[4], query(ctx.U32[2]), zero, mips());
+        case AmdGpu::ImageType::Color2DMsaaArray: // PS4Recomp (FIX 38): no mips to query
+            return ctx.OpCompositeConstruct(ctx.U32[4], query(ctx.U32[3]), zero);
         case AmdGpu::ImageType::Color2DArray:
         case AmdGpu::ImageType::Cube:
         case AmdGpu::ImageType::Color3D:
@@ -322,7 +326,8 @@ Id EmitImageRead(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id lod
         Id texel;
         if (!texture.is_storage) {
             const Id image = ctx.OpLoad(texture.image_type, texture.id);
-            if (texture.view_type == AmdGpu::ImageType::Color2DMsaa) {
+            if (texture.view_type == AmdGpu::ImageType::Color2DMsaa ||
+                texture.view_type == AmdGpu::ImageType::Color2DMsaaArray) {
                 // GCN hardware wraps out-of-range MSAA sample indices
                 if (Sirit::ValidId(ms)) {
                     const Id sample_count = ctx.OpImageQuerySamples(ctx.U32[1], image);
