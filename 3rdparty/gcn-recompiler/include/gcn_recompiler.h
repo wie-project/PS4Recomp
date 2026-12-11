@@ -141,6 +141,17 @@ typedef struct gcn_profile {
                                                          I/J barycentric VGPRs from plain inputs that
                                                          gcn_shader_vertex_params_msl's vertex shader
                                                          writes (see GCN_VERTEX_PARAM_STRIDE) */
+    bool emulate_absent_lanes;                        /* false; true: a compute workgroup of fewer
+                                                         than 64 threads reads the lanes of its wave
+                                                         that it leaves out as the console does */
+    bool lower_lane_pointers;                         /* false; true: scalar loads at an address the
+                                                         shader computes from an SRT pointer (an
+                                                         array's element) read there; else they
+                                                         read user data dword 0 */
+    uint32_t open_table_entries;                      /* 0; n: where nothing tells which entries of a
+                                                         table of T#s a shader reads, its first n are
+                                                         bound (an index past them reads 0, as all
+                                                         of them do with 0) */
 } gcn_profile;
 
 /* supports_expanded_vertex_params: vertex k (0..2) of the primitive's per-vertex parameter at

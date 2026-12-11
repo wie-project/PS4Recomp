@@ -496,6 +496,71 @@ void TableRuns() {
           "overflowed run table resets slots to empty [1, 0]");
 }
 
+// A table of T#s whose index nothing bounds: the entries of the type most valid entries have, and the
+// first of them in place of the others, with an offset no read has.
+void OpenTable() {
+    Fixture f("open table");
+    f.Buffer(16, 0x400, 4096);
+    const auto sharp = [&](u32 k, u32 type, u32 base) {
+        f.Put<u32>(0x400 + (4 + 8 * k) * 4, base);
+        for (u32 i = 1; i < 8; ++i) f.Put<u32>(0x400 + (4 + 8 * k + i) * 4, i == 3 ? type << 28 | k : 0x100 * i);
+    };
+    sharp(0, 11, 0x1000); // a cube
+    sharp(1, 11, 0x2000); // another
+    sharp(2, 9, 0x3000);  // a 2D placeholder
+    sharp(3, 3, 0x4000);  // not a T#
+    sharp(4, 11, 0);      // dword 1 gives it no address either
+    f.Put<u32>(0x400 + (4 + 8 * 4 + 1) * 4, 0x10000000);
+    sharp(5, 11, 0x6000); // past the table: a T# again
+    const std::vector<u32> program{Op(SrtOp::CopyOpenTable), 16, 1024, 4, 8, 8, 6, 64, 200, Op(SrtOp::End)};
+    Check(Shader::RunSrtProgram(program, f.ud.data(), f.flat.data(), Fixture::ReadMemory, &f, Fixture::Observe, &f),
+          f.name, "walker succeeds");
+    for (u32 k = 0; k < 6; ++k) {
+        const bool own = k == 0 || k == 1 || k == 5;
+        Check(f.flat[64 + 8 * k] == (own ? 0x1000 * (k + 1) : 0x1000u), f.name, "the T#, or entry 0's");
+        Check(f.flat[64 + 8 * k + 3] == (11u << 28 | (own ? k : 0)), f.name, "its type is the table's");
+        Check(f.flat[200 + k] == (own ? 4 + 8 * k : ~0u), f.name, "the offset that selects it");
+    }
+    std::vector<Read> ranges;
+    Shader::ForEachSrtTableRead(program, f.flat.data(), [&](u64 a, u64 n) { ranges.push_back({a, n}); });
+    Check(ranges == std::vector<Read>{{0x410, 6 * 32}}, f.name, "the memory it reads");
+    // entry 0 empty and entry 1 a placeholder of another type: the cubes after them decide the type
+    Fixture e("open table, entry 0 empty");
+    e.Buffer(16, 0x400, 4096);
+    const auto put = [&](u32 k, u32 type, u32 base) {
+        for (u32 i = 0; i < 8; ++i) e.Put<u32>(0x400 + (4 + 8 * k + i) * 4, i == 0 ? base : i == 3 ? type << 28 | k : 0);
+    };
+    put(0, 0, 0);       // empty
+    put(1, 9, 0x2000);  // 2D placeholder
+    put(2, 11, 0x3000); // cube
+    put(3, 11, 0x4000); // cube
+    const std::vector<u32> empty0{Op(SrtOp::CopyOpenTable), 16, 1024, 4, 8, 8, 4, 64, 200, Op(SrtOp::End)};
+    Check(Shader::RunSrtProgram(empty0, e.ud.data(), e.flat.data(), Fixture::ReadMemory, &e, Fixture::Observe, &e),
+          e.name, "walker succeeds");
+    for (u32 k = 0; k < 4; ++k) {
+        const bool own = k >= 2;
+        Check(e.flat[64 + 8 * k] == (own ? 0x1000 * (k + 1) : 0x3000u), e.name, "the cube, or the first cube");
+        Check(e.flat[64 + 8 * k + 3] == (11u << 28 | (own ? k : 2)), e.name, "cube type");
+        Check(e.flat[200 + k] == (own ? 4 + 8 * k : ~0u), e.name, "the offset that selects it");
+    }
+    // past the buffer's size: not read, 0
+    Fixture g("open table, cut off");
+    g.Buffer(16, 0x400, 4096);
+    g.Put<u32>(0x40C, 11u << 28);
+    g.Put<u32>(0x400, 5);
+    const std::vector<u32> cut{Op(SrtOp::CopyOpenTable), 16, 32, 0, 8, 8, 2, 64, 200, Op(SrtOp::End)};
+    Check(Shader::RunSrtProgram(cut, g.ud.data(), g.flat.data(), Fixture::ReadMemory, &g, Fixture::Observe, &g),
+          g.name, "walker succeeds");
+    Check(g.flat[64] == 5 && g.flat[72] == 5 && g.flat[200] == 0 && g.flat[201] == ~0u, g.name, "entry 1 is entry 0");
+    Check(g.observed.size() == 8, g.name, "only entry 0 is read");
+    // no table at all
+    Fixture n("open table, no pointer");
+    n.Buffer(16, 0, 4096);
+    Check(Shader::RunSrtProgram(cut, n.ud.data(), n.flat.data(), Fixture::ReadMemory, &n, Fixture::Observe, &n),
+          n.name, "walker succeeds");
+    Check(n.flat[64] == 0 && n.flat[67] == 0 && n.flat[72] == 0 && n.observed.empty(), n.name, "null T#s");
+}
+
 } // namespace
 
 int main() {
@@ -515,6 +580,7 @@ int main() {
     FailedReads();
     DirectMemory();
     TableRuns();
+    OpenTable();
     Shader::g_srt_direct = saved_direct;
     std::puts("SRT interpreter read regression tests passed");
     return EXIT_SUCCESS;

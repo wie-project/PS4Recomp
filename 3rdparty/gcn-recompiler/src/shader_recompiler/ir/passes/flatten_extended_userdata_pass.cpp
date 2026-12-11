@@ -13,8 +13,10 @@
 // that pointer as its base.
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <unordered_map>
+#include <unordered_set>
 #include <boost/container/flat_map.hpp>
 #include <queue>
 #include <magic_enum/magic_enum.hpp>
@@ -25,6 +27,7 @@
 #include "shader_recompiler/ir/passes/ir_passes.h"
 #include "shader_recompiler/ir/passes/srt.h"
 #include "shader_recompiler/ir/program.h"
+#include "shader_recompiler/profile.h"
 #include "shader_recompiler/ir/reg.h"
 #include "shader_recompiler/ir/srt_gvn_table.h"
 #include "shader_recompiler/specialization.h"
@@ -417,22 +420,90 @@ void SimplifyReadConstAddressAdd(IR::Inst& inst) {
     }
 }
 
+// PS4Recomp: the dword after `lo` of the same memory (or user data): the high half of a pointer.
+static bool IsNextDword(const IR::Inst* lo, const IR::Inst* hi) {
+    if (!lo || !hi || lo->GetOpcode() != hi->GetOpcode()) {
+        return false;
+    }
+    if (lo->GetOpcode() == IR::Opcode::GetUserData) {
+        return u32(hi->Arg(0).ScalarReg()) == u32(lo->Arg(0).ScalarReg()) + 1;
+    }
+    return lo->Arg(0) == hi->Arg(0) && lo->Arg(1).IsImmediate() && hi->Arg(1).IsImmediate() &&
+           hi->Arg(1).U32() == lo->Arg(1).U32() + 1;
+}
+
+// The terms of a sum of 32-bit integers.
+static void SumTerms(const IR::Value& v, boost::container::small_vector<IR::Inst*, 8>& terms, u32 depth = 0) {
+    IR::Inst* const inst = v.TryInst();
+    if (!inst) {
+        return;
+    }
+    if (inst->GetOpcode() == IR::Opcode::IAdd32 && depth < 8) {
+        SumTerms(inst->Arg(0), terms, depth + 1);
+        SumTerms(inst->Arg(1), terms, depth + 1);
+        return;
+    }
+    terms.push_back(inst);
+}
+
+// PS4Recomp (Profile::lower_lane_pointers): an element of an array behind an SRT pointer, its index computed
+// in VGPRs:
+//   v_add_i32 v5, vcc, s0, v5 ; v_addc_u32 v6, vcc, v2, 0, vcc     pointer + offset, v2 = s1
+//   v_readfirstlane_b32 s4, v5 ; v_readfirstlane_b32 s5, v6
+//   s_load_dword s8, s[4:5], 0x0
+// -> the same read through the pointer itself at the offset (s4 - s0), which only the shader knows
+// (LowerDynamicReadConst). Without this it would read user data dword 0.
+static bool SimplifyReadConstLaneAddress(IR::Inst& inst) {
+    if (inst.GetOpcode() != IR::Opcode::ReadConst) {
+        return false;
+    }
+    const IR::Inst* const addr = inst.Arg(0).Inst();
+    IR::Inst* const lo = addr->Arg(0).TryInst();
+    IR::Inst* const hi = addr->Arg(1).TryInst();
+    if (!lo || !hi || lo->GetOpcode() != IR::Opcode::ReadFirstLane ||
+        hi->GetOpcode() != IR::Opcode::ReadFirstLane) {
+        return false;
+    }
+    boost::container::small_vector<IR::Inst*, 8> lo_terms, hi_terms;
+    SumTerms(lo->Arg(0), lo_terms);
+    SumTerms(hi->Arg(0), hi_terms);
+    for (IR::Inst* const l : lo_terms) {
+        for (IR::Inst* const h : hi_terms) {
+            if (!IsReadConstSource(IR::Value{l}) || !IsNextDword(l, h)) {
+                continue;
+            }
+            IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
+            const IR::U32 bytes = ir.ISub(IR::U32{IR::Value{lo}}, IR::U32{IR::Value{l}});
+            IR::U32 offset = ir.ShiftRightLogical(bytes, ir.Imm32(2u));
+            if (!inst.Arg(1).IsImmediate() || inst.Arg(1).U32() != 0) {
+                offset = ir.IAdd(offset, IR::U32{inst.Arg(1)});
+            }
+            inst.SetArg(0, ir.CompositeConstruct(IR::U32{IR::Value{l}}, IR::U32{IR::Value{h}}));
+            inst.SetArg(1, offset);
+            return true;
+        }
+    }
+    return false;
+}
+
 // Bytes readable through the buffer of a dynamic read, from the pointer it reads through.
 // The shader's offsets are unknown; tables indexed this way (light lists, per-tile arrays)
 // are far smaller.
 constexpr u32 DynamicReadBufferBytes = 1u << 20;
+// The same where every one of them is an array element (SimplifyReadConstLaneAddress): structures of constants.
+constexpr u32 LaneReadBufferBytes = 1u << 16;
 
 // A raw V# for a guest buffer whose base address is in flatbuf[ptr_slot..+1] (stride
 // 0, so num_records is a byte count). dword3: dst_sel XYZW, NUM_FORMAT_FLOAT,
 // DATA_FORMAT_32, type 0 (buffer).
-static BufferResource DynamicReadBuffer(u16 ptr_slot) {
+static BufferResource DynamicReadBuffer(u16 ptr_slot, u32 bytes) {
     BufferResource res{};
     res.sharp_fetch.summary = SharpFetch<AmdGpu::Buffer>::Summary::MultiLoad;
     res.sharp_fetch.offsets = {};
     res.sharp_fetch.immediates = {};
     res.sharp_fetch.offsets[0] = ptr_slot;
     res.sharp_fetch.offsets[1] = static_cast<SharpLocation>(ptr_slot + 1);
-    res.sharp_fetch.immediates[2] = DynamicReadBufferBytes;
+    res.sharp_fetch.immediates[2] = bytes;
     res.sharp_fetch.immediates[3] = 0x00027FACu;
     res.sharp_fetch.load_mask = 0b0011;
     res.used_types = IR::Type::U32;
@@ -442,7 +513,7 @@ static BufferResource DynamicReadBuffer(u16 ptr_slot) {
 
 // ReadConst(pointer, dword offset) whose offset only the shader knows -> ReadConstBuffer of
 // the guest buffer based at that pointer (same dword index).
-static void LowerDynamicReadConst(Info& info, IR::Inst& readconst, u16 ptr_slot,
+static void LowerDynamicReadConst(Info& info, IR::Inst& readconst, u16 ptr_slot, u32 bytes,
                                   std::unordered_map<u16, u32>& buffers) {
     auto it = buffers.find(ptr_slot);
     if (it == buffers.end()) {
@@ -450,7 +521,7 @@ static void LowerDynamicReadConst(Info& info, IR::Inst& readconst, u16 ptr_slot,
             LOG_ERROR(Render_Recompiler, "No buffer slot left for a dynamic SRT read");
             return;
         }
-        info.buffers.push_back(DynamicReadBuffer(ptr_slot));
+        info.buffers.push_back(DynamicReadBuffer(ptr_slot, bytes));
         it = buffers.emplace(ptr_slot, static_cast<u32>(info.buffers.size() - 1)).first;
     }
     // In place, so that the sharp references resource discovery took through this read stay
@@ -465,13 +536,14 @@ static void LowerDynamicReadConst(Info& info, IR::Inst& readconst, u16 ptr_slot,
 
 } // Anonymous namespace
 
-void FlattenExtendedUserdataPass(IR::Program& program) {
+void FlattenExtendedUserdataPass(IR::Program& program, const Profile& profile) {
     auto& post_order = program.post_order_blocks;
     PassInfo pass_info;
 
     // traverse at end and assign offsets to duplicate readconsts, using
     // vn_to_inst as the source
     boost::container::small_vector<IR::Inst*, 32> all_readconsts, visited;
+    std::unordered_set<const IR::Inst*> lane_reads; // SimplifyReadConstLaneAddress
     std::queue<IR::Inst*> queue;
 
     for (auto it = post_order.rbegin(); it != post_order.rend(); it++) {
@@ -492,6 +564,9 @@ void FlattenExtendedUserdataPass(IR::Program& program) {
             }
 
             SimplifyReadConstAddressAdd(inst);
+            if (profile.lower_lane_pointers && SimplifyReadConstLaneAddress(inst)) {
+                lane_reads.insert(&inst);
+            }
 
             all_readconsts.push_back(&inst);
 
@@ -549,6 +624,11 @@ void FlattenExtendedUserdataPass(IR::Program& program) {
         IR::Inst* base = inst->Arg(0).Inst();
         if (auto* inst = base->Arg(0).TryInst();
             inst && inst->GetOpcode() == IR::Opcode::ReadFirstLane) {
+            static std::atomic_bool warned{false}; // once per process, not per shader
+            if (!warned.exchange(true)) {
+                LOG_WARNING(Render_Recompiler, "a read through a pointer the shader computes reads user "
+                                               "data dword 0 (PS4_GNM_POINTER_READS=1 reads through it)");
+            }
             continue;
         }
         for (size_t k = 0; k < 2; ++k) {
@@ -578,13 +658,21 @@ void FlattenExtendedUserdataPass(IR::Program& program) {
 
     // Assign offsets to duplicate readconsts
     std::unordered_map<u16, u32> dynamic_buffers; // pointer slot -> buffer resource index
+    std::unordered_set<u16> wide_slots;           // pointers read at other offsets too
+    for (const auto& [read, slot] : pass_info.dynamic_reads) {
+        if (!lane_reads.contains(read)) {
+            wide_slots.insert(slot);
+        }
+    }
     for (IR::Inst* readconst : all_readconsts) {
         ASSERT(pass_info.vn_to_inst.contains(pass_info.gvn_table.GetValueNumber(readconst)));
         IR::Inst* original = pass_info.DeduplicateInstruction(readconst);
         const auto dyn = pass_info.dynamic_reads.find(original);
         if (dyn != pass_info.dynamic_reads.end() &&
             readconst->GetOpcode() == IR::Opcode::ReadConst) {
-            LowerDynamicReadConst(program.info, *readconst, dyn->second, dynamic_buffers);
+            LowerDynamicReadConst(program.info, *readconst, dyn->second,
+                                  wide_slots.contains(dyn->second) ? DynamicReadBufferBytes : LaneReadBufferBytes,
+                                  dynamic_buffers);
             continue;
         }
         SetFlatbufOffset(readconst, GetFlatbufOffset(original));
@@ -633,6 +721,17 @@ void WalkSrtProgram(std::span<const u32> program, const u32* flat, const TableFn
             const u64 base = base_of(vs), size = SrtBufferBytes(&flat[vs], a[1]);
             if (base != 0 && byte_off < size) {
                 fn(base + byte_off, std::min<u64>(u64(count) * 4, size - byte_off));
+            }
+            break;
+        }
+        case SrtOp::CopyOpenTable: {
+            const u32* a = &program[pc];
+            pc += 8;
+            const u32 vs = a[0], count = a[4], n = a[5];
+            const u64 base = base_of(vs), size = SrtBufferBytes(&flat[vs], a[1]);
+            const u64 off = u64(a[2]) * 4;
+            if (base != 0 && n != 0 && off < size) {
+                fn(base + off, std::min<u64>((u64(a[3]) * (n - 1) + count) * 4, size - off));
             }
             break;
         }
@@ -865,6 +964,48 @@ bool RunSrtProgram(std::span<const u32> program, const u32* user_data, u32* flat
             for (u32 i = 0; i < count; ++i) {
                 const u64 off = u64(byte_off) + 4ull * i;
                 flat_dst[dst + i] = (used && base != 0 && off + 4 <= size) ? read32(base + off) : 0u;
+            }
+            break;
+        }
+        case SrtOp::CopyOpenTable: {
+            const u32* a = &program[pc];
+            pc += 8;
+            const u32 first = a[2], stride = a[3], count = a[4], n = a[5], dst = a[6], cmp = a[7];
+            const u32* v = &flat_dst[a[0]];
+            const u64 base = u64(v[0]) | (u64(v[1] & 0xFFFu) << 32);
+            const u64 size = SrtBufferBytes(v, a[1]);
+            // An image T# (type 8 or above) with an address.
+            const auto valid = [](const u32* t) { return (t[3] >> 28) >= 8 && (t[0] != 0 || (t[1] & 0xFFu) != 0); };
+            u32 of_type[16] = {};
+            for (u32 k = 0; k < n; ++k) {
+                const u32 at = first + stride * k;
+                u32* const t = &flat_dst[dst + count * k];
+                for (u32 i = 0; i < count; ++i) {
+                    const u64 off = (u64(at) + i) * 4;
+                    t[i] = base != 0 && off + 4 <= size ? read32(base + off) : 0u;
+                }
+                flat_dst[cmp + k] = at;
+                if (valid(t)) ++of_type[t[3] >> 28];
+            }
+            // The table's type is the one most of its valid entries have (an empty slot or a placeholder
+            // of another type at entry 0 does not decide it); its first entry stands in for the others.
+            u32 type = 16;
+            for (u32 ty = 8; ty < 16; ++ty) {
+                if (of_type[ty] != 0 && (type == 16 || of_type[ty] > of_type[type])) type = ty;
+            }
+            u32 ref = 0;
+            for (u32 k = 0; type != 16 && k < n; ++k) {
+                const u32* t = &flat_dst[dst + count * k];
+                if (valid(t) && t[3] >> 28 == type) {
+                    ref = k;
+                    break;
+                }
+            }
+            for (u32 k = 0; k < n; ++k) {
+                u32* const t = &flat_dst[dst + count * k];
+                if (k == ref || (valid(t) && t[3] >> 28 == type)) continue;
+                std::copy_n(&flat_dst[dst + count * ref], count, t);
+                flat_dst[cmp + k] = ~0u;
             }
             break;
         }

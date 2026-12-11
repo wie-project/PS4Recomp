@@ -81,7 +81,9 @@ public:
     void TranslateInstruction(const GcnInst& inst);
 
     // Instruction categories
-    void EmitPrologue(IR::Block* first_block);
+    // absent_from: not 0: EXEC starts as the expression lane < absent_from, which is returned
+    // (AbsentLanesPass), instead of true
+    IR::Inst* EmitPrologue(IR::Block* first_block, u32 absent_from = 0);
     void EmitFetch(const GcnInst& inst);
     void EmitExport(const GcnInst& inst);
     void EmitFlowControl(const GcnInst& inst);

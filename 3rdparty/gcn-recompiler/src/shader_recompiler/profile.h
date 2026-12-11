@@ -60,6 +60,12 @@ struct Profile {
     // ignored on Apple7 GPUs and absent before macOS 26): sample instructions add the S# bias
     bool needs_sampler_lod_bias{};
     bool supports_shader_stencil_export{};
+    // PS4Recomp: AbsentLanesPass (a compute wave has 64 lanes, also those past a small workgroup)
+    bool emulate_absent_lanes{};
+    // PS4Recomp: SimplifyReadConstLaneAddress (scalar loads at an address computed in VGPRs)
+    bool lower_lane_pointers{};
+    // PS4Recomp: entries of a T# table bound where nothing bounds its index (LowerDynamicImageTable; 0: none)
+    u8 open_table_entries{};
     bool wave64_force_fallback{}; // PS4Recomp: testing only (GCN_COMPILE_WAVE64_FALLBACK)
 
     template <typename Stage>
