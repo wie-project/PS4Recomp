@@ -432,6 +432,25 @@ static uint64_t sd_dir_used_blocks(const char *dir_path) {
     return (g_sd_du_total + SD_BLOCK_SIZE - 1) / SD_BLOCK_SIZE;
 }
 
+// The size a save was created with, in blocks, from its param.sfo. A save without one counts as the smallest size.
+// Games add these up against the title's limit, so a default of 1 GiB for each save reads as "no space left".
+static uint64_t sd_saved_blocks(const char *dir_path) {
+    char sfo_path[1200];
+    snprintf(sfo_path, sizeof(sfo_path), "%s/%s", dir_path, SD_PARAM_SFO);
+    uint64_t blocks = 0;
+    Ps4SfoContext sfo = {0};
+    if (ps4_sfo_load_file(&sfo, sfo_path)) {
+        char raw[9] = {0}; // 8 bytes, little endian; get_string copies them as they are
+        if (ps4_sfo_get_string(&sfo, "SAVEDATA_BLOCKS", raw, sizeof(raw))) {
+            for (int i = 0; i < 8; i++) blocks |= (uint64_t)(uint8_t)raw[i] << (8 * i);
+        }
+        ps4_sfo_free(&sfo);
+    }
+    if (blocks < SD_BLOCKS_MIN || blocks > SD_BLOCKS_MAX) blocks = SD_BLOCKS_MIN;
+    uint64_t used = sd_dir_used_blocks(dir_path);
+    return blocks > used ? blocks : used;
+}
+
 static int64_t g_sd_du_newest;
 static int sd_du_mtime_cb(const char *path, const struct stat *st, int flag, struct FTW *ftw) {
     (void)path; (void)ftw;
@@ -597,7 +616,8 @@ static int32_t sd_mount_internal(GuestContext *ctx, int32_t userId, const char *
     memset(slot, 0, sizeof(*slot));
     slot->active = true;
     slot->user_id = userId;
-    slot->blocks = (blocks >= SD_BLOCKS_MIN && blocks <= SD_BLOCKS_MAX) ? blocks : SD_DEFAULT_BLOCKS;
+    slot->blocks = exists ? sd_saved_blocks(host_path)
+                          : (blocks >= SD_BLOCKS_MIN && blocks <= SD_BLOCKS_MAX) ? blocks : SD_DEFAULT_BLOCKS;
     slot->read_only = is_ro;
     snprintf(slot->dir_name, sizeof(slot->dir_name), "%s", dir_name);
     snprintf(slot->mount_point, sizeof(slot->mount_point), "/savedata%d", slot_idx);
@@ -923,6 +943,7 @@ typedef struct SdSearchEntry {
     char name[SD_DIRNAME_SIZE];
     SdParam param;
     uint64_t used_blocks;
+    uint64_t blocks;
 } SdSearchEntry;
 
 static uint32_t g_sd_sort_key;
@@ -1004,6 +1025,7 @@ int32_t sceSaveDataDirNameSearch(GuestContext *ctx, const SdDirNameSearchCond *c
                 e->param.mtime = (int64_t)st.st_mtime;
             }
             e->used_blocks = sd_dir_used_blocks(path);
+            e->blocks = sd_saved_blocks(path);
         }
         closedir(d);
     }
@@ -1029,9 +1051,8 @@ int32_t sceSaveDataDirNameSearch(GuestContext *ctx, const SdDirNameSearchCond *c
             if (params) params[i] = entries[i].param;
             if (infos) {
                 memset(&infos[i], 0, sizeof(infos[i]));
-                infos[i].blocks = SD_DEFAULT_BLOCKS;
-                infos[i].freeBlocks = entries[i].used_blocks < SD_DEFAULT_BLOCKS
-                                          ? SD_DEFAULT_BLOCKS - entries[i].used_blocks : 0;
+                infos[i].blocks = entries[i].blocks;
+                infos[i].freeBlocks = entries[i].blocks - entries[i].used_blocks;
             }
         }
     }
