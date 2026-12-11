@@ -1115,6 +1115,10 @@ void CommitAsync();
 void JoinMainAfterAsync();
 // The compute ring the CP thread processes (SetCpComputeRing); -1: the graphics ring.
 thread_local int g_cp_ring = -1;
+// NHL24 fix 42: async-read snapshots (see AsyncSnapWrite). Encoder thread: the dispatch being bound
+// came from a compute ring.
+thread_local bool g_bind_async = false;
+id<MTLTexture> AsyncSnapRead(const ImageDesc& img);
 constexpr uint64_t kGfxConsumedPresents = 120;
 // A compute ring whose results the graphics ring waited for lately runs on Main (JoinQueues).
 bool RingGfxConsumed(int ring) { return ring >= 0 && ring < 64 && S.async.ring_main_until[ring] > S.present_idx; }
@@ -6065,6 +6069,8 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
                     RLog("storage-tex", "storage image unsupported (fmt %u/%u %ux%u type %u)",
                          img.raw_dfmt, img.raw_nfmt, img.width, img.height, (uint32_t)img.type);
                 }
+            } else if (id<MTLTexture> as = b.stage == Stage::Compute && g_bind_async ? AsyncSnapRead(img) : nil) {
+                tex = as; // fix 42: the surface as it was before graphics overwrote it
             } else if (id<MTLTexture> dt = StencilPlaneDepth(img)) {
                 // the stencil plane of a depth target, read as an 8-bit integer image
                 tex = [dt newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8];
@@ -15650,6 +15656,127 @@ static bool TryHleBufferCopy(const DispatchRec& r, bool async_route) {
     return true;
 }
 
+// NHL24 fix 42: async-read snapshots (PS4_GNM_NO_ASYNC_SNAPSHOT=1 turns them off). On the console
+// an async compute job (NHL 24's SSAO and its temporal filter, Pro mode off) runs in the middle of
+// the frame, after the G-buffer and before graphics reuses that memory (the HDR scene is written
+// over the normals as a storage image). Here a graphics submission is encoded whole at submit, so
+// the job runs after the whole frame and reads what graphics wrote last: dark ice before faceoffs,
+// speckle trailing behind players. Surfaces a compute-ring dispatch samples are learned; when a
+// graphics dispatch is about to write one of them as a storage image, its contents are copied
+// first, and the compute ring reads that copy (one frame late; what it would have read).
+// Encoder thread only.
+namespace { // the anonymous namespace AsyncSnapRead is declared in
+namespace asnap {
+const bool g_on = !getenv("PS4_GNM_NO_ASYNC_SNAPSHOT");
+struct Entry {
+    uint64_t addr = 0;
+    uint32_t w = 0, h = 0;
+    ImageDesc read;          // how the compute ring reads it
+    id<MTLTexture> copy = nil;
+    uint64_t taken = 0;      // present index of the copy
+    uint64_t last_read = 0;  // present index of the compute ring's last read
+    bool valid = false, armed = false, used_logged = false;
+};
+std::vector<Entry> g_entries;
+Entry* Find(uint64_t addr) {
+    for (Entry& e : g_entries)
+        if (e.addr == addr) return &e;
+    return nullptr;
+}
+bool Eligible(const ImageDesc& img) {
+    return !img.pixel.compressed && img.mtl_texture_type == MTLTextureType2D && img.num_levels <= 1 &&
+           !img.base_level && img.num_samples <= 1 && img.width >= 256 && img.height >= 128 && img.num_layers <= 1;
+}
+} // namespace asnap
+
+id<MTLTexture> AsyncSnapRead(const ImageDesc& img) {
+    using namespace asnap;
+    if (!g_on || !Eligible(img)) return nil;
+    Entry* e = Find(img.address);
+    if (!e) {
+        // surfaces the compute ring stopped reading (another screen) make room
+        for (size_t k = 0; k < g_entries.size();)
+            if (g_entries[k].last_read + 60 < S.present_idx) {
+                if (g_entries[k].copy) OwnTextureDropped(g_entries[k].copy);
+                g_entries.erase(g_entries.begin() + k);
+            } else {
+                ++k;
+            }
+        if (g_entries.size() >= 16) return nil;
+        g_entries.push_back(Entry{img.address, img.width, img.height, img});
+        static int n = 0;
+        if (n++ < 200)
+            fprintf(stderr, "[gnm-asnap] compute ring reads %ux%u surface 0x%llx (fmt %u/%u): copied before graphics "
+                            "overwrites it (fix 42)\n",
+                    img.width, img.height, (unsigned long long)img.address, img.raw_dfmt, img.raw_nfmt);
+        e = &g_entries.back();
+    }
+    if (e->w != img.width || e->h != img.height) return nil;
+    e->read = img;
+    e->armed = true;
+    e->last_read = S.present_idx;
+    if (!e->valid || !e->copy || e->taken + 3 < S.present_idx) return nil;
+    if (!e->used_logged) {
+        e->used_logged = true;
+        fprintf(stderr, "[gnm-asnap] 0x%llx: the compute ring reads the copy (fix 42)\n", (unsigned long long)e->addr);
+    }
+    return e->copy;
+}
+
+// A graphics-queue dispatch about to run: copy the learned surfaces its storage images overwrite.
+void AsyncSnapWrite(const Shader* s, const std::vector<uint32_t>& flat) {
+    using namespace asnap;
+    if (!g_on || g_entries.empty() || !s || !S.be || !BackendHas(kGnmCapCopies, "async snapshot")) return;
+    bool open = false;
+    for (uint32_t i = 0; i < s->imgs.size(); ++i) {
+        if (!s->imgs[i].is_storage) continue;
+        ImageDesc scratch;
+        const ImageDesc* staged = StageImage(s, flat, i, &scratch);
+        if (!staged || !staged->valid) continue;
+        const ImageDesc& img = *staged;
+        Entry* e = Find(img.address);
+        if (!e || !e->armed) continue;
+        e->armed = false;
+        id<MTLTexture> src = SampledTexture(e->read);
+        if (!src || src.textureType != MTLTextureType2D || src.sampleCount > 1 || src.arrayLength > 1 ||
+            src.mipmapLevelCount != 1) {
+            e->valid = false;
+            continue;
+        }
+        if (!e->copy || e->copy.pixelFormat != src.pixelFormat || e->copy.width != src.width ||
+            e->copy.height != src.height) {
+            MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat
+                                                                                         width:src.width
+                                                                                        height:src.height
+                                                                                     mipmapped:NO];
+            td.usage = MTLTextureUsageShaderRead;
+            td.storageMode = MTLStorageModePrivate;
+            if (e->copy) OwnTextureDropped(e->copy);
+            e->copy = [S.dev newTextureWithDescriptor:td];
+            if (!e->copy) {
+                e->valid = false;
+                continue;
+            }
+            OwnTextureMade(e->copy);
+        }
+        if (!open) {
+            EndEncoders();
+            EnsureCmd();
+            S.be->BeginCopies();
+            open = true;
+        }
+        S.be->CopyTexture(src, e->copy);
+        e->valid = true;
+        e->taken = S.present_idx;
+    }
+    if (open) {
+        S.be->EndEncoder();
+        S.pending = true;
+        LogWork("async snapshot");
+    }
+}
+} // namespace
+
 // Before a dispatch: the CMASK of a fast-clear color target that draws rendered into since the
 // guest last wrote that CMASK is filled with 0xFF on the GPU when the dispatch reads it, as the
 // console's CB would have marked the drawn tiles (the whole slice is marked: tiles no draw touched
@@ -15701,6 +15828,10 @@ static void MaterializeDrawnCmask(const Shader* cs, const std::vector<uint32_t>&
 void DispatchEncode(DispatchRec*& rp) {
     const AliasJob alias_job;
     DispatchRec& r = *rp;
+    struct AsyncBindScope { // fix 42
+        explicit AsyncBindScope(bool a) { g_bind_async = a; }
+        ~AsyncBindScope() { g_bind_async = false; }
+    } async_bind_scope(r.queue_kind == kQueueCompute);
     const TableReadEncoded table_read(r.table_snap);
     CommitAtJobStart();
     if (S.hung) return;
@@ -15938,6 +16069,7 @@ void DispatchEncode(DispatchRec*& rp) {
 
         FlushPendingTess();
         FlushDeferredHleCopies();
+        if (r.queue_kind != kQueueCompute) AsyncSnapWrite(cs, flat); // fix 42
         ResolveTextureHazards(cs, flat);
         PrepareDepthCompanions(cs, flat);
         const MTLSize tg = MTLSizeMake(wx, wy, wz);
