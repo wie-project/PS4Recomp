@@ -283,7 +283,10 @@ void recomp_init_main_thread(GuestContext *ctx) {
   atomic_store_explicit(&g_main_thread_obj.start_ready, 1, memory_order_relaxed);
   strncpy(g_main_thread_obj.name, "main", sizeof(g_main_thread_obj.name) - 1);
   if (ctx->fs_base && ctx->mem_base) {
-    *(uint64_t *)(ctx->mem_base + ctx->fs_base + 0x10ULL) = (uint64_t)&g_main_thread_obj;
+    // The guest pthread_t is the thread's TCB (guest memory whose first word is its self
+    // pointer, never 0), not the host object: games read through it, e.g. Frostbite takes the
+    // first word as the thread id and treats 0 as a failed create. find_thread_locked accepts it.
+    *(uint64_t *)(ctx->mem_base + ctx->fs_base + 0x10ULL) = ctx->fs_base;
   }
   g_current_thread = &g_main_thread_obj;
   register_thread(&g_main_thread_obj);
@@ -320,7 +323,7 @@ RecompThread *recomp_init_system_thread(GuestContext *ctx, const char *name) {
   }
 
   if (ctx->fs_base && ctx->mem_base) {
-    *(uint64_t *)(ctx->mem_base + ctx->fs_base + 0x10ULL) = (uint64_t)t;
+    *(uint64_t *)(ctx->mem_base + ctx->fs_base + 0x10ULL) = ctx->fs_base;
   }
   g_current_ctx = ctx;
   g_current_thread = t;
@@ -875,13 +878,13 @@ static int do_create_thread(GuestContext *ctx, uint64_t thread_ptr_addr, const P
   t->ctx = child_ctx;
 
   if (child_ctx->fs_base && child_ctx->mem_base) {
-    *(uint64_t *)(child_ctx->mem_base + child_ctx->fs_base + 0x10ULL) = (uint64_t)t;
+    *(uint64_t *)(child_ctx->mem_base + child_ctx->fs_base + 0x10ULL) = child_ctx->fs_base;
   }
 
   register_thread(t);
 
   if (thread_ptr_addr) {
-    *(uint64_t *)(ctx->mem_base + thread_ptr_addr) = (uint64_t)t;
+    *(uint64_t *)(ctx->mem_base + thread_ptr_addr) = child_ctx->fs_base ? child_ctx->fs_base : (uint64_t)t;
   }
 
   int ret = pthread_create(&t->host_thread, NULL, recomp_host_thread_runner, t);

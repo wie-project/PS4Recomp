@@ -606,6 +606,16 @@ void shim_getargv(GuestContext *ctx) {
     SHIM_RETURN();
 }
 
+// int getargc(void): the argc that getargv's array holds, stored as an int32 just before it.
+void shim_getargc(GuestContext *ctx) {
+    if (ctx && ctx->args_addr && ctx->mem_base) {
+        ctx->rax = (uint64_t)(int64_t)*(int32_t *)(ctx->mem_base + ctx->args_addr);
+    } else {
+        ctx->rax = 0;
+    }
+    SHIM_RETURN();
+}
+
 void shim___progname(GuestContext *ctx) {
     if (ctx && ctx->args_addr && ctx->mem_base) {
         uint64_t argv0 = *(uint64_t *)(ctx->mem_base + ctx->args_addr + 8ULL);

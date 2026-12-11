@@ -911,8 +911,9 @@ func (d *Disassembler) disasmBranchFollowing(entryAddr uint64) (*Function, []uin
 	maxFnInsts := 32768
 	if d.elf != nil && d.elf.InUnwindScope(entryAddr) {
 		// Functions backed by unwind metadata have an explicit upper bound (fnEnd).
-		// Allow larger instruction limits for monolithic engine dispatchers.
-		maxFnInsts = 131072
+		// Allow larger instruction limits for monolithic engine dispatchers
+		// (NHL 24's fn_28c8700 spans about 1 MB of code).
+		maxFnInsts = 1 << 20
 	}
 	fnEnd := d.functionEnd(entryAddr, 0)
 	inside := func(addr uint64) bool {

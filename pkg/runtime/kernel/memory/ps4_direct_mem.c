@@ -433,6 +433,15 @@ int sceKernelMapDirectMemory(GuestContext *ctx, void **addrInOut, size_t length,
         vaddr = recomp_vm_alloc_named_aligned(ctx, aligned_len, alignment, prot, flags, "direct_mem");
     }
 
+    if (vaddr == (uint64_t)-1 && *addrInOut != NULL && (flags & 0x10) && !(flags & 0x80)) {
+        // MAP_FIXED without MAP_NO_OVERWRITE replaces what is mapped there, as on the console.
+        // recomp_vm_free takes g_direct_mutex (ps4_direct_mem_on_unmap), so drop it, free the
+        // range and map again once; MAP_NO_OVERWRITE on the retry keeps it from looping.
+        pthread_mutex_unlock(&g_direct_mutex);
+        if (recomp_vm_free(ctx, (uint64_t)*addrInOut, aligned_len) != 0) return 0x8002000c;
+        return sceKernelMapDirectMemory(ctx, addrInOut, length, prot, flags | 0x80, physAddr, alignment);
+    }
+
     if (vaddr == (uint64_t)-1) {
         fprintf(stderr, "[ps4-mem] ERROR: sceKernelMapDirectMemory failed to allocate VM extent! len=%zu align=%zu\n", aligned_len, alignment);
         pthread_mutex_unlock(&g_direct_mutex);
@@ -574,6 +583,11 @@ int sceKernelMapNamedFlexibleMemory(GuestContext *ctx, void **addrInOut, size_t 
     if (*addrInOut != NULL) {
         uint64_t req_vaddr = (uint64_t)*addrInOut;
         vaddr = recomp_vm_alloc_fixed(ctx, req_vaddr, aligned_len, prot, flags, tag);
+        if (vaddr == (uint64_t)-1 && (flags & 0x10) && !(flags & 0x80) &&
+            recomp_vm_free(ctx, req_vaddr, aligned_len) == 0) {
+            // MAP_FIXED without MAP_NO_OVERWRITE replaces what is mapped there, as on the console.
+            vaddr = recomp_vm_alloc_fixed(ctx, req_vaddr, aligned_len, prot, flags, tag);
+        }
     }
 
     if (vaddr == (uint64_t)-1 && !(flags & 0x10)) {
@@ -609,6 +623,12 @@ int sceKernelReserveVirtualRange(GuestContext *ctx, void **addrInOut, size_t len
     if (*addrInOut != NULL) {
         uint64_t req_vaddr = (uint64_t)*addrInOut;
         vaddr = recomp_vm_alloc_fixed(ctx, req_vaddr, aligned_len, PROT_NONE, flags, "reserved");
+        // MAP_FIXED (0x10) without MAP_NO_OVERWRITE (0x80) replaces whatever is mapped there, as
+        // mmap does on the console: a game may reserve a range again over its own mappings.
+        if (vaddr == (uint64_t)-1 && (flags & 0x10) && !(flags & 0x80) &&
+            recomp_vm_free(ctx, req_vaddr, aligned_len) == 0) {
+            vaddr = recomp_vm_alloc_fixed(ctx, req_vaddr, aligned_len, PROT_NONE, flags, "reserved");
+        }
     }
 
     if (vaddr == (uint64_t)-1 && !(flags & 0x10)) {
@@ -1013,6 +1033,36 @@ void shim_sceKernelMapDirectMemory(GuestContext *ctx) {
     int rc = sceKernelMapDirectMemory(ctx, &mappedAddr, length, prot, flags, physAddr, alignment);
     if (rc == 0 && addrInOutGuest != 0) {
         *(uint64_t *)(ctx->mem_base + addrInOutGuest) = (uint64_t)mappedAddr;
+    }
+    ctx->rax = (uint64_t)(int64_t)rc;
+    SHIM_RETURN();
+}
+
+// int sceKernelMapDirectMemory2(void **addr, size_t len, int type, int prot, int flags,
+//                               off_t directMemoryStart, size_t alignment)
+//
+// Same as sceKernelMapDirectMemory with a memory type before prot, so prot, flags and the
+// physical address move one register down and the alignment is the first stack argument.
+// The type is applied with sceKernelMtypeprotect once the range is mapped.
+void shim_sceKernelMapDirectMemory2(GuestContext *ctx) {
+    uint64_t addrInOutGuest = ctx->rdi;
+    size_t length = (size_t)ctx->rsi;
+    int type = (int)ctx->rdx;
+    int prot = (int)ctx->rcx;
+    int flags = (int)ctx->r8;
+    off_t physAddr = (off_t)ctx->r9;
+    size_t alignment = (size_t)*(uint64_t *)(ctx->mem_base + ctx->rsp + 8);
+
+    void *mappedAddr = NULL;
+    if (addrInOutGuest != 0) {
+        mappedAddr = (void *)*(uint64_t *)(ctx->mem_base + addrInOutGuest);
+    }
+    int rc = sceKernelMapDirectMemory(ctx, &mappedAddr, length, prot, flags, physAddr, alignment);
+    if (rc == 0) {
+        sceKernelMtypeprotect(ctx, (const void *)mappedAddr, length, type, prot);
+        if (addrInOutGuest != 0) {
+            *(uint64_t *)(ctx->mem_base + addrInOutGuest) = (uint64_t)mappedAddr;
+        }
     }
     ctx->rax = (uint64_t)(int64_t)rc;
     SHIM_RETURN();
@@ -1445,7 +1495,14 @@ static int batch_fixed_result(GuestContext *ctx, int result, uint64_t requested,
 }
 
 int sceKernelBatchMap(GuestContext *ctx, OrbisKernelBatchMapEntry *entries, int numEntries, int *numEntriesOut) {
-    const int kFlagsMapFixed = 0x10;
+    return sceKernelBatchMap2(ctx, entries, numEntries, numEntriesOut, 0x10 /* MAP_FIXED */);
+}
+
+// int sceKernelBatchMap2(SceKernelBatchMapEntry *entries, int numEntries, int *numEntriesOut, int flags)
+//
+// sceKernelBatchMap with the map flags given by the caller (as in shadPS4) instead of MAP_FIXED.
+int sceKernelBatchMap2(GuestContext *ctx, OrbisKernelBatchMapEntry *entries, int numEntries, int *numEntriesOut,
+                       int flags) {
     int result = 0;
     int processed = 0;
     for (int i = 0; i < numEntries; i++) {
@@ -1458,7 +1515,7 @@ int sceKernelBatchMap(GuestContext *ctx, OrbisKernelBatchMapEntry *entries, int 
         void *mapped = (void *)e->start;
         switch (e->operation) {
         case ORBIS_KERNEL_BATCH_MAP_DIRECT:
-            result = sceKernelMapDirectMemory(ctx, &mapped, (size_t)e->length, prot, kFlagsMapFixed,
+            result = sceKernelMapDirectMemory(ctx, &mapped, (size_t)e->length, prot, flags,
                                               (off_t)e->offset, 0);
             result = batch_fixed_result(ctx, result, e->start, mapped, e->length);
             if (result == 0) e->start = (uint64_t)mapped;
@@ -1470,7 +1527,7 @@ int sceKernelBatchMap(GuestContext *ctx, OrbisKernelBatchMapEntry *entries, int 
             result = sceKernelMprotect(ctx, (const void *)e->start, (size_t)e->length, prot);
             break;
         case ORBIS_KERNEL_BATCH_MAP_FLEXIBLE:
-            result = sceKernelMapNamedFlexibleMemory(ctx, &mapped, (size_t)e->length, prot, kFlagsMapFixed, "anon");
+            result = sceKernelMapNamedFlexibleMemory(ctx, &mapped, (size_t)e->length, prot, flags, "anon");
             result = batch_fixed_result(ctx, result, e->start, mapped, e->length);
             if (result == 0) e->start = (uint64_t)mapped;
             break;
@@ -1490,6 +1547,15 @@ void shim_sceKernelBatchMap(GuestContext *ctx) {
         ctx->rdi ? (OrbisKernelBatchMapEntry *)(ctx->mem_base + ctx->rdi) : NULL;
     int *out = ctx->rdx ? (int *)(ctx->mem_base + ctx->rdx) : NULL;
     int rc = sceKernelBatchMap(ctx, entries, (int)ctx->rsi, out);
+    ctx->rax = (uint64_t)(int64_t)rc;
+    SHIM_RETURN();
+}
+
+void shim_sceKernelBatchMap2(GuestContext *ctx) {
+    OrbisKernelBatchMapEntry *entries =
+        ctx->rdi ? (OrbisKernelBatchMapEntry *)(ctx->mem_base + ctx->rdi) : NULL;
+    int *out = ctx->rdx ? (int *)(ctx->mem_base + ctx->rdx) : NULL;
+    int rc = sceKernelBatchMap2(ctx, entries, (int)ctx->rsi, out, (int)ctx->rcx);
     ctx->rax = (uint64_t)(int64_t)rc;
     SHIM_RETURN();
 }
