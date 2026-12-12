@@ -92,6 +92,7 @@
 #include "ps4_gnm_pipeline_archive.h"
 #include "ps4_gnm_pipeline_state.h"
 #include "ps4_gnm_prepare.h"
+#include "ps4_gnm_prepare_threads.h"
 #include "ps4_gnm_guest_record.h"
 #include "ps4_gnm_compile_options.h"
 #include "ps4_gnm_library_store.h"
@@ -3727,13 +3728,87 @@ bool PrepareOff() {
     return (e && strcmp(e, "1") == 0) || !ps4gnm_lib_store::Enabled();
 }
 
-// The fast cores but two.
+// ---- Threads of the work before play (ps4_gnm_prepare_threads.h): no fixed number, per machine ----
+std::atomic<unsigned> g_learned_threads{0}; // the best count a phase of this process found
+
+std::string PrepareThreadsKey(const char* phase) {
+    char model[64] = "unknown";
+    size_t n = sizeof(model);
+    sysctlbyname("hw.model", model, &n, nullptr, 0);
+    const unsigned cpus = (unsigned)[[NSProcessInfo processInfo] activeProcessorCount];
+    const unsigned metal = S.dev ? (unsigned)[S.dev maximumConcurrentCompilationTaskCount] : 0;
+    const unsigned os = (unsigned)[[NSProcessInfo processInfo] operatingSystemVersion].majorVersion;
+    return ps4gnm_threads::Key(model, cpus, metal, os, phase);
+}
+
+std::string PrepareThreadsFile() {
+    std::string d = ps4gnm_shader_cache::TitleDir(); // <cache root>/<title>: the memory is the machine's, one level up
+    const size_t slash = d.rfind('/');
+    if (d.empty() || slash == std::string::npos || slash == 0) return std::string();
+    return d.substr(0, slash) + "/prepare-threads.txt";
+}
+
+// What a phase starts with: PS4_GNM_PREPARE_THREADS, else what an earlier start learned on this machine, else
+// max(0.8 x CPUs, Metal's compile-task limit). fixed: the override (nothing is adapted or remembered).
+unsigned PrepareStartThreads(const char* phase, bool* fixed, bool* remembered) {
+    const unsigned cpus = std::max(1u, (unsigned)[[NSProcessInfo processInfo] activeProcessorCount]);
+    *fixed = *remembered = false;
+    if (unsigned o = ps4gnm_threads::ParseOverride(getenv("PS4_GNM_PREPARE_THREADS"))) {
+        *fixed = true;
+        return std::min(o, 1024u);
+    }
+    const std::string file = PrepareThreadsFile();
+    if (!file.empty())
+        if (unsigned m = ps4gnm_threads::Find(ps4gnm_threads::Load(file), PrepareThreadsKey(phase))) {
+            *remembered = true;
+            return std::min(std::max(m, 2u), cpus);
+        }
+    return ps4gnm_threads::StartCount(cpus, S.dev ? (unsigned)[S.dev maximumConcurrentCompilationTaskCount] : 0);
+}
+
 unsigned PrepareJobs() {
-    int fast = 0;
-    size_t n = sizeof(fast);
-    if (sysctlbyname("hw.perflevel0.physicalcpu", &fast, &n, nullptr, 0) != 0 || fast <= 0)
-        fast = (int)[[NSProcessInfo processInfo] activeProcessorCount];
-    return (unsigned)std::max(2, fast - 2);
+    bool f, r;
+    return PrepareStartThreads("translate", &f, &r);
+}
+
+// One phase of the work before play with its own thread controller: logs the start, learned and final
+// counts, and remembers the best one (when it adapted for at least two windows).
+struct TunedPhase {
+    const char* phase;
+    bool fixed, remembered;
+    std::unique_ptr<ps4gnm_threads::Controller> ctl;
+    explicit TunedPhase(const char* ph) : phase(ph) {
+        const unsigned cpus = std::max(1u, (unsigned)[[NSProcessInfo processInfo] activeProcessorCount]);
+        const unsigned start = PrepareStartThreads(phase, &fixed, &remembered);
+        ctl = std::make_unique<ps4gnm_threads::Controller>(start, fixed ? start : 2u, fixed ? start : cpus, !fixed, 6.0);
+        fprintf(stderr, "[gnm-prepare] %s: %u threads to start (%s; %u CPUs, Metal limit %u)\n", phase, start,
+                fixed ? "PS4_GNM_PREPARE_THREADS" : remembered ? "remembered for this machine" : "0.8 x CPUs or Metal limit",
+                cpus, S.dev ? (unsigned)[S.dev maximumConcurrentCompilationTaskCount] : 0);
+    }
+    ~TunedPhase() {
+        if (fixed) return;
+        const unsigned learned = ctl->Learned();
+        fprintf(stderr, "[gnm-prepare] %s: started with %u threads, learned %u (%u windows%s), ended with %u\n", phase, ctl->Start(),
+                learned, ctl->Windows(), ctl->Settled() ? ", settled" : "", ctl->Active());
+        if (ctl->Windows() >= 2) {
+            g_learned_threads = learned;
+            const std::string file = PrepareThreadsFile();
+            if (!file.empty() && !ps4gnm_threads::Save(file, PrepareThreadsKey(phase), learned))
+                fprintf(stderr, "[gnm-prepare] could not remember the thread count in %s\n", file.c_str());
+        }
+    }
+};
+
+// The background warm-up (playing meanwhile) uses half of what the work before play learned: the game's
+// own threads keep the other half. PS4_GNM_WARM_THREADS=n fixes it.
+NSUInteger WarmThreads() {
+    if (unsigned o = ps4gnm_threads::ParseOverride(getenv("PS4_GNM_WARM_THREADS"))) return o;
+    unsigned learned = g_learned_threads;
+    if (!learned) {
+        bool f, r;
+        learned = PrepareStartThreads("shaders", &f, &r);
+    }
+    return std::max(1u, learned / 2);
 }
 
 // Names this build's translator and what the renderer does to its output: the executable's UUID (a hash of
@@ -3917,8 +3992,12 @@ void PrepareGuestTexts() {
     fprintf(stderr, "[gnm-guest] %zu recorded shaders translated by this build (%zu failed) in %.1f s\n", translated.load(),
             failed.load(), CFAbsoluteTimeGetCurrent() - t0);
     if (!pack.empty())
-        PreparePhase("recorded shaders",
-                     [&](auto tick) { return ps4gnm_prepare::Run(S.dev, pack, PrepareJobs(), 0, tick, true); });
+    {
+        TunedPhase tp("shaders");
+        PreparePhase("recorded shaders", [&](auto tick) {
+            return ps4gnm_prepare::Run(S.dev, pack, 0, 0, tick, true, tp.ctl.get());
+        });
+    }
     for (const auto& list : texts)
         for (const auto& [id, k] : list)
             if (!ps4gnm_lib_store::Has(k)) g_guest.SetFailed(id, true); // Metal refused it
@@ -3957,11 +4036,16 @@ std::vector<std::string> GuestPipelineStates(std::vector<ps4gnm_guest::Id>* ids)
 void PrepareTexts(const std::string& title_dir) {
     if (PrepareOff()) return;
     std::vector<uint8_t> pack = ps4gnm_prepare::MissingTexts(S.msl_cache_dir);
-    if (!pack.empty())
-        PreparePhase("shaders of earlier sessions",
-                     [&](auto tick) { return ps4gnm_prepare::Run(S.dev, pack, PrepareJobs(), 0, tick, true); });
-    if (ps4gnm_prepare::ReadFile(title_dir + "/prepare.pack", &pack) && !pack.empty())
-        PreparePhase("shaders", [&](auto tick) { return ps4gnm_prepare::Run(S.dev, pack, PrepareJobs(), 0, tick); });
+    if (!pack.empty()) {
+        TunedPhase tp("shaders");
+        PreparePhase("shaders of earlier sessions", [&](auto tick) {
+            return ps4gnm_prepare::Run(S.dev, pack, 0, 0, tick, true, tp.ctl.get());
+        });
+    }
+    if (ps4gnm_prepare::ReadFile(title_dir + "/prepare.pack", &pack) && !pack.empty()) {
+        TunedPhase tp("shaders");
+        PreparePhase("shaders", [&](auto tick) { return ps4gnm_prepare::Run(S.dev, pack, 0, 0, tick, false, tp.ctl.get()); });
+    }
 }
 
 // The same for the pipelines of <msl cache>/pipelines.rec that the pipeline archive does not hold.
@@ -3977,9 +4061,12 @@ void PreparePipelines() {
         if (listed.insert(r).second) states.push_back(std::move(r));
     if (states.empty()) return;
     std::vector<uint64_t> built, refused;
-    PreparePhase("pipelines", [&](auto tick) {
-        return ps4gnm_prepare::RunPipelines(S.dev, states, PrepareJobs(), tick, &built, &refused);
-    });
+    {
+        TunedPhase tp("pipelines");
+        PreparePhase("pipelines", [&](auto tick) {
+            return ps4gnm_prepare::RunPipelines(S.dev, states, 0, tick, &built, &refused, tp.ctl.get());
+        });
+    }
     if (!refused.empty()) {
         const std::unordered_set<uint64_t> no(refused.begin(), refused.end());
         for (size_t i = 0; i < ids.size(); ++i) // not tried again at every start
@@ -4080,7 +4167,7 @@ void StartShaderWarmup() {
             items->size(), n_stored, items->size() - n_stored);
     ps4gnm_compile::g_status.warm_total.fetch_add((uint32_t)items->size(), std::memory_order_relaxed);
     id<MTLDevice> dev = S.dev;
-    const NSUInteger workers = std::max<NSUInteger>(1, [[NSProcessInfo processInfo] activeProcessorCount] / 2);
+    const NSUInteger workers = WarmThreads();
     auto next = std::make_shared<std::atomic<size_t>>(0);
     auto done = std::make_shared<std::atomic<size_t>>(0);
     auto store_done = std::make_shared<std::atomic<size_t>>(0);

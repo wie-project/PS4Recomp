@@ -19,6 +19,7 @@
 #include "ps4_gnm_library_store.h"
 #include "ps4_gnm_pipeline_archive.h"
 #include "ps4_gnm_pipeline_state.h"
+#include "ps4_gnm_prepare_threads.h"
 #include "ps4_gnm_rectlist.h"
 
 namespace ps4gnm_prepare {
@@ -194,10 +195,19 @@ bool Prepare(Context& c, const Text& t, const ps4gnm_lib_store::Key& key) {
     return true;
 }
 
+// Worker j of a controlled run waits while the controller wants fewer threads; false once nothing is left.
+bool ParkedUntilNeeded(ps4gnm_threads::Controller* ctl, unsigned j, const std::atomic<size_t>& next, size_t n) {
+    while (ctl && !ctl->Allowed(j)) {
+        if (next.load() >= n) return false;
+        usleep(20000);
+    }
+    return true;
+}
+
 } // namespace
 
 Progress Run(id<MTLDevice> dev, const std::vector<uint8_t>& pack, unsigned jobs, size_t limit,
-             const std::function<void(const Progress&)>& tick, bool seen) {
+             const std::function<void(const Progress&)>& tick, bool seen, ps4gnm_threads::Controller* ctl) {
     namespace ls = ps4gnm_lib_store;
     // where each text starts: the texts themselves are read one per thread
     std::vector<size_t> at;
@@ -212,10 +222,10 @@ Progress Run(id<MTLDevice> dev, const std::vector<uint8_t>& pack, unsigned jobs,
     c.dev = dev;
     std::atomic<size_t> next{0}, done{0}, present{0}, stored{0}, failed{0};
     std::vector<std::thread> threads;
-    for (unsigned j = 0; j < (jobs ? jobs : 1); ++j)
-        threads.emplace_back([&] {
+    for (unsigned j = 0; j < (ctl ? ctl->Threads() : (jobs ? jobs : 1)); ++j)
+        threads.emplace_back([&, j] {
             Text t;
-            for (size_t i; (i = next.fetch_add(1)) < at.size();) {
+            for (size_t i; ParkedUntilNeeded(ctl, j, next, at.size()) && (i = next.fetch_add(1)) < at.size();) {
                 @autoreleasepool {
                     size_t p = at[i];
                     NextText(pack.data(), pack.size(), &p, &t);
@@ -240,6 +250,7 @@ Progress Run(id<MTLDevice> dev, const std::vector<uint8_t>& pack, unsigned jobs,
     while (done < at.size()) {
         usleep(500000);
         read();
+        if (ctl) ctl->Tick(done, CFAbsoluteTimeGetCurrent());
         if (tick) tick(pr);
     }
     for (std::thread& t : threads) t.join();
@@ -283,7 +294,7 @@ struct Functions {
 
 Progress RunPipelines(id<MTLDevice> dev, const std::vector<std::string>& states, unsigned jobs,
                       const std::function<void(const Progress&)>& tick, std::vector<uint64_t>* built,
-                      std::vector<uint64_t>* refused) {
+                      std::vector<uint64_t>* refused, ps4gnm_threads::Controller* ctl) {
     namespace ls = ps4gnm_lib_store;
     namespace ar = ps4gnm_pso_archive;
     namespace st = ps4gnm_pipeline_state;
@@ -304,9 +315,9 @@ Progress RunPipelines(id<MTLDevice> dev, const std::vector<std::string>& states,
     std::atomic<size_t> next{0}, done{there}, present{there}, stored{0}, failed{0};
     std::mutex mu; // *built, *refused
     std::vector<std::thread> threads;
-    for (unsigned j = 0; j < (jobs ? jobs : 1); ++j)
-        threads.emplace_back([&] {
-            for (size_t i; (i = next.fetch_add(1)) < todo.size(); done++) {
+    for (unsigned j = 0; j < (ctl ? ctl->Threads() : (jobs ? jobs : 1)); ++j)
+        threads.emplace_back([&, j] {
+            for (size_t i; ParkedUntilNeeded(ctl, j, next, todo.size()) && (i = next.fetch_add(1)) < todo.size(); done++) {
                 @autoreleasepool {
                     const std::string& key = *todo[i].first;
                     NSError* e = nil;
@@ -360,6 +371,7 @@ Progress RunPipelines(id<MTLDevice> dev, const std::vector<std::string>& states,
     while (done < states.size()) {
         usleep(200000);
         read();
+        if (ctl) ctl->Tick(done - there, CFAbsoluteTimeGetCurrent());
         if (tick) tick(pr);
     }
     for (std::thread& t : threads) t.join();

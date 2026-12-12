@@ -23,6 +23,10 @@
 #include <utility>
 #include <vector>
 
+namespace ps4gnm_threads {
+class Controller;
+}
+
 namespace ps4gnm_prepare {
 
 enum Kind : uint32_t {
@@ -61,8 +65,9 @@ struct Progress {
 // Compiles the texts of the pack into the open store (ps4gnm_lib_store::Open) on `jobs` threads,
 // skipping those with an entry. tick (optional) runs on the calling thread about twice a second.
 // seen: the game asked for them in an earlier session (the entries are then not marked unused).
+// ctl (optional, ps4_gnm_prepare_threads.h): the thread count then follows it (jobs is not used).
 Progress Run(id<MTLDevice> dev, const std::vector<uint8_t>& pack, unsigned jobs, size_t limit,
-             const std::function<void(const Progress&)>& tick, bool seen = false);
+             const std::function<void(const Progress&)>& tick, bool seen = false, ps4gnm_threads::Controller* ctl = nullptr);
 
 // What the stage of a text is, from its entry point (kVertex for an expansion shader too); 0: none found.
 uint32_t KindOf(const std::string& msl);
@@ -77,7 +82,7 @@ std::vector<uint8_t> MissingTexts(const std::string& msl_dir);
 // (optional) of every one Metal did not make.
 Progress RunPipelines(id<MTLDevice> dev, const std::vector<std::string>& states, unsigned jobs,
                       const std::function<void(const Progress&)>& tick, std::vector<uint64_t>* built,
-                      std::vector<uint64_t>* refused = nullptr);
+                      std::vector<uint64_t>* refused = nullptr, ps4gnm_threads::Controller* ctl = nullptr);
 
 // The whole file; false (and out empty) if it cannot be read.
 bool ReadFile(const std::string& path, std::vector<uint8_t>* out);
