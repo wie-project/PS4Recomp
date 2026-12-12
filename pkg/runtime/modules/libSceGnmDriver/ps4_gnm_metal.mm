@@ -24,6 +24,7 @@
 #include "ps4_gnm_wait_queue.h"
 #include "ps4_gnmdriver.h"
 #include "ps4_videoout.h"
+#include "ps4_metal_screen.h"
 #include "gcn_recompiler.h"
 
 extern "C" int32_t sceKernelIsNeoMode(void);
@@ -1776,6 +1777,9 @@ int32_t ps4_gnm_metal_process_command_buffers(GuestContext *ctx, uint32_t count,
 int ps4_gnm_metal_present(GuestContext *ctx, uint64_t addr, uint32_t width, uint32_t height, uint32_t pitch,
                           uint32_t tiling_mode, uint32_t pixel_format, void (*on_reached)(void *),
                           void (*on_done)(void *), void *arg) {
+    const GuestContext *mem_ctx = ctx && ctx->process_ctx ? ctx->process_ctx : ctx;
+    const uint64_t pace_word = // as the title flips
+        ps4_metal_screen_pace_word(mem_ctx ? mem_ctx->mem_base : nullptr, mem_ctx ? mem_ctx->mem_size : 0);
     std::scoped_lock lock(g_state.mutex);
     std::function<void()> fn;
     if (on_done) fn = [on_done, arg]() { on_done(arg); };
@@ -1786,14 +1790,14 @@ int ps4_gnm_metal_present(GuestContext *ctx, uint64_t addr, uint32_t width, uint
         sub.present = [=]() {
             if (on_reached) on_reached(arg);
             std::function<void()> done = fn;
-            if (!ps4draw::Present(ctx, addr, width, height, pitch, tiling_mode, pixel_format, std::move(done)) && fn)
+            if (!ps4draw::Present(ctx, addr, width, height, pitch, tiling_mode, pixel_format, std::move(done), pace_word) && fn)
                 fn(); // no GPU target any more: complete the flip without a new picture
         };
         g_gfx.pending.push_back(std::move(sub));
         return 1;
     }
     if (on_reached) on_reached(arg); // the command processor is at the flip now
-    return ps4draw::Present(ctx, addr, width, height, pitch, tiling_mode, pixel_format, std::move(fn)) ? 1 : 0;
+    return ps4draw::Present(ctx, addr, width, height, pitch, tiling_mode, pixel_format, std::move(fn), pace_word) ? 1 : 0;
 }
 
 int ps4_gnm_metal_debug_stall_gpu(void) {

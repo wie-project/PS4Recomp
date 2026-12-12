@@ -210,7 +210,8 @@ struct FlipWaitCounters {
 FlipWaitCounters& FlipWaits();
 
 bool Present(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t height, uint32_t pitch,
-             uint32_t tiling_mode, uint32_t pixel_format, std::function<void()> on_done);
+             uint32_t tiling_mode, uint32_t pixel_format, std::function<void()> on_done,
+             uint64_t pace_word = UINT64_MAX); // ps4_metal_screen_pace_word of the flip
 // Test hook: the GPU work encoded from now on waits for an event that is never signalled (a hung GPU).
 void DebugStallGpu();
 void DebugReleaseGpu();
