@@ -56,6 +56,8 @@ typedef struct ps4_flip_pacer {
     uint64_t epoch_ns;  // the guest vblank timeline (ps4_vblank_clock.h)
     uint64_t last_tick; // guest vblank of the previous flip paced on the timeline
     bool has_last;
+    bool late_now;      // PS4_PRESENT_PACE=late: a frame that missed its vblank is shown at once
+    uint64_t last_ns;   // when the previous flip paced on the timeline was due
 } ps4_flip_pacer;
 
 void ps4_flip_pacer_init(ps4_flip_pacer *p, uint64_t epoch_ns);
@@ -78,8 +80,83 @@ typedef struct ps4_present_plan {
 // the guest vblank timeline, on the first vblank after now and at least the flip rate's number of
 // vblanks after the previous flip, and goes to the display's next refresh. The deadlines are
 // vblank ticks, so pacing neither drifts nor bursts to catch up after a late frame.
+//
+// With late_now a frame that comes later than the flip rate's interval after the previous one is
+// not held for the next 60 Hz vblank: it goes to the display's next refresh, and the timeline
+// goes on from there. A title below its flip rate then keeps its own even frame times on a 120 Hz
+// display, instead of having them rounded to 16.7 ms.
 ps4_present_plan ps4_flip_pacer_plan(ps4_flip_pacer *p, ps4_present_mode mode, int guest_flip_rate,
                                      int guest_flip_mode, ps4_display_info d, uint64_t now_ns);
+
+// What the presenter paces late frames by (PS4_PRESENT_PACE).
+typedef enum ps4_pace_kind {
+    PS4_PACE_VBLANK = 0, // the guest's vblanks (as above)
+    PS4_PACE_LATE,       // late frames at once (late_now)
+    // "ticks:<guest address>[:<lag>]": a title whose logic runs in fixed 1/60 s steps, some number
+    // of them per frame, counts them in a 32-bit word there. Below 60 fps the number changes from
+    // frame to frame (57 ms frames hold 3 or 4), so a frame moves the picture by 50 or by 67 ms.
+    // Shown for another time than it moved by, even frames judder; here the presenter spaces the
+    // frames by the steps they hold. The word is read when the frame is flipped; the steps of a
+    // frame are those counted up to the flip <lag> frames before it (the title's own pipeline).
+    PS4_PACE_TICKS,
+} ps4_pace_kind;
+
+typedef struct ps4_pace_spec {
+    ps4_pace_kind kind;
+    uint64_t addr;
+    int lag;
+} ps4_pace_spec;
+
+#define PS4_PACE_MAX_LAG 3
+
+// Parses PS4_PRESENT_PACE ("vblank", "late", "ticks:0x1234[:1]"; NULL or "" = vblank). Returns 0
+// (and *out = vblank) for anything else.
+int ps4_pace_parse(const char *s, ps4_pace_spec *out);
+
+// The steps of each frame, from the word's value at each flip, in flip order (one thread).
+typedef struct ps4_step_counter {
+    uint32_t value[PS4_PACE_MAX_LAG + 2]; // newest first
+    int n;
+} ps4_step_counter;
+
+// The steps of the frame flipped when the word was `value`; 0 = not known yet.
+uint32_t ps4_step_counter_next(ps4_step_counter *c, uint32_t value, int lag);
+
+// Pacing by steps (presenter thread: no lock).
+typedef struct ps4_step_pacer {
+    bool has_last;
+    uint64_t last_ns;  // when the previous frame was due
+    uint64_t slack_ns; // the shortest wait of the last frames
+    int n_slack;
+    uint64_t hold_ns;  // the limit of the wait (ps4_pace_hold_parse); 0 = PS4_STEP_HOLD_NS
+} ps4_step_pacer;
+
+// When the frame that holds `steps` steps and is ready (rendered) at ready_ns is due on the
+// display: `steps` / 60 s after the previous one, never before it is ready. The wait this needs
+// (about one step: steps are whole, frame times are not; more while the frame rate changes, as
+// the title's steps follow its frame times a few frames later) is kept as short as the frames
+// allow and is limited. A frame with no step count, or after a hitch, is due at once.
+//
+// The limit is hold_ns (PS4_STEP_HOLD_NS, below two steps), or three fifths of the frame's steps if
+// that is longer: less than the steps themselves, in any case. A title whose frames wait here for
+// longer than rounding needs is held back by this wait (its display buffers are all in use), and it
+// takes the longer frame for a slower machine: it puts as many steps into the next frames as the
+// wait lasted, which asks for the same wait again. With a wait of up to 67 ms whatever the steps
+// (PS4_PRESENT_PACE_HOLD=67) every slow moment - a scene change - left a 60 fps title at 25-40 fps
+// for up to ten seconds, its frames on the screen for 17 and 67 ms in turn.
+#define PS4_STEP_HOLD_NS 22000000ull
+#define PS4_STEP_HOLD_MAX_NS 66666666ull
+#define PS4_STEP_MAX 12 // more steps than this are a hitch
+uint64_t ps4_step_pacer_plan(ps4_step_pacer *p, uint32_t steps, uint64_t ready_ns);
+
+// PS4_PRESENT_PACE_HOLD=<ms>, 1-67: that limit in nanoseconds; 0 (the default) for anything else.
+uint64_t ps4_pace_hold_parse(const char *s);
+
+// The flip rate (sceVideoOutSetFlipRate) still holds: that frame comes no sooner than its interval after
+// the one before it (`before` is *p from before the plan). A title that asked for 30 fps and is let run
+// at 60 does more than waste power: it may take a fixed 1/30 s step of its physics per frame.
+uint64_t ps4_step_pacer_cap(ps4_step_pacer *p, const ps4_step_pacer *before, uint64_t due_ns, int guest_flip_rate,
+                            int guest_flip_mode);
 
 typedef enum ps4_pq_state {
     PS4_PQ_FREE = 0,

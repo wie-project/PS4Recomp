@@ -429,10 +429,40 @@ static void case_wait_until(void) {
     ps4_vblank_wait_until_ns(t0); // already passed: returns at once
 }
 
+// Pacing by the title's steps (PS4_PRESENT_PACE=ticks) keeps the flip rate: a title that draws a frame
+// in 10 ms and counts one 1/60 s step per frame is still shown at the rate it asked for.
+static void case_step_cap(void) {
+    for (int rate = 0; rate <= 2; rate++) {
+        const uint64_t interval = (uint64_t)(rate + 1) * 1000000000ull / PS4_VBLANK_HZ;
+        ps4_step_pacer p = {0};
+        uint64_t shown = kEpoch;
+        for (int i = 0; i < 200; i++) {
+            const uint64_t ready = shown + 10000000ull;
+            const ps4_step_pacer before = p;
+            const uint64_t due = ps4_step_pacer_cap(&p, &before, ps4_step_pacer_plan(&p, 1, ready), rate, PS4_FLIP_MODE_VSYNC);
+            CHECK(i == 0 || due - shown >= interval - 1, "flip rate %d: frame %d %.2f ms after the one before", rate, i,
+                  (double)(due - shown) / 1e6);
+            CHECK(i < 2 || due - shown <= interval + 1000000, "flip rate %d: frame %d late: %.2f ms", rate, i,
+                  (double)(due - shown) / 1e6);
+            CHECK(p.last_ns == due, "the next frame counts from this one");
+            shown = due;
+        }
+    }
+    ps4_step_pacer p = {0};
+    ps4_step_pacer_plan(&p, 1, kEpoch);
+    ps4_step_pacer before = p;
+    uint64_t due = ps4_step_pacer_plan(&p, 3, kEpoch + 60000000ull); // slower than the flip rate: as planned
+    CHECK(ps4_step_pacer_cap(&p, &before, due, 1, PS4_FLIP_MODE_VSYNC) == due, "a late frame is not held");
+    before = p;
+    due = ps4_step_pacer_plan(&p, 1, kEpoch + 62000000ull);
+    CHECK(ps4_step_pacer_cap(&p, &before, due, 1, PS4_FLIP_MODE_HSYNC) == due, "an immediate flip is not held");
+}
+
 static const struct {
     const char *name;
     void (*fn)(void);
 } kCases[] = {
+    {"step-cap", case_step_cap},
     {"vblank-timeline", case_vblank_timeline},
     {"paces-guest", case_paces_guest},
     {"60hz", case_60hz},

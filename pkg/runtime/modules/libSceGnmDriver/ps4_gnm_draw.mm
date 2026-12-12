@@ -16404,11 +16404,12 @@ template <class Describe> void PresentStats(Describe&& describe) {
 }
 
 bool Present(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t height, uint32_t pitch,
-             uint32_t tiling_mode, uint32_t pixel_format, std::function<void()> on_done) {
+             uint32_t tiling_mode, uint32_t pixel_format, std::function<void()> on_done, uint64_t pace_word) {
     static const bool dbg_cpu_present = getenv("PS4_GNM_DBG_CPU_PRESENT") != nullptr; // tests the fallback
     // PresentImpl returns false only when the renderer cannot present at all; the CPU then reads
     // the buffer, and the flip still completes in order behind the renderer's flips
     auto run = [=](std::function<void()> f) {
+        ps4_metal_screen_next_frame(g_flip_next, pace_word);
         if (!dbg_cpu_present && PresentImpl(ctx, addr, width, height, pitch, tiling_mode, pixel_format, f)) return;
         PresentFromGuestMemory(ctx, addr, width, height, pitch, tiling_mode, pixel_format);
         CompleteFlip(g_flip_next++, std::move(f));

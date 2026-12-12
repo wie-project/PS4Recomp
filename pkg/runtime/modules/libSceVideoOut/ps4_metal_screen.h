@@ -85,6 +85,14 @@ uint64_t ps4_metal_screen_held_count(void);
 // 2 = 20 Hz) and the flip mode of the last sceVideoOutSubmitFlip.
 void ps4_metal_screen_set_guest_flip_rate(int flip_rate);
 void ps4_metal_screen_set_guest_flip_mode(int flip_mode);
+// PS4_PRESENT_PACE (ps4_pace_spec in ps4_present_queue.h): what late frames are paced by.
+// ps4_metal_screen_pace_word reads the title's step count for the flip being submitted
+// (PS4_PACE_NO_WORD without "ticks:..." or when the address cannot be read); the renderer hands it
+// on, with the flip's number, by ps4_metal_screen_next_frame before it takes the flip's slot or
+// held texture.
+#define PS4_PACE_NO_WORD UINT64_MAX
+uint64_t ps4_metal_screen_pace_word(const uint8_t *guest_mem, uint64_t guest_size);
+void ps4_metal_screen_next_frame(uint64_t seq, uint64_t pace_word);
 void ps4_metal_screen_pump_events(void);
 // Output gamma from sceVideoOutAdjustColor (1.0 = plain sRGB).
 void ps4_metal_screen_set_gamma(float gamma);

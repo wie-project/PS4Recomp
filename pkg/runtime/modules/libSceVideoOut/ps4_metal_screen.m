@@ -4,6 +4,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 #import <ImageIO/ImageIO.h>
 #import <MetalFX/MetalFX.h>
+#include <mach/mach.h>
 #include <math.h>
 #include <pthread.h>
 #include <strings.h>
@@ -1081,7 +1082,16 @@ static void present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, long sho
 // ---------------------------------------------------------------------------
 #define PRESENT_SLOTS 3
 
+// What the pacing knows of a frame (PS4_PRESENT_PACE).
+typedef struct FrameStamp {
+    uint64_t seq;       // flip number
+    uint32_t steps;     // the title's 1/60 s steps in it, 0 = not known
+    uint32_t word;      // the title's step count when it was flipped
+    uint64_t render_ns; // when the renderer had encoded it
+} FrameStamp;
+
 typedef struct PresentSlot {
+    FrameStamp stamp;
     id<MTLTexture> tex; // the converted display buffer (BGRA8Unorm)
     uint64_t ready;     // g_pr.ready value the renderer's command buffer signals once tex is written
     long shot_idx;      // screenshot index of this frame, -1 = none
@@ -1101,6 +1111,7 @@ static struct {
     _Atomic uint64_t display_hz; // refresh rate of the window's screen, 0 = unknown
     _Atomic bool display_variable; // the screen has an adaptive refresh rate (ProMotion, VRR)
     ps4_flip_pacer pacer;          // presenter thread only
+    ps4_step_pacer step_pacer;     // presenter thread only
     _Atomic bool hz_query_queued;
     _Atomic uint64_t presented; // frames the presenter has put on a drawable
 } g_pr;
@@ -1125,9 +1136,99 @@ static void query_display_main(void) {
     atomic_store(&g_pr.display_variable, scr && scr.maximumRefreshInterval > scr.minimumRefreshInterval * 1.01);
 }
 
-// Presenter thread: the presentation plan of the frame it is about to encode. When the guest's
-// flips are paced on its vblank timeline this waits (sleeping) for the flip's vblank.
-static double pace_frame(void) {
+static double pace_vblank(void);
+
+// PS4_PRESENT_PACE=vblank (default) | late | ticks:<guest address>[:<lag>]  (ps4_present_queue.h)
+// PS4_PRESENT_PACE_HOLD=<ms>: the longest wait of a frame of few steps (22; 67: of every frame, as before 12-10)
+static struct {
+    dispatch_once_t once;
+    ps4_pace_spec spec;
+    // renderer
+    ps4_step_counter counter;
+    FrameStamp next;
+} g_pace;
+
+static const ps4_pace_spec *pace_spec(void) {
+    dispatch_once(&g_pace.once, ^{
+        const char *s = getenv("PS4_PRESENT_PACE");
+        if (!ps4_pace_parse(s, &g_pace.spec))
+            fprintf(stderr, "[metal-screen] unknown PS4_PRESENT_PACE=%s (vblank, late, ticks:<address>[:<lag>]); using vblank\n", s);
+        g_pr.step_pacer.hold_ns = ps4_pace_hold_parse(getenv("PS4_PRESENT_PACE_HOLD"));
+        if (g_pace.spec.kind != PS4_PACE_VBLANK)
+            fprintf(stderr, "[metal-screen] late frames paced by %s\n",
+                    g_pace.spec.kind == PS4_PACE_LATE ? "the display" : "the title's steps");
+    });
+    return &g_pace.spec;
+}
+
+uint64_t ps4_metal_screen_pace_word(const uint8_t *guest_mem, uint64_t guest_size) {
+    const ps4_pace_spec *spec = pace_spec();
+    if (spec->kind != PS4_PACE_TICKS || !guest_mem) return PS4_PACE_NO_WORD;
+    // The address comes from the user: a copy that fails, rather than faults, where nothing is mapped.
+    uint32_t word = 0;
+    vm_size_t got = 0;
+    if (guest_size < sizeof(word) || spec->addr > guest_size - sizeof(word) ||
+        vm_read_overwrite(mach_task_self(), (vm_address_t)(guest_mem + spec->addr), sizeof(word), (vm_address_t)&word,
+                          &got) != KERN_SUCCESS || got != sizeof(word)) {
+        static atomic_bool warned;
+        if (!atomic_exchange(&warned, true))
+            fprintf(stderr, "[metal-screen] PS4_PRESENT_PACE=ticks: 0x%llx cannot be read; frames are paced by vblank\n",
+                    (unsigned long long)spec->addr);
+        return PS4_PACE_NO_WORD;
+    }
+    return word;
+}
+
+void ps4_metal_screen_next_frame(uint64_t seq, uint64_t pace_word) {
+    const ps4_pace_spec *spec = pace_spec();
+    g_pace.next = (FrameStamp){.seq = seq, .render_ns = ps4_vblank_now_ns()};
+    if (pace_word == PS4_PACE_NO_WORD) {
+        // a flip without a count: the next ones count afresh (steps 0 until the history is there)
+        memset(&g_pace.counter, 0, sizeof(g_pace.counter));
+        return;
+    }
+    g_pace.next.word = (uint32_t)pace_word;
+    g_pace.next.steps = ps4_step_counter_next(&g_pace.counter, (uint32_t)pace_word, spec->lag);
+}
+
+// Presenter thread: the presentation plan of the frame it is about to encode, which is rendered
+// once `ev` reaches `ready`. When the guest's flips are paced on its vblank timeline (or by the
+// title's steps) this waits (sleeping) until the frame is due.
+static double pace_frame(const FrameStamp *st, id<MTLSharedEvent> ev, uint64_t ready, id<MTLDrawable> drawable) {
+    const ps4_pace_spec *spec = pace_spec();
+    const ps4_pace_kind kind = spec->kind;
+    double min_duration = 0;
+    // only flips the title wants on a vblank: an immediate flip (HSYNC) is never held
+    if (kind == PS4_PACE_TICKS && st->steps && g_pr.mode == PS4_PRESENT_VSYNC &&
+        atomic_load(&g_guest_flip_mode) == PS4_FLIP_MODE_VSYNC) {
+        // when it is really ready: a frame still on the GPU when it is due would miss its refresh
+        // (the timeout: a GPU that hangs must not stop the presenter)
+        const BOOL in_time = [ev waitUntilSignaledValue:ready timeoutMS:100];
+        const uint64_t done = ps4_vblank_now_ns();
+        const ps4_step_pacer before = g_pr.step_pacer;
+        uint64_t due = ps4_step_pacer_plan(&g_pr.step_pacer, st->steps, done);
+        due = ps4_step_pacer_cap(&g_pr.step_pacer, &before, due, atomic_load(&g_guest_flip_rate),
+                                 atomic_load(&g_guest_flip_mode));
+        if (!in_time) { // a GPU that is that late: shown as soon as it is there, not held as well
+            due = done;
+            g_pr.step_pacer.last_ns = due;
+        }
+        if (due > done) ps4_vblank_wait_until_ns(due);
+        // a frame without a step count goes on from here
+        g_pr.pacer.last_ns = due;
+        g_pr.pacer.last_tick = ps4_vblank_ticks_at(g_pr.pacer.epoch_ns, due);
+        g_pr.pacer.has_last = true;
+    } else {
+        g_pr.pacer.late_now = kind != PS4_PACE_VBLANK;
+        min_duration = pace_vblank();
+        g_pr.step_pacer.has_last = true;
+        g_pr.step_pacer.last_ns = ps4_vblank_now_ns();
+    }
+    return min_duration;
+}
+
+// The plan on the guest's vblank timeline, or the display's.
+static double pace_vblank(void) {
     const ps4_display_info d = {(double)atomic_load(&g_pr.display_hz), atomic_load(&g_pr.display_variable)};
     const int rate = atomic_load(&g_guest_flip_rate);
     if (g_pr.mode == PS4_PRESENT_VSYNC) {
@@ -1188,7 +1289,7 @@ static void present_slot(int s, id<CAMetalDrawable> drawable) {
     PresentSlot *ps = &g_pr.slot[s];
     id<MTLCommandBuffer> cb = [g_pr.queue commandBuffer];
     [cb encodeWaitForEvent:g_pr.ready value:ps->ready];
-    const double min_duration = pace_frame();
+    const double min_duration = pace_frame(&ps->stamp, g_pr.ready, ps->ready, drawable);
     present_encode(cb, ps->tex, ps->shot_idx, min_duration, drawable);
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
         (void)done;
@@ -1303,6 +1404,7 @@ void *ps4_metal_screen_try_acquire_frame(int width, int height) {
         ps4_pq_cancel(&g_pr.q, s);
         return NULL;
     }
+    g_pr.slot[s].stamp = g_pace.next;
     return (__bridge void *)g_pr.slot[s].tex;
 }
 
@@ -1332,6 +1434,7 @@ enum { HELD_FREE = 0, HELD_RENDERING, HELD_QUEUED, HELD_PRESENTING, HELD_DROPPIN
 static _Atomic int g_hold_depth = kHeldMax;
 
 typedef struct HeldFrame {
+    FrameStamp stamp;
     id<MTLTexture> tex;
     int state;
     uint64_t ready;  // g_held.ev value the renderer's command buffer signals once tex is written
@@ -1383,6 +1486,7 @@ int ps4_metal_screen_present_begin(void *texture, ps4_metal_screen_present_op *o
             ps4_metal_screen_pump_events();
             return 1;
         }
+        g_pr.slot[s].stamp = g_pace.next;
         op->copy_dst = (__bridge void *)g_pr.slot[s].tex;
     }
     op->event = (__bridge void *)g_pr.ready;
@@ -1547,11 +1651,12 @@ static void present_held(int i, id<CAMetalDrawable> drawable) {
     id<MTLTexture> tex = h->tex;
     const uint64_t ready = h->ready, order = h->order;
     const long shot = h->shot_idx;
+    const FrameStamp stamp = h->stamp;
     const double waited = held_now() - h->since;
     pthread_mutex_unlock(&g_held.mu);
     id<MTLCommandBuffer> cb = [g_pr.queue commandBuffer];
     [cb encodeWaitForEvent:g_held.ev value:ready]; // the renderer has written the frame
-    const double min_duration = pace_frame();
+    const double min_duration = pace_frame(&stamp, g_held.ev, ready, drawable);
     present_encode(cb, tex, shot, min_duration, drawable);
     [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
         (void)c;
@@ -1608,6 +1713,7 @@ void *ps4_metal_screen_hold_texture(int width, int height) {
         }
         if (h->tex) {
             h->state = HELD_RENDERING;
+            h->stamp = g_pace.next;
             tex = (__bridge void *)h->tex;
         }
     }

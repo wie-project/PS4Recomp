@@ -3,6 +3,7 @@
 #include "ps4_vblank_clock.h"
 
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <time.h>
@@ -36,6 +37,11 @@ static int flip_divider(int guest_flip_rate) {
     return (guest_flip_rate >= 0 && guest_flip_rate <= 2) ? guest_flip_rate + 1 : 1;
 }
 
+// n 1/60 s steps (vblanks) in nanoseconds
+static uint64_t steps_ns(uint32_t n) {
+    return (uint64_t)n * 1000000000ull / PS4_VBLANK_HZ;
+}
+
 static double display_hz(ps4_display_info d) {
     return d.hz > 0 ? d.hz : 60.0;
 }
@@ -50,7 +56,9 @@ bool ps4_display_paces_guest(ps4_display_info d, int guest_flip_rate) {
 void ps4_flip_pacer_init(ps4_flip_pacer *p, uint64_t epoch_ns) {
     p->epoch_ns = epoch_ns;
     p->last_tick = 0;
+    p->last_ns = 0;
     p->has_last = false;
+    p->late_now = false;
 }
 
 ps4_present_plan ps4_flip_pacer_plan(ps4_flip_pacer *p, ps4_present_mode mode, int guest_flip_rate,
@@ -65,12 +73,97 @@ ps4_present_plan ps4_flip_pacer_plan(ps4_flip_pacer *p, ps4_present_mode mode, i
         if (guest > refresh * 1.05) plan.min_duration = guest - refresh * 0.5;
         return plan;
     }
+    if (p->late_now) {
+        const uint64_t due = p->has_last ? p->last_ns + steps_ns((uint32_t)divider) : 0;
+        if (due > now_ns) plan.not_before_ns = due;
+        p->last_ns = due > now_ns ? due : now_ns;
+        p->last_tick = ps4_vblank_ticks_at(p->epoch_ns, p->last_ns);
+        p->has_last = true;
+        return plan;
+    }
     uint64_t tick = ps4_vblank_ticks_at(p->epoch_ns, now_ns) + 1; // the next vblank
     if (p->has_last && p->last_tick + (uint64_t)divider > tick) tick = p->last_tick + (uint64_t)divider;
     p->last_tick = tick;
     p->has_last = true;
-    plan.not_before_ns = ps4_vblank_tick_ns(p->epoch_ns, tick);
+    plan.not_before_ns = p->last_ns = ps4_vblank_tick_ns(p->epoch_ns, tick);
     return plan;
+}
+
+int ps4_pace_parse(const char *s, ps4_pace_spec *out) {
+    *out = (ps4_pace_spec){PS4_PACE_VBLANK, 0, 1};
+    if (!s || !*s || !strcasecmp(s, "vblank")) return 1;
+    if (!strcasecmp(s, "late")) {
+        out->kind = PS4_PACE_LATE;
+        return 1;
+    }
+    if (strncasecmp(s, "ticks:", 6)) return 0;
+    char *end = NULL;
+    const unsigned long long addr = strtoull(s + 6, &end, 0);
+    if (end == s + 6 || !addr || (addr & 3)) return 0;
+    long lag = 1;
+    if (*end == ':') {
+        const char *l = end + 1;
+        lag = strtol(l, &end, 10);
+        if (end == l || lag < 0 || lag > PS4_PACE_MAX_LAG) return 0;
+    }
+    if (*end) return 0;
+    *out = (ps4_pace_spec){PS4_PACE_TICKS, addr, (int)lag};
+    return 1;
+}
+
+uint64_t ps4_pace_hold_parse(const char *s) {
+    char *end = NULL;
+    const long ms = s ? strtol(s, &end, 10) : 0;
+    if (!s || end == s || *end || ms < 1 || ms > 67) return 0;
+    return (uint64_t)ms * 1000000ull;
+}
+
+uint32_t ps4_step_counter_next(ps4_step_counter *c, uint32_t value, int lag) {
+    const int cap = (int)(sizeof(c->value) / sizeof(c->value[0]));
+    memmove(&c->value[1], &c->value[0], sizeof(c->value[0]) * (size_t)(cap - 1));
+    c->value[0] = value;
+    if (c->n < cap) c->n++;
+    if (lag < 0 || lag + 1 >= c->n) return 0;
+    const uint32_t steps = c->value[lag] - c->value[lag + 1]; // the word wraps around
+    return steps <= PS4_STEP_MAX * 8 ? steps : 0;             // further: it was set, not counted
+}
+
+uint64_t ps4_step_pacer_plan(ps4_step_pacer *p, uint32_t steps, uint64_t ready_ns) {
+    enum { kWindow = 8 };
+    const uint64_t margin = 3000000ull; // a wait that stays above this is given back
+    const uint64_t least = p->hold_ns ? p->hold_ns : PS4_STEP_HOLD_NS, share = steps_ns(steps) * 3 / 5;
+    const uint64_t hold = least > share ? least : share < PS4_STEP_HOLD_MAX_NS ? share : PS4_STEP_HOLD_MAX_NS;
+    uint64_t due = p->has_last ? p->last_ns + steps_ns(steps) : 0;
+    if (!p->has_last || steps == 0 || steps > PS4_STEP_MAX || due <= ready_ns) {
+        // late (or nothing to go by): shown at once, and the frames after it count from here
+        due = ready_ns;
+        p->n_slack = 0;
+    } else if (due > ready_ns + hold) {
+        due = ready_ns + hold;
+        p->n_slack = 0;
+    } else {
+        const uint64_t slack = due - ready_ns;
+        if (!p->n_slack || slack < p->slack_ns) p->slack_ns = slack;
+        if (++p->n_slack >= kWindow) {
+            if (p->slack_ns > margin) {
+                const uint64_t excess = p->slack_ns - margin, most = excess > steps_ns(1) ? 6000000ull : 2000000ull;
+                due -= excess < most ? excess : most;
+            }
+            p->n_slack = 0;
+        }
+    }
+    p->last_ns = due;
+    p->has_last = true;
+    return due;
+}
+
+uint64_t ps4_step_pacer_cap(ps4_step_pacer *p, const ps4_step_pacer *before, uint64_t due_ns, int guest_flip_rate,
+                            int guest_flip_mode) {
+    if (!before->has_last || guest_flip_mode == PS4_FLIP_MODE_HSYNC) return due_ns;
+    const uint64_t least = before->last_ns + steps_ns((uint32_t)flip_divider(guest_flip_rate));
+    if (due_ns >= least) return due_ns;
+    p->last_ns = least;
+    return least;
 }
 
 void ps4_pq_init(ps4_present_queue *q, int n, bool mailbox) {
