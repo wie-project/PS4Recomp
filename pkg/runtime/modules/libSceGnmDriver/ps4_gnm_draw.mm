@@ -126,15 +126,12 @@ volatile int g_ps4_gnm_dump_request;
 extern "C" void ps4_host_quit(int code) __attribute__((noreturn));
 extern "C" int32_t sceKernelIsNeoMode(void);
 
-// gcn-recompiler's fit/gcn_fit.cpp. The definitions here are for a library without it: -2, and
-// PS4_GNM_FAST_FIT and PS4_GNM_FLAT_FAST=2 stay off.
-extern "C" __attribute__((weak, visibility("default"))) int gcn_shader_sharps_fit(const gcn_shader*, const uint32_t*, size_t) {
-    return -2;
-}
-extern "C" __attribute__((weak, visibility("default"))) int gcn_shader_build_flatbuf_simple(
-    const gcn_shader*, const uint32_t*, const uint8_t*, uint64_t, uint32_t*, size_t, gcn_observe_read_fn, void*) {
-    return -2;
-}
+// gcn-recompiler's fit/gcn_fit.cpp (always in libgcn_recompiler.a). Declarations only: a weak
+// definition here satisfied the reference, so the linker never took gcn_fit.o out of the archive
+// and PS4_GNM_FAST_FIT / PS4_GNM_FLAT_FAST=2 ran the -2 stand-ins.
+extern "C" int gcn_shader_sharps_fit(const gcn_shader*, const uint32_t*, size_t);
+extern "C" int gcn_shader_build_flatbuf_simple(const gcn_shader*, const uint32_t*, const uint8_t*, uint64_t, uint32_t*, size_t,
+                                               gcn_observe_read_fn, void*);
 
 namespace ps4draw {
 using namespace ps4gnm;
