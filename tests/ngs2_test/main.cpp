@@ -26,6 +26,7 @@
 
 #include "libatrac9.h"
 #include "ps4_ngs2.h"
+#include "ps4_vag.h"
 #include "recomp_context.h"
 
 #ifdef NGS2_TEST_AJM_CONCURRENCY
@@ -3062,6 +3063,8 @@ void TestRenderCost() {
     DestroyGraph(g);
 }
 
+#include "vag_delay_fx.h"
+
 } // namespace
 
 int main() {
@@ -3098,6 +3101,12 @@ int main() {
     TestCustomSamplerVoices();
     TestCustomSamplerAtrac9Pool();
     TestAtrac9();
+    TestVagDecoder();
+    TestVagVoices();
+    TestNoClicks();
+    TestDelay();
+    TestReverbRack();
+    TestUserFx();
     TestRenderCost();
 
     CHECK(g_fixture_racks.empty());

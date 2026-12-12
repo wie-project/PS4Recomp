@@ -3,8 +3,17 @@
 // libSceNgs2 HLE: systems, racks and voices, mixed by sceNgs2SystemRender into the render
 // buffers the guest passes (float 0x18 or int16 0x12).
 //
-// Sampler voices (rack 0x1000) decode PCM16 (0x12), PCM24 (0x14) or ATRAC9 (0x40, libatrac9)
-// waveform blocks into a small FIFO, resample it linearly to the system rate and send it through
+// Switches (environment):
+//   PS4_NGS2_VAG=0      VAG / HE-VAG waveforms are silent, as before they were decoded
+//   PS4_NGS2_DELAY=0    racks with a delay module are not modelled: what is sent to them is dropped
+//   PS4_NGS2_USERFX=1   run the titles' own effects on submixers (param 0x20000004) and keep a
+//                       submixer's second input apart, as their side chain; off by default
+//   PS4_NGS2_REVERB=1   reverb racks (0x2001) use the custom submixers' reverb model, which only
+//                       approximates the console's; off by default: what is sent to them is dropped
+//   PS4_NGS2_TRACE=1    log sampler voices
+//
+// Sampler voices (rack 0x1000) decode PCM16 (0x12), PCM24 (0x14), VAG (0x1C) or ATRAC9 (0x40,
+// libatrac9) waveform blocks into a small FIFO, resample it linearly to the system rate and send it through
 // their patched ports (volume, matrix) to submixer (0x2000) or mastering (0x3000) voices.
 // Submixer voices sum their inputs and send them on. Custom samplers support multiple voices with
 // partitioned resources, up to eight buffers, and gain modules with bounded routing, distortion,
@@ -27,6 +36,7 @@
 // rack is created or a voice is set up.
 
 #include "ps4_ngs2.h"
+#include "ps4_vag.h"
 #include "../../core/recomp_runtime.h"
 #include "../../core/recomp_context.h"
 #include "../../core/ps4_atrac9_lock.h"
@@ -77,6 +87,9 @@ static_assert(sizeof(OrbisNgs2CustomReverbModuleOption) == 12);
 static_assert(sizeof(OrbisNgs2CustomReverbParam) == 88);
 static_assert(sizeof(OrbisNgs2CustomVoiceReverbParam) == 96);
 static_assert(sizeof(OrbisNgs2CustomVoiceFx2Param) == 24);
+static_assert(sizeof(OrbisNgs2CustomVoiceDelayParam) == 136);
+static_assert(sizeof(OrbisNgs2SubmixerVoiceUserFxParam) == 40);
+static_assert(sizeof(OrbisNgs2UserFxProcessContext) == 48);
 static_assert(sizeof(OrbisNgs2EnvelopePoint) == 12);
 static_assert(sizeof(OrbisNgs2CustomVoiceEnvelopeParam) == 24);
 static_assert(sizeof(OrbisNgs2CustomEnvelopeModuleState) == 8);
@@ -132,6 +145,7 @@ enum class Decoder {
     Pcm16,
     Pcm24,
     Atrac9,
+    Vag,
 };
 
 struct Rack;
@@ -178,6 +192,7 @@ struct Sampler {
     uint32_t at9_frames = 0;
     uint32_t at9_left = 0;
     uint32_t atrac9_channel_works = 0;
+    float vag_history[MaxChannels][4] = {}; // runs on through a waveform's blocks and repeats
     // Decoded samples (MaxChannels floats each); the resampler sits between the first two.
     float* fifo = nullptr;
     uint32_t fifo_read = 0;
@@ -268,6 +283,26 @@ struct CustomReverb {
     bool reset = true;
 };
 
+// A delay line with up to 8 taps. Levels move to new values across a render; tap times at once.
+struct CustomDelay {
+    OrbisNgs2CustomVoiceDelayParam params{};
+    uint32_t num_taps = 0;
+    uint32_t tap_frames[ORBIS_NGS2_CUSTOM_DELAY_MAX_TAPS] = {};
+    float tap_level[ORBIS_NGS2_CUSTOM_DELAY_MAX_TAPS] = {};
+    float input[MaxChannels] = {};
+    float feedback = 0.0f;
+    float lowpass = 1.0f; // one pole: 1 leaves the delayed signal as it is
+    float dry = 0.0f, wet = 0.0f;           // targets
+    float dry_now = 0.0f, wet_now = 0.0f;   // at the end of the last render
+    uint32_t mask = 0;
+    std::vector<float> line; // `length` frames of MaxChannels
+    uint32_t length = 0;
+    uint32_t cursor = 0;
+    float lowpass_state[MaxChannels] = {};
+    bool active = false;
+    bool first = true;
+};
+
 struct Fx2ModuleModel {
     uint64_t setup_handler = 0;
     uint64_t cleanup_handler = 0;
@@ -313,6 +348,11 @@ struct Voice {
     CustomDistortion* custom_distortions = nullptr;
     CustomEnvelope* custom_envelopes = nullptr;
     CustomReverb* custom_reverbs = nullptr;
+    CustomDelay* custom_delays = nullptr;
+    // The title's own effect on a submixer (PS4_NGS2_USERFX).
+    uint64_t user_fx = 0;
+    uint64_t user_fx_data[3] = {};
+    uint32_t user_fx_idle = 0; // renders in a row with nothing in and nothing out
     bool envelope_finished = false;
     float* custom_sampler_samples = nullptr;
     Port ports[MaxPorts];
@@ -371,6 +411,7 @@ struct Rack {
     std::vector<CustomDistortion> distortions;
     std::vector<CustomEnvelope> envelopes;
     std::vector<CustomReverb> reverbs;
+    std::vector<CustomDelay> delays;
     std::array<Fx2ModuleRuntime, MaxCustomModules> fx2_modules;
     std::vector<float> meter_history;
     bool initializing = false;
@@ -403,6 +444,9 @@ struct Perf {
     uint64_t voice_underruns = 0;
     uint64_t atrac9_errors = 0;
     uint64_t dropped_blocks = 0;
+    uint64_t user_fx_calls = 0;
+    uint64_t user_fx_us = 0;
+    uint64_t user_fx_errors = 0;
 };
 
 struct Registry {
@@ -425,6 +469,33 @@ static bool SamplerTraceEnabled() {
     }();
     return enabled;
 }
+
+static bool EnvSwitch(const char* name, bool fallback) {
+    const char* value = std::getenv(name);
+    return value && *value ? strcmp(value, "0") != 0 : fallback;
+}
+
+// Read when a voice is set up or a rack created, not on the render path.
+static bool VagEnabled() { return EnvSwitch("PS4_NGS2_VAG", true); }
+static bool DelayEnabled() { return EnvSwitch("PS4_NGS2_DELAY", true); }
+static bool UserFxEnabled() { return EnvSwitch("PS4_NGS2_USERFX", false); }
+static bool ReverbEnabled() { return EnvSwitch("PS4_NGS2_REVERB", false); }
+
+// Set while this thread runs a title's submixer effect, which it does with g_ngs2.mtx held: an
+// effect that calls this library back gets an error instead of waiting for itself. A known limit of
+// PS4_NGS2_USERFX: an effect that waits for a lock of the title's own, held by a thread that waits
+// for g_ngs2.mtx in an NGS2 call, stops both threads.
+static thread_local bool t_in_user_fx;
+
+// At the start of every entry point that takes g_ngs2.mtx: a call from a title's effect is refused.
+#define NGS2_REFUSE_IN_USER_FX(name)                                                                   \
+    do {                                                                                               \
+        if (t_in_user_fx) {                                                                            \
+            NGS2_WARN(4, name " from a title's effect; refused\n");                                    \
+            ctx->rax = (uint64_t)ORBIS_NGS2_ERROR_FAIL;                                                \
+            SHIM_RETURN();                                                                             \
+        }                                                                                              \
+    } while (0)
 
 static uint64_t MonotonicUs() {
     timespec ts;
@@ -739,6 +810,18 @@ static RackModel IdentifyRack(const GuestContext* ctx, uint32_t rack_id, uint64_
         }
         return model;
     }
+    if (rack_id == ORBIS_NGS2_RACK_ID_SUBMIXER && UserFxEnabled()) {
+        RackModel model{RackKind::Submixer, MaxChannels};
+        model.num_custom_buffers = model.max_custom_inputs = 2; // the bus and its side chain
+        return model;
+    }
+    if (rack_id == ORBIS_NGS2_RACK_ID_REVERB && ReverbEnabled()) { // a submixer with the one module
+        RackModel model{RackKind::Submixer, MaxChannels};
+        model.num_custom_gains = 1;
+        model.module_id[0] = ORBIS_NGS2_CUSTOM_MODULE_ID_REVERB;
+        model.reverb_size[0] = 1;
+        return model;
+    }
     if (rack_id != ORBIS_NGS2_RACK_ID_CUSTOM_SUBMIXER) return {KindOfRack(rack_id), MaxChannels};
 
     const uint8_t* size_bytes = GuestRange(ctx, option_addr, sizeof(uint64_t));
@@ -779,6 +862,13 @@ static RackModel IdentifyRack(const GuestContext* ctx, uint32_t rack_id, uint64_
         } else if (module.moduleId == ORBIS_NGS2_CUSTOM_MODULE_ID_REVERB &&
                    ConfigureReverbModule(ctx, module, i, &model)) {
             model.module_id[i] = ORBIS_NGS2_CUSTOM_MODULE_ID_REVERB;
+        } else if (module.moduleId == ORBIS_NGS2_CUSTOM_MODULE_ID_DELAY && DelayEnabled()) {
+            // The module's option (its tap count and longest time) is not read: the line is sized by the voice's
+            // param, up to the longest tap time it accepts (20 s).
+            model.module_id[i] = ORBIS_NGS2_CUSTOM_MODULE_ID_DELAY;
+            if (module.stateSize)
+                NGS2_WARN(4, "custom submixer: delay module %u has %u bytes of state, which is not written\n", i,
+                          module.stateSize);
         } else if (module.moduleId == ORBIS_NGS2_CUSTOM_MODULE_ID_USER_FX2 &&
                    ConfigureFx2Module(ctx, module, i, option.rackOption.maxVoices, &model)) {
             model.module_id[i] = ORBIS_NGS2_CUSTOM_MODULE_ID_USER_FX2;
@@ -830,12 +920,27 @@ static void ClearQueue(Sampler& s) {
 }
 
 // Stop, kill and the end of a voice's data: not in use any more, queue dropped.
+// Empties the delay lines of a voice's delay modules: a voice that is stopped or set up again does not
+// play the tail of its last sound into the next one.
+static void ClearCustomDelays(Voice& v) {
+    if (!v.custom_delays) return;
+    for (uint32_t i = 0; i < v.rack->num_custom_gains; ++i) {
+        CustomDelay& d = v.custom_delays[i];
+        std::fill(d.line.begin(), d.line.end(), 0.0f);
+        std::fill(std::begin(d.lowpass_state), std::end(d.lowpass_state), 0.0f);
+        d.cursor = 0;
+        d.first = true;
+    }
+}
+
 static void EndVoice(Voice& v) {
     if (v.rack->kind == RackKind::Sampler) TraceSampler(v, "end");
     v.sampler.trace_active = false;
     v.state = 0;
     v.envelope_finished = false;
     ClearQueue(v.sampler);
+    memset(v.sampler.vag_history, 0, sizeof(v.sampler.vag_history)); // the next waveform starts afresh
+    ClearCustomDelays(v);
     for (uint32_t i = 0; i < v.rack->num_custom_gains; ++i) v.custom_gains[i].first = true;
     if (v.custom_meters) {
         for (uint32_t i = 0; i < v.rack->num_custom_gains; ++i) v.custom_meters[i].reset = true;
@@ -947,6 +1052,13 @@ static void SetupSampler(Voice& v, const OrbisNgs2WaveformFormat& format) {
         if (SetupAtrac9(v, format.configData)) s.decoder = Decoder::Atrac9;
         else if (custom_sampler) ReleaseAtrac9(v);
         break;
+    case ORBIS_NGS2_WAVEFORM_TYPE_VAG:
+        if (VagEnabled()) {
+            memset(s.vag_history, 0, sizeof(s.vag_history));
+            s.decoder = Decoder::Vag;
+            break;
+        }
+        [[fallthrough]];
     default:
         NGS2_WARN(16, "voice 0x%llx: waveform type 0x%x is not supported; voice is silent\n",
                   (unsigned long long)v.handle, format.waveformType);
@@ -1066,6 +1178,32 @@ static void DecodePcm(Sampler& s, const QueuedBlock& q, const uint8_t* data, uin
     PushSamples(s, q, out, n, channels);
 }
 
+// VAG: a frame of each channel in turn. Frames decode whole, whatever the pass's skipped and
+// wanted samples, so that the next one finds the history it was made with.
+static void DecodeVag(Sampler& s, const QueuedBlock& q, const uint8_t* data, uint32_t channels) {
+    const uint32_t group = PS4_VAG_FRAME_BYTES * channels;
+    uint32_t frames = std::min((q.block.dataSize - s.byte) / group, DecodeChunk / PS4_VAG_FRAME_SAMPLES);
+    if (q.block.numSamples) {
+        const uint32_t wanted = s.skip_left + (q.block.numSamples - s.pass_samples);
+        frames = std::min(frames, (wanted + PS4_VAG_FRAME_SAMPLES - 1) / PS4_VAG_FRAME_SAMPLES);
+    }
+    if (frames == 0) { // a partial group at the end
+        s.decoded_bytes += q.block.dataSize - s.byte;
+        s.byte = q.block.dataSize;
+        return;
+    }
+    float* out = g_ngs2.scratch;
+    for (uint32_t i = 0; i < frames; ++i) {
+        for (uint32_t c = 0; c < channels; ++c) {
+            ps4_vag_decode_frame(data + s.byte, s.vag_history[c],
+                                 out + (size_t)i * PS4_VAG_FRAME_SAMPLES * channels + c, channels);
+            s.byte += PS4_VAG_FRAME_BYTES;
+        }
+    }
+    s.decoded_bytes += (uint64_t)frames * group;
+    PushSamples(s, q, out, frames * PS4_VAG_FRAME_SAMPLES, channels);
+}
+
 static void DecodeAtrac9(Voice& v, const QueuedBlock& q, const uint8_t* data) {
     Sampler& s = v.sampler;
     const uint32_t left = q.block.dataSize - s.byte;
@@ -1117,6 +1255,7 @@ static bool DecodeStep(GuestContext* ctx, Voice& v) {
         return true;
     }
     if (s.decoder == Decoder::Atrac9) DecodeAtrac9(v, q, data);
+    else if (s.decoder == Decoder::Vag) DecodeVag(s, q, data, v.channels);
     else DecodePcm(s, q, data, v.channels);
     return true;
 }
@@ -1378,6 +1517,49 @@ static void ProcessCustomReverb(CustomReverb& reverb, uint32_t channels, uint32_
     }
 }
 
+static void ProcessCustomDelay(CustomDelay& d, uint32_t channels, const float* src, float* dst, uint32_t frames) {
+    if (!d.active) {
+        for (uint32_t c = 0; c < channels && src != dst; ++c)
+            std::copy_n(src + (size_t)c * MaxGrainSamples, frames, dst + (size_t)c * MaxGrainSamples);
+        return;
+    }
+    if (d.first) {
+        d.dry_now = d.dry;
+        d.wet_now = d.wet;
+        d.first = false;
+    }
+    const float dry_step = (d.dry - d.dry_now) / (float)frames;
+    const float wet_step = (d.wet - d.wet_now) / (float)frames;
+    for (uint32_t c = 0; c < channels; ++c) {
+        const float* in = src + (size_t)c * MaxGrainSamples;
+        float* out = dst + (size_t)c * MaxGrainSamples;
+        float dry = d.dry_now, wet = d.wet_now;
+        if (c == LfeChannel || (d.mask >> c & 1)) { // no delayed part, but the dry level still applies
+            for (uint32_t f = 0; f < frames; ++f) out[f] = in[f] * (dry += dry_step);
+            continue;
+        }
+        float low = d.lowpass_state[c];
+        uint32_t at = d.cursor;
+        for (uint32_t f = 0; f < frames; ++f) {
+            float delayed = 0.0f;
+            for (uint32_t t = 0; t < d.num_taps; ++t) {
+                const uint32_t tap = d.tap_frames[t];
+                const uint32_t from = at >= tap ? at - tap : at + d.length - tap;
+                delayed += d.tap_level[t] * d.line[(size_t)from * MaxChannels + c];
+            }
+            low = d.lowpass < 1.0f ? low + d.lowpass * (delayed - low) : delayed;
+            const float x = in[f];
+            d.line[(size_t)at * MaxChannels + c] = x * d.input[c] + low * d.feedback;
+            out[f] = x * (dry += dry_step) + low * (wet += wet_step);
+            if (++at == d.length) at = 0;
+        }
+        d.lowpass_state[c] = std::fabs(low) < 1e-20f ? 0.0f : low; // no denormals in a tail
+    }
+    d.cursor = (d.cursor + frames) % d.length;
+    d.dry_now = d.dry;
+    d.wet_now = d.wet;
+}
+
 static int16_t g_envelope_curves[6][257];
 static bool g_envelope_curves_ready;
 
@@ -1637,8 +1819,11 @@ static bool RenderSampler(GuestContext* ctx, System& sys, Voice& v, uint32_t fra
 
 // ---- Mixer voices ----
 
+static void ProcessUserFx(GuestContext* ctx, System& sys, Voice& v, uint32_t frames);
+
 static uint32_t SendMixer(GuestContext* ctx, System& sys, Voice& v, uint32_t frames,
                           std::unique_lock<std::mutex>& lock) {
+    if (v.user_fx && !(v.state & StatePaused)) ProcessUserFx(ctx, sys, v, frames);
     if (v.rack->rack_id == ORBIS_NGS2_RACK_ID_CUSTOM_SUBMIXER &&
         (!v.custom_mixer_ready || (v.state & (StatePlaying | StatePaused)) != StatePlaying)) return 0;
     if (v.rack->has_custom_filters && !v.custom_filters) {
@@ -1663,6 +1848,8 @@ static uint32_t SendMixer(GuestContext* ctx, System& sys, Voice& v, uint32_t fra
             }
         } else if (module_id == ORBIS_NGS2_CUSTOM_MODULE_ID_REVERB) {
             ProcessCustomReverb(v.custom_reverbs[m], v.channels, sys.option.sampleRate, src, dst, frames);
+        } else if (module_id == ORBIS_NGS2_CUSTOM_MODULE_ID_DELAY) {
+            ProcessCustomDelay(v.custom_delays[m], v.channels, src, dst, frames);
         } else if (module_id == ORBIS_NGS2_CUSTOM_MODULE_ID_USER_FX2) {
             const Fx2VoiceRuntime& fx = v.rack->fx2_modules[m].voices[v.voice_index];
             if (fx.active) {
@@ -2229,6 +2416,86 @@ static uint32_t ApplyCustomReverbParam(Voice& v, uint8_t* p, uint32_t id, uint16
     return 0;
 }
 
+static uint32_t ApplyCustomDelayParam(Voice& v, uint8_t* p, uint32_t id, uint16_t size) {
+    const uint32_t index = id & 0x1f;
+    if ((id & 0xe0) != 0 || index >= v.rack->num_custom_gains ||
+        v.rack->module_id[index] != ORBIS_NGS2_CUSTOM_MODULE_ID_DELAY) {
+        return ORBIS_NGS2_ERROR_INVALID_VOICE_CONTROL_ID;
+    }
+    if (size != sizeof(OrbisNgs2CustomVoiceDelayParam)) return ORBIS_NGS2_ERROR_INVALID_VOICE_CONTROL_SIZE;
+    CustomDelay& d = v.custom_delays[index];
+    OrbisNgs2CustomVoiceDelayParam param;
+    memcpy(&param, p, sizeof(param));
+    if (id & 0x8000) {
+        const OrbisNgs2VoiceParamHeader header = param.header;
+        param = d.params;
+        param.header = header;
+        memcpy(p, &param, sizeof(param));
+        return 0;
+    }
+    param.numTaps = std::min(param.numTaps, (uint32_t)ORBIS_NGS2_CUSTOM_DELAY_MAX_TAPS);
+    bool finite = std::isfinite(param.dryLevel) && std::isfinite(param.wetLevel) && std::isfinite(param.inputLevel) &&
+                  std::isfinite(param.feedbackLevel) && std::isfinite(param.lowpassFc);
+    for (uint32_t t = 0; t < param.numTaps; ++t)
+        finite = finite && std::isfinite(param.taps[t].level) && std::isfinite(param.taps[t].delayTime);
+    const bool mix = param.flags & ORBIS_NGS2_CUSTOM_DELAY_FLAG_INPUT_MIX;
+    for (uint32_t c = 0; mix && c < MaxChannels; ++c) finite = finite && std::isfinite(param.inputMixLevels[c]);
+    if (!finite) {
+        NGS2_WARN(16, "custom voice 0x%llx: delay parameter with a level or time that is not a number; kept the last one\n",
+                  (unsigned long long)v.handle);
+        return ORBIS_NGS2_ERROR_FAIL;
+    }
+
+    const auto level = [](float x) { return std::clamp(x, -1.0f, 1.0f); };
+    const float rate = (float)v.rack->sample_rate;
+    d.params = param;
+    d.dry = level(param.inputLevel) * level(param.dryLevel);
+    d.wet = level(param.inputLevel) * level(param.wetLevel);
+    d.mask = param.channelMask;
+    d.num_taps = param.numTaps;
+    uint32_t longest = 1;
+    float levels = 0.0f;
+    for (uint32_t t = 0; t < d.num_taps; ++t) {
+        const float ms = std::clamp(param.taps[t].delayTime, 0.0f, 20000.0f);
+        d.tap_frames[t] = std::max(1u, (uint32_t)std::lrintf(ms * 0.001f * rate));
+        d.tap_level[t] = level(param.taps[t].level);
+        longest = std::max(longest, d.tap_frames[t]);
+        levels += std::fabs(d.tap_level[t]);
+    }
+    // All the taps feed the line: above a loop gain of 1 the echo would grow without end.
+    d.feedback = level(param.feedbackLevel);
+    if (std::fabs(d.feedback) * levels > 0.99f) d.feedback = std::copysign(0.99f / levels, d.feedback);
+    d.lowpass = (param.flags & ORBIS_NGS2_CUSTOM_DELAY_FLAG_LOWPASS) && param.lowpassFc > 0.0f &&
+                        param.lowpassFc < 0.5f * rate
+                    ? 1.0f - std::exp(-6.28318530718f * param.lowpassFc / rate)
+                    : 1.0f;
+    for (uint32_t c = 0; c < MaxChannels; ++c) d.input[c] = mix ? level(param.inputMixLevels[c]) : 1.0f;
+    if (longest >= d.length) {
+        // A longer line keeps what the old one holds, oldest first: echoes already on their way go on.
+        const uint32_t new_length = longest + 1;
+        std::vector<float> grown((size_t)new_length * MaxChannels, 0.0f);
+        for (uint32_t i = 0; i < d.length; ++i) {
+            const uint32_t from = (d.cursor + i) % d.length;
+            std::copy_n(&d.line[(size_t)from * MaxChannels], MaxChannels, &grown[(size_t)i * MaxChannels]);
+        }
+        d.cursor = d.length % new_length;
+        d.length = new_length;
+        d.line.swap(grown);
+    }
+    d.active = true;
+
+    char line[512];
+    int n = snprintf(line, sizeof(line),
+                     "delay: dry %.3f wet %.3f input %.3f feedback %.3f lowpass %.0f Hz mask 0x%x flags 0x%x, %u taps:",
+                     (double)param.dryLevel, (double)param.wetLevel, (double)param.inputLevel,
+                     (double)param.feedbackLevel, (double)param.lowpassFc, param.channelMask, param.flags, d.num_taps);
+    for (uint32_t t = 0; t < d.num_taps && n >= 0 && (size_t)n < sizeof(line); ++t) // the title's values can be long
+        n += snprintf(line + n, sizeof(line) - (size_t)n, " %.3f at %.1f ms", (double)param.taps[t].level,
+                      (double)param.taps[t].delayTime);
+    NGS2_WARN(16, "custom voice 0x%llx: %s\n", (unsigned long long)v.handle, line);
+    return 0;
+}
+
 static uint32_t ApplyCustomFx2Param(GuestContext* ctx, Voice& v, uint8_t* p, uint32_t id, uint16_t size) {
     const uint32_t index = id & 0x1f;
     if ((id & 0xe0) != 0 || index >= v.rack->num_custom_gains ||
@@ -2363,8 +2630,10 @@ static void ApplyParam(GuestContext* ctx, Voice& v, const uint8_t* p, uint32_t i
             dest = nullptr;
         }
         v.ports[m.port].dest = dest;
-        v.ports[m.port].dest_input =
-            dest && dest->rack->rack_id == ORBIS_NGS2_RACK_ID_CUSTOM_SUBMIXER ? m.destInputId : 0;
+        v.ports[m.port].dest_input = dest && m.destInputId < dest->rack->max_custom_inputs ? m.destInputId : 0;
+        if (dest && v.ports[m.port].dest_input != m.destInputId)
+            NGS2_WARN(16, "voice 0x%llx: port %u patched to input %u of 0x%llx, which is mixed into its first input\n",
+                      (unsigned long long)v.handle, m.port, m.destInputId, (unsigned long long)m.destHandle);
         return;
     }
     case ORBIS_NGS2_VOICE_PARAM_EVENT: {
@@ -2436,6 +2705,7 @@ static void ApplyParam(GuestContext* ctx, Voice& v, const uint8_t* p, uint32_t i
         }
         v.input_channels = m.numInputChannels;
         v.channels = m.numOutputChannels;
+        ClearCustomDelays(v);
         for (uint32_t i = 0; i < v.rack->num_custom_gains; ++i) v.custom_gains[i].first = true;
         if (v.custom_filters) {
             for (uint32_t i = 0; i < v.rack->num_custom_gains; ++i) v.custom_filters[i].reset = true;
@@ -2449,6 +2719,41 @@ static void ApplyParam(GuestContext* ctx, Voice& v, const uint8_t* p, uint32_t i
         if (m.numIoChannels >= 1 && m.numIoChannels <= MaxChannels)
             v.input_channels = v.channels = m.numIoChannels;
         else NGS2_WARN(16, "submixer voice 0x%llx: %u channels rejected\n", (unsigned long long)v.handle, m.numIoChannels);
+        return;
+    } else if (kind == RackKind::Submixer && v.rack->rack_id == ORBIS_NGS2_RACK_ID_REVERB &&
+               id == ORBIS_NGS2_REVERB_VOICE_PARAM_SETUP) {
+        OrbisNgs2CustomSubmixerVoiceSetupParam m; // the same layout
+        if (!ReadParam(p, size, &m)) return;
+        if (m.numInputChannels == 0 || m.numInputChannels > m.numOutputChannels || m.numOutputChannels > MaxChannels) {
+            NGS2_WARN(16, "reverb voice 0x%llx: %u input / %u output channels are not modelled\n",
+                      (unsigned long long)v.handle, m.numInputChannels, m.numOutputChannels);
+            return;
+        }
+        v.input_channels = m.numInputChannels;
+        v.channels = m.numOutputChannels;
+        return;
+    } else if (kind == RackKind::Submixer && v.rack->rack_id == ORBIS_NGS2_RACK_ID_REVERB &&
+               id == ORBIS_NGS2_REVERB_VOICE_PARAM_I3DL2) {
+        OrbisNgs2CustomVoiceReverbParam m; // the same layout
+        if (!ReadParam(p, size, &m)) return;
+        if (ApplyCustomReverbParam(v, (uint8_t*)&m, ORBIS_NGS2_CUSTOM_VOICE_PARAM_REVERB, sizeof(m)))
+            NGS2_WARN(16, "reverb voice 0x%llx: parameter rejected\n", (unsigned long long)v.handle);
+        return;
+    } else if (kind == RackKind::Submixer && v.rack->rack_id == ORBIS_NGS2_RACK_ID_SUBMIXER &&
+               id == ORBIS_NGS2_SUBMIXER_VOICE_PARAM_USER_FX && v.rack->max_custom_inputs > 1) {
+        OrbisNgs2SubmixerVoiceUserFxParam m;
+        if (!ReadParam(p, size, &m)) return;
+        if (m.handler && !recomp_dispatch_find(m.handler)) {
+            NGS2_WARN(16, "submixer voice 0x%llx: effect at 0x%llx is not a guest function; ignored\n",
+                      (unsigned long long)v.handle, (unsigned long long)m.handler);
+            return;
+        }
+        if (m.handler != v.user_fx)
+            NGS2_WARN(64, "submixer voice 0x%llx: title effect at 0x%llx\n", (unsigned long long)v.handle,
+                      (unsigned long long)m.handler);
+        v.user_fx = m.handler;
+        std::copy_n(m.userData, 3, v.user_fx_data);
+        v.user_fx_idle = 0;
         return;
     } else if (kind == RackKind::Mastering) {
         switch (id) {
@@ -2800,6 +3105,10 @@ static OrbisNgs2Handle RegisterRack(System& sys, uint32_t rack_id, const OrbisNg
         InitEnvelopeCurves();
         rack.envelopes.resize((size_t)rack.num_custom_gains * norm.maxVoices);
     }
+    const bool has_custom_delays = std::find(rack.module_id, rack.module_id + rack.num_custom_gains,
+                                             ORBIS_NGS2_CUSTOM_MODULE_ID_DELAY) !=
+                                   rack.module_id + rack.num_custom_gains;
+    if (has_custom_delays) rack.delays.resize((size_t)rack.num_custom_gains * norm.maxVoices);
     if (has_custom_reverbs) {
         rack.reverbs.resize((size_t)rack.num_custom_gains * norm.maxVoices);
         constexpr float comb_delays[ReverbCombCount] = {0.0297f, 0.0371f, 0.0411f, 0.0437f,
@@ -2840,6 +3149,8 @@ static OrbisNgs2Handle RegisterRack(System& sys, uint32_t rack_id, const OrbisNg
             v.custom_envelopes = rack.envelopes.data() + (size_t)i * rack.num_custom_gains;
         if (has_custom_reverbs)
             v.custom_reverbs = rack.reverbs.data() + (size_t)i * rack.num_custom_gains;
+        if (has_custom_delays)
+            v.custom_delays = rack.delays.data() + (size_t)i * rack.num_custom_gains;
         if (rack.meter_history_per_voice) {
             v.custom_meters = rack.meters.data() + (size_t)i * rack.num_custom_gains;
             size_t history_offset = (size_t)i * rack.meter_history_per_voice;
@@ -2941,6 +3252,84 @@ static uint32_t ProcessFx2(GuestContext* ctx, System& sys, Voice& voice, uint32_
     }
     fx.flags = 0;
     return 0;
+}
+
+// Runs the title's own effect on a submixer's mixed input. Its handler gets 16 channel pointers, 8
+// of the bus and 8 of its side chain (the second input, silent without a patch): a ducking
+// compressor reads the last 8, and with an array of 8 would follow whatever lies behind it. The
+// channels are copied to and from guest memory in the system's context buffer. g_ngs2.mtx stays
+// held: other threads' voice controls wait for the render, as they do without effects, and find no
+// voice half mixed.
+static void ProcessUserFx(GuestContext* ctx, System& sys, Voice& v, uint32_t frames) {
+    constexpr uint32_t Inputs = 2, Pointers = Inputs * MaxChannels;
+    constexpr uint32_t IdleRenders = 1024; // no signal for so long: nothing is left in the effect
+    float peak = 0.0f;
+    for (uint32_t c = 0; c < v.channels; ++c) {
+        const float* in = v.input + (size_t)c * MaxGrainSamples;
+        for (uint32_t f = 0; f < frames; ++f) peak = std::max(peak, std::fabs(in[f]));
+    }
+    if (peak == 0.0f && v.user_fx_idle >= IdleRenders) return;
+
+    Perf& perf = g_ngs2.perf;
+    ++perf.total.user_fx_calls;
+    ++perf.user_fx_calls;
+    const uint32_t stride = sys.option.maxGrainSamples;
+    const uint64_t audio = (sys.buffer_addr + sizeof(OrbisNgs2SystemInfo) + 63) & ~uint64_t{63};
+    const uint64_t pointers = audio + (uint64_t)Pointers * stride * sizeof(float);
+    const uint64_t context = pointers + Pointers * sizeof(uint64_t);
+    const uint64_t end = context + sizeof(OrbisNgs2UserFxProcessContext);
+    uint8_t* bytes = GuestRange(ctx, audio, end - audio);
+    if (!bytes || frames > stride || end - sys.buffer_addr > sys.buffer_size || !GuestBufferHandlerStackValid(ctx)) {
+        NGS2_WARN(8, "submixer voice 0x%llx: no room for its effect's buffers; not run\n", (unsigned long long)v.handle);
+        ++perf.total.user_fx_errors;
+        ++perf.user_fx_errors;
+        return;
+    }
+    const uint64_t start = MonotonicUs();
+    auto* samples = (float*)bytes;
+    auto* channel = (uint64_t*)(bytes + (pointers - audio));
+    for (uint32_t p = 0; p < Pointers; ++p) {
+        float* to = samples + (size_t)p * stride;
+        if (p % MaxChannels < v.channels) std::copy_n(v.input + (size_t)p * MaxGrainSamples, frames, to);
+        else std::fill_n(to, frames, 0.0f);
+        channel[p] = audio + (uint64_t)p * stride * sizeof(float);
+    }
+    auto* process = (OrbisNgs2UserFxProcessContext*)(bytes + (context - audio));
+    *process = {};
+    process->channelData = pointers;
+    std::copy_n(v.user_fx_data, 3, process->userData);
+    process->numChannels = v.channels;
+    process->numGrainSamples = frames;
+    process->sampleRate = sys.option.sampleRate;
+
+    {
+        struct InUserFx {
+            InUserFx() { t_in_user_fx = true; }
+            ~InUserFx() { t_in_user_fx = false; }
+        } in_user_fx;
+        recomp_shim_call_guest(ctx, v.user_fx, 0, context, 0, 0, 0);
+    }
+
+    float out_peak = 0.0f;
+    bool finite = true;
+    for (uint32_t c = 0; c < v.channels; ++c) {
+        for (uint32_t f = 0; f < frames; ++f) {
+            const float x = std::fabs(samples[(size_t)c * stride + f]);
+            finite &= x <= 3.4e38f; // false for NaN and infinity
+            out_peak = std::max(out_peak, x);
+        }
+    }
+    if (finite) {
+        for (uint32_t c = 0; c < v.channels; ++c)
+            std::copy_n(samples + (size_t)c * stride, frames, v.input + (size_t)c * MaxGrainSamples);
+    } else {
+        NGS2_WARN(8, "submixer voice 0x%llx: its effect made samples that are not numbers; dropped\n",
+                  (unsigned long long)v.handle);
+        ++perf.total.user_fx_errors;
+        ++perf.user_fx_errors;
+    }
+    v.user_fx_idle = peak == 0.0f && out_peak < 1e-7f ? v.user_fx_idle + 1 : 0;
+    perf.user_fx_us += MonotonicUs() - start;
 }
 
 static int32_t SetupFx2Rack(GuestContext* ctx, Rack& rack, std::unique_lock<std::mutex>& lock) {
@@ -3047,6 +3436,7 @@ static void ReleaseRack(Rack& rack) {
 extern "C" {
 
 void shim_sceNgs2SystemCreateWithAllocator(GuestContext *ctx) {
+    NGS2_REFUSE_IN_USER_FX("sceNgs2SystemCreateWithAllocator");
     if (!ctx->rdi || !ctx->rsi || !ctx->rdx) {
         ctx->rax = (uint64_t)ORBIS_NGS2_ERROR_INVALID_OUT_ADDRESS;
         SHIM_RETURN();
@@ -3097,6 +3487,7 @@ void shim_sceNgs2SystemCreateWithAllocator(GuestContext *ctx) {
 
 // sceNgs2SystemCreate(option, bufferInfo, outHandle): the context lives in the caller's buffer.
 void shim_sceNgs2SystemCreate(GuestContext *ctx) {
+    NGS2_REFUSE_IN_USER_FX("sceNgs2SystemCreate");
     uint64_t opt_addr = ctx->rdi;
     uint64_t info_addr = ctx->rsi;
     uint64_t out_h_addr = ctx->rdx;
@@ -3126,6 +3517,7 @@ void shim_sceNgs2SystemCreate(GuestContext *ctx) {
 }
 
 void shim_sceNgs2SystemDestroy(GuestContext *ctx) {
+    NGS2_REFUSE_IN_USER_FX("sceNgs2SystemDestroy");
     OrbisNgs2Handle h = (OrbisNgs2Handle)ctx->rdi;
     const uint64_t out_addr = ctx->rsi;
     if (out_addr && !GuestRange(ctx, out_addr, sizeof(OrbisNgs2ContextBufferInfo))) {
@@ -3178,6 +3570,7 @@ void shim_sceNgs2SystemDestroy(GuestContext *ctx) {
 }
 
 void shim_sceNgs2SystemSetGrainSamples(GuestContext *ctx) {
+    NGS2_REFUSE_IN_USER_FX("sceNgs2SystemSetGrainSamples");
     OrbisNgs2Handle h = (OrbisNgs2Handle)ctx->rdi;
     uint32_t grain = (uint32_t)ctx->rsi;
     std::lock_guard<std::mutex> lock(g_ngs2.mtx);
@@ -3206,6 +3599,10 @@ void shim_sceNgs2SystemRender(GuestContext *ctx) {
     uint64_t buffers_addr = ctx->rsi;
     uint32_t num_buffers = (uint32_t)ctx->rdx;
 
+    if (t_in_user_fx) {
+        ctx->rax = (uint64_t)ORBIS_NGS2_ERROR_FAIL;
+        SHIM_RETURN();
+    }
     std::unique_lock<std::mutex> lock(g_ngs2.mtx);
     auto it = g_ngs2.systems.find(h);
     if (it == g_ngs2.systems.end()) {
@@ -3260,18 +3657,24 @@ void shim_sceNgs2SystemRender(GuestContext *ctx) {
     perf.render_us += end - start;
     perf.render_max_us = std::max(perf.render_max_us, end - start);
     if (!perf.window_start_us) perf.window_start_us = start;
-    char line[512];
+    char line[640];
     line[0] = 0;
     if (end - perf.window_start_us >= PerfWindowUs) {
         const double secs = (double)(end - perf.window_start_us) / 1e6;
+        char effects[128];
+        effects[0] = 0;
+        if (perf.user_fx_calls)
+            snprintf(effects, sizeof(effects), ", %.1f title effects per render (%.0f us), %llu of them failed",
+                     (double)perf.user_fx_calls / (double)perf.renders,
+                     (double)perf.user_fx_us / (double)perf.renders, (unsigned long long)perf.user_fx_errors);
         snprintf(line, sizeof(line),
                  "[ngs2] perf: %.2f s, %llu renders (expected %.1f), render avg %.0f us max %llu us, up to %u voices "
-                 "playing, %llu voice underruns (streams ran dry), %llu ATRAC9 errors, %llu blocks dropped\n",
+                 "playing, %llu voice underruns (streams ran dry), %llu ATRAC9 errors, %llu blocks dropped%s\n",
                  secs, (unsigned long long)perf.renders,
                  secs * sys.option.sampleRate / sys.option.numGrainSamples,
                  (double)perf.render_us / (double)perf.renders, (unsigned long long)perf.render_max_us,
                  perf.playing_max, (unsigned long long)perf.voice_underruns, (unsigned long long)perf.atrac9_errors,
-                 (unsigned long long)perf.dropped_blocks);
+                 (unsigned long long)perf.dropped_blocks, effects);
         const Ps4Ngs2Perf total = perf.total;
         perf = Perf{};
         perf.total = total;
@@ -3284,6 +3687,7 @@ void shim_sceNgs2SystemRender(GuestContext *ctx) {
 }
 
 void shim_sceNgs2RackCreateWithAllocator(GuestContext *ctx) {
+    NGS2_REFUSE_IN_USER_FX("sceNgs2RackCreateWithAllocator");
     OrbisNgs2Handle sys_h = (OrbisNgs2Handle)ctx->rdi;
     uint32_t rack_id = (uint32_t)ctx->rsi;
     uint64_t opt_addr = ctx->rdx;
@@ -3382,6 +3786,7 @@ void shim_sceNgs2RackCreateWithAllocator(GuestContext *ctx) {
 }
 
 void shim_sceNgs2RackDestroy(GuestContext *ctx) {
+    NGS2_REFUSE_IN_USER_FX("sceNgs2RackDestroy");
     OrbisNgs2Handle h = (OrbisNgs2Handle)ctx->rdi;
     const uint64_t out_addr = ctx->rsi;
     if (out_addr && !GuestRange(ctx, out_addr, sizeof(OrbisNgs2ContextBufferInfo))) {
@@ -3427,6 +3832,7 @@ void shim_sceNgs2RackDestroy(GuestContext *ctx) {
 }
 
 void shim_sceNgs2RackGetVoiceHandle(GuestContext *ctx) {
+    NGS2_REFUSE_IN_USER_FX("sceNgs2RackGetVoiceHandle");
     OrbisNgs2Handle rack_h = (OrbisNgs2Handle)ctx->rdi;
     uint32_t voice_idx = (uint32_t)ctx->rsi;
     uint64_t out_h_addr = ctx->rdx;
@@ -3458,6 +3864,11 @@ void shim_sceNgs2RackGetVoiceHandle(GuestContext *ctx) {
 void shim_sceNgs2VoiceControl(GuestContext *ctx) {
     OrbisNgs2Handle v_h = (OrbisNgs2Handle)ctx->rdi;
     uint64_t param_addr = ctx->rsi;
+    if (t_in_user_fx) {
+        NGS2_WARN(4, "sceNgs2VoiceControl from a title's effect; refused\n");
+        ctx->rax = (uint64_t)ORBIS_NGS2_ERROR_FAIL;
+        SHIM_RETURN();
+    }
 
     std::lock_guard<std::mutex> lock(g_ngs2.mtx);
     auto it = g_ngs2.voices.find(v_h);
@@ -3541,6 +3952,12 @@ void shim_sceNgs2VoiceControl(GuestContext *ctx) {
                 ctx->rax = err;
                 SHIM_RETURN();
             }
+        } else if (v.rack->rack_id == ORBIS_NGS2_RACK_ID_CUSTOM_SUBMIXER && v.rack->kind == RackKind::Submixer &&
+                   v.custom_delays && (header.id & 0xffff7f00u) == ORBIS_NGS2_CUSTOM_VOICE_PARAM_DELAY) {
+            if (const uint32_t err = ApplyCustomDelayParam(v, p, header.id, header.size)) {
+                ctx->rax = err;
+                SHIM_RETURN();
+            }
         } else {
             ApplyParam(ctx, v, p, header.id, header.size);
         }
@@ -3560,6 +3977,10 @@ void shim_sceNgs2VoiceGetState(GuestContext *ctx) {
     size_t state_sz = (size_t)ctx->rdx;
 
     uint8_t* dst = state_sz >= sizeof(OrbisNgs2VoiceState) ? GuestRange(ctx, state_addr, state_sz) : nullptr;
+    if (t_in_user_fx) {
+        ctx->rax = (uint64_t)ORBIS_NGS2_ERROR_FAIL;
+        SHIM_RETURN();
+    }
     if (!dst) {
         ctx->rax = (uint64_t)ORBIS_NGS2_ERROR_INVALID_OUT_ADDRESS;
         SHIM_RETURN();
@@ -3634,6 +4055,10 @@ void shim_sceNgs2VoiceGetStateFlags(GuestContext *ctx) {
     OrbisNgs2Handle v_h = (OrbisNgs2Handle)ctx->rdi;
     uint64_t flags_addr = ctx->rsi;
 
+    if (t_in_user_fx) {
+        ctx->rax = (uint64_t)ORBIS_NGS2_ERROR_FAIL;
+        SHIM_RETURN();
+    }
     if (!flags_addr) {
         ctx->rax = (uint64_t)ORBIS_NGS2_ERROR_INVALID_OUT_ADDRESS;
         SHIM_RETURN();
@@ -3696,6 +4121,7 @@ void shim_sceNgs2GetWaveformFrameInfo(GuestContext *ctx) {
         case ORBIS_NGS2_WAVEFORM_TYPE_PCM_I16L: bytes_per_sample = 2; break;
         case ORBIS_NGS2_WAVEFORM_TYPE_PCM_I24L: bytes_per_sample = 3; break;
         case ORBIS_NGS2_WAVEFORM_TYPE_PCM_F32L: bytes_per_sample = 4; break;
+        case ORBIS_NGS2_WAVEFORM_TYPE_VAG: bytes_per_sample = 0; break;
         default:
             ctx->rax = ORBIS_NGS2_ERROR_UNKNOWN_WAVEFORM_FORMAT;
             SHIM_RETURN();
@@ -3703,6 +4129,10 @@ void shim_sceNgs2GetWaveformFrameInfo(GuestContext *ctx) {
         values[0] = format.numChannels * bytes_per_sample;
         values[1] = values[2] = 1;
         values[3] = 0;
+        if (format.waveformType == ORBIS_NGS2_WAVEFORM_TYPE_VAG) { // one frame of every channel
+            values[0] = format.numChannels * PS4_VAG_FRAME_BYTES;
+            values[1] = values[3] = PS4_VAG_FRAME_SAMPLES;
+        }
     }
 
     const uint64_t addresses[4] = {ctx->rsi, ctx->rdx, ctx->rcx, ctx->r8};
@@ -3776,6 +4206,7 @@ void shim_sceNgs2CalcWaveformBlock(GuestContext *ctx) {
 // sceNgs2RackCreate(systemHandle, rackId, option, bufferInfo, outHandle): the context lives in
 // the caller's buffer.
 void shim_sceNgs2RackCreate(GuestContext *ctx) {
+    NGS2_REFUSE_IN_USER_FX("sceNgs2RackCreate");
     OrbisNgs2Handle sys_h = (OrbisNgs2Handle)ctx->rdi;
     uint32_t rack_id = (uint32_t)ctx->rsi;
     uint64_t opt_addr = ctx->rdx;
@@ -3891,6 +4322,7 @@ void shim_sceNgs2RackQueryBufferSize(GuestContext *ctx) {
 }
 
 void shim_sceNgs2SystemGetInfo(GuestContext *ctx) {
+    NGS2_REFUSE_IN_USER_FX("sceNgs2SystemGetInfo");
     OrbisNgs2Handle h = (OrbisNgs2Handle)ctx->rdi;
     uint64_t info_addr = ctx->rsi;
     size_t sz = (size_t)ctx->rdx;
@@ -3921,6 +4353,7 @@ void shim_sceNgs2SystemGetInfo(GuestContext *ctx) {
 }
 
 void shim_sceNgs2RackGetInfo(GuestContext *ctx) {
+    NGS2_REFUSE_IN_USER_FX("sceNgs2RackGetInfo");
     OrbisNgs2Handle h = (OrbisNgs2Handle)ctx->rdi;
     uint64_t info_addr = ctx->rsi;
     size_t sz = (size_t)ctx->rdx;
@@ -3970,6 +4403,7 @@ void shim_sceNgs2RackUnlock(GuestContext *ctx) {
 }
 
 void shim_sceNgs2VoiceGetOwner(GuestContext *ctx) {
+    NGS2_REFUSE_IN_USER_FX("sceNgs2VoiceGetOwner");
     OrbisNgs2Handle v_h = (OrbisNgs2Handle)ctx->rdi;
     uint64_t out_rack_addr = ctx->rsi;
     uint64_t out_voice_id_addr = ctx->rdx;
@@ -3989,6 +4423,7 @@ void shim_sceNgs2VoiceGetOwner(GuestContext *ctx) {
 }
 
 void shim_sceNgs2SystemSetUserData(GuestContext *ctx) {
+    NGS2_REFUSE_IN_USER_FX("sceNgs2SystemSetUserData");
     OrbisNgs2Handle h = (OrbisNgs2Handle)ctx->rdi;
     std::lock_guard<std::mutex> lock(g_ngs2.mtx);
     auto it = g_ngs2.systems.find(h);
@@ -3998,6 +4433,7 @@ void shim_sceNgs2SystemSetUserData(GuestContext *ctx) {
 }
 
 void shim_sceNgs2SystemGetUserData(GuestContext *ctx) {
+    NGS2_REFUSE_IN_USER_FX("sceNgs2SystemGetUserData");
     OrbisNgs2Handle h = (OrbisNgs2Handle)ctx->rdi;
     if (ctx->rsi) {
         std::lock_guard<std::mutex> lock(g_ngs2.mtx);
@@ -4009,6 +4445,7 @@ void shim_sceNgs2SystemGetUserData(GuestContext *ctx) {
 }
 
 void shim_sceNgs2RackSetUserData(GuestContext *ctx) {
+    NGS2_REFUSE_IN_USER_FX("sceNgs2RackSetUserData");
     OrbisNgs2Handle h = (OrbisNgs2Handle)ctx->rdi;
     std::lock_guard<std::mutex> lock(g_ngs2.mtx);
     auto it = g_ngs2.racks.find(h);
@@ -4018,6 +4455,7 @@ void shim_sceNgs2RackSetUserData(GuestContext *ctx) {
 }
 
 void shim_sceNgs2RackGetUserData(GuestContext *ctx) {
+    NGS2_REFUSE_IN_USER_FX("sceNgs2RackGetUserData");
     OrbisNgs2Handle h = (OrbisNgs2Handle)ctx->rdi;
     if (ctx->rsi) {
         std::lock_guard<std::mutex> lock(g_ngs2.mtx);
