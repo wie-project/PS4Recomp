@@ -16218,6 +16218,14 @@ void DrawEncode(DrawRec& r) {
     }
     if (r.check) CheckFill(*r.check, table_stages, 2, r.table_snap, refreshed, args.name, args.index_base, args.count);
     if (refreshed && !RefreshVertexInputs(r, vs, vs_ud)) return;
+    // Indices the CPU reads (a RectList or triangle expansion, an emulated primitive, an unaligned
+    // index buffer) wait here for GPU work that writes them. Here, not with the hazards below: the
+    // drain ends the open pass, and the choice to join that pass (can_subsume_open) and the formats
+    // taken from it come after this point.
+    if (!indirect && args.indexed &&
+        (r.tri || (rs.raster.prim == PrimitiveType::RectList && vs->rect) || rs.raster.needs_emulation ||
+         ((args.index_base + (uint64_t)args.index_offset * (args.index_type == 1 ? 4 : 2)) & 3)))
+        SettleCpuIndices(args);
     {
 
         PassKey key;
@@ -16611,10 +16619,6 @@ void DrawEncode(DrawRec& r) {
             PrepareDepthCompanions(vs, vs_flat);
             if (ps) PrepareDepthCompanions(ps, ps_flat);
         }
-        if (!indirect && args.indexed &&
-            (rect || rs.raster.needs_emulation ||
-             ((args.index_base + (uint64_t)args.index_offset * (args.index_type == 1 ? 4 : 2)) & 3)))
-            SettleCpuIndices(args);
         const uint64_t arena_taken = S.arena.taken; // of the argument, index and capture memory below
         // ---- index data / primitive emulation
         MTLPrimitiveType prim = (MTLPrimitiveType)rs.raster.mtl_primitive;
