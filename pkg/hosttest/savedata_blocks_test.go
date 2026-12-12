@@ -10,6 +10,7 @@ func TestSaveDataBlocks(t *testing.T) {
 	bin := buildHostCFlags(t, "savedata_blocks", []string{"-Wno-unused-but-set-variable"},
 		"../runtime/modules/libSceSaveData/ps4_savedata.c",
 		"../runtime/core/ps4_sfo.c",
+		"../runtime/core/ps4_quit.c",
 	)
 	runHostCases(t, bin, []string{"eight_small_saves", "size_is_kept", "unknown_size_is_small"})
 }

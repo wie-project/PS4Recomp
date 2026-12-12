@@ -18,7 +18,7 @@ func TestMemoryPoolVirtualQuery(t *testing.T) {
 	bin := filepath.Join(t.TempDir(), "memory-pool-query")
 	cmd := exec.Command(clang, "-std=gnu11", "-O2", "-Wl,-dead_strip",
 		"-Icore", "-Ikernel/memory", "-Ikernel/syscalls", "-Ikernel/vfs", "-Imodules/libkernel",
-		"../../tests/memory_pool_query_test/main.c", "core/recomp_runtime.c",
+		"../../tests/memory_pool_query_test/main.c", "core/recomp_runtime.c", "core/ps4_quit.c",
 		"kernel/memory/ps4_direct_mem.c", "-o", bin)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("compile memory pool regression: %v\n%s", err, out)
