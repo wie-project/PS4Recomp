@@ -93,6 +93,7 @@
 #include "ps4_gnm_pipeline_state.h"
 #include "ps4_gnm_prepare.h"
 #include "ps4_gnm_prepare_threads.h"
+#include "ps4_gnm_prepare_total.h"
 #include "ps4_gnm_guest_record.h"
 #include "ps4_gnm_compile_options.h"
 #include "ps4_gnm_library_store.h"
@@ -3705,19 +3706,40 @@ uint32_t StoreStage(uint32_t hw) {
                              : 0;
 }
 
-// Work done before the game draws: one phase of it, counted by the card in the window's corner.
+// The work before the game draws, counted once before it starts (ps4_gnm_prepare_total.h): the card in the
+// window's corner and the terminal show done / total, and the total does not change.
+ps4gnm_prepare_total::Plan& g_plan = *new ps4gnm_prepare_total::Plan;
+struct PrepareWork {
+    std::vector<uint8_t> missing, pack; // texts of earlier sessions without a library; prepare.pack
+    size_t missing_phase = ps4gnm_prepare_total::Plan::kPhases, pack_phase = ps4gnm_prepare_total::Plan::kPhases,
+           guest_phase = ps4gnm_prepare_total::Plan::kPhases, pipelines_phase = ps4gnm_prepare_total::Plan::kPhases;
+};
+PrepareWork& g_prep = *new PrepareWork;
+
+// The card and, every 10 s and at the end, the terminal.
+void ShowPrepare(bool last) {
+    static double next_line = 0;
+    const size_t done = g_plan.Done(), total = g_plan.Total();
+    ps4gnm_compile::g_status.warm_done.store((uint32_t)done, std::memory_order_relaxed);
+    const double now = CFAbsoluteTimeGetCurrent();
+    if (total && (now >= next_line || (last && done == total))) {
+        next_line = now + 10.0;
+        char line[128];
+        ps4gnm_prepare_total::Line(line, sizeof(line), done, total);
+        fprintf(stderr, "%s\n", line);
+    }
+}
+
+// One phase of the work before the game draws (phase: its index in g_plan).
 template <class RunFn>
-void PreparePhase(const char* what, RunFn run) {
-    auto& st = ps4gnm_compile::g_status;
+void PreparePhase(const char* what, size_t phase, RunFn run) {
     const double t0 = CFAbsoluteTimeGetCurrent();
-    size_t total = 0, done = 0;
     const ps4gnm_prepare::Progress p = run([&](const ps4gnm_prepare::Progress& q) {
-        const size_t t = q.total - q.present, d = q.stored + q.failed;
-        st.warm_total.fetch_add((uint32_t)t - (uint32_t)total, std::memory_order_relaxed);
-        st.warm_done.fetch_add((uint32_t)d - (uint32_t)done, std::memory_order_relaxed);
-        total = t;
-        done = d;
+        g_plan.Report(phase, q.present + q.stored + q.failed); // found done counts as done
+        ShowPrepare(false);
     });
+    g_plan.Finish(phase);
+    ShowPrepare(true);
     if (p.stored || p.failed)
         fprintf(stderr, "[gnm-draw] prepared before play: %zu %s (%zu failed) in %.1f s\n", p.stored, what, p.failed,
                 CFAbsoluteTimeGetCurrent() - t0);
@@ -3869,17 +3891,17 @@ void OpenGuestRecord(const std::string& title_dir) {
 
 // Before the game draws: translates the recorded shaders this build has not translated yet (a new build, or
 // sessions of another machine or source tree merged into the record), and compiles the texts that are new.
-void PrepareGuestTexts() {
+// The recorded programs this build has something to translate for, each as the indices of all its permutations
+// (in order: one may have been translated beside the earlier ones, gcn_compile_desc.pool); programs gets one item
+// each (for pg::Order), texts the number of texts they make (permutations and their variants).
+std::vector<std::vector<size_t>> GuestWork(const ps4gnm_guest::Contents& c, std::vector<ps4gnm_guest::Item>* programs_out,
+                                           size_t* texts) {
     namespace pg = ps4gnm_guest;
-    namespace sc = ps4gnm_shader_cache;
-    if (PrepareOff() || !g_guest.Enabled()) return;
-    const double t0 = CFAbsoluteTimeGetCurrent();
-    const pg::Contents c = g_guest.Snapshot();
     const auto have = c.texts.find(g_guest.abi());
     // the programs with something to translate; all of a program's permutations then, in order: one may have
     // been translated beside the earlier ones (gcn_compile_desc.pool)
     std::map<pg::Id, std::vector<size_t>> by_program;
-    std::vector<pg::Item> programs;
+    std::vector<pg::Item>& programs = *programs_out;
     for (size_t i = 0; i < c.shaders.size(); ++i) {
         const pg::Shader& s = c.shaders[i];
         if (s.code_addr && c.Code(s)) by_program[pg::Id{s.code_hash[0], s.code_hash[1]}].push_back(i);
@@ -3891,7 +3913,7 @@ void PrepareGuestTexts() {
         auto it = variants.find(id);
         return it == variants.end() ? none : it->second;
     };
-    std::vector<const std::vector<size_t>*> work;
+    std::vector<std::vector<size_t>> work;
     for (const auto& [prog, list] : by_program) {
         // translated by this build, and its library is there (a record copied to another cache: it is not)
         const auto ready = [&](const pg::Id& id) {
@@ -3911,9 +3933,32 @@ void PrepareGuestTexts() {
             for (const pg::Variant* v : variants_of(c.shaders[i].id)) all = all && ready(v->id);
         }
         if (all) continue;
-        work.push_back(&list);
+        work.push_back(list);
+        std::vector<size_t> variants_per;
+        for (size_t i : list) variants_per.push_back(variants_of(c.shaders[i].id).size());
+        *texts += ps4gnm_prepare_total::RecordedTexts(variants_per);
         programs.push_back({c.shaders[list[0]].id, c.shaders[list[0]].code_size});
     }
+    return work;
+}
+
+void PrepareGuestTexts() {
+    namespace pg = ps4gnm_guest;
+    namespace sc = ps4gnm_shader_cache;
+    if (PrepareOff() || !g_guest.Enabled()) return;
+    const double t0 = CFAbsoluteTimeGetCurrent();
+    const pg::Contents c = g_guest.Snapshot();
+    const auto have = c.texts.find(g_guest.abi());
+    std::unordered_map<pg::Id, std::vector<const pg::Variant*>, pg::IdHash> variants; // by what they are made of
+    for (const pg::Variant& v : c.variants) variants[v.base].push_back(&v);
+    const auto variants_of = [&](const pg::Id& id) -> const std::vector<const pg::Variant*>& {
+        static const std::vector<const pg::Variant*>& none = *new std::vector<const pg::Variant*>;
+        auto it = variants.find(id);
+        return it == variants.end() ? none : it->second;
+    };
+    std::vector<pg::Item> programs;
+    size_t planned_texts = 0;
+    const std::vector<std::vector<size_t>> work = GuestWork(c, &programs, &planned_texts);
     if (work.empty()) return;
     const std::vector<size_t> order = pg::Order(programs, c.uses);
     std::atomic<size_t> next{0};
@@ -3926,7 +3971,7 @@ void PrepareGuestTexts() {
             for (size_t at; (at = next.fetch_add(1)) < order.size();) {
                 @autoreleasepool {
                     std::map<pg::Id, gcn_shader*> made;
-                    for (size_t i : *work[order[at]]) {
+                    for (size_t i : work[order[at]]) {
                         const pg::Shader& s = c.shaders[i];
                         pg::Replay rp;
                         rp.s = &s;
@@ -3994,7 +4039,7 @@ void PrepareGuestTexts() {
     if (!pack.empty())
     {
         TunedPhase tp("shaders");
-        PreparePhase("recorded shaders", [&](auto tick) {
+        PreparePhase("recorded shaders", g_prep.guest_phase, [&](auto tick) {
             return ps4gnm_prepare::Run(S.dev, pack, 0, 0, tick, true, tp.ctl.get());
         });
     }
@@ -4028,42 +4073,81 @@ std::vector<std::string> GuestPipelineStates(std::vector<ps4gnm_guest::Id>* ids)
     return out;
 }
 
-// Before the game draws, with the calling thread waiting: compiles the libraries of shaders earlier
-// sessions met whose library never reached the store (a killed process, a quit that ran out of time;
-// without this they are compiled in the next session's frames, and lost again), then those of the pack
-// <title cache>/prepare.pack (ps4_gnm_prepare.h). Nothing to do costs listing two directories.
-// PS4_GNM_NO_PREPARE=1: not at all.
-void PrepareTexts(const std::string& title_dir) {
-    if (PrepareOff()) return;
-    std::vector<uint8_t> pack = ps4gnm_prepare::MissingTexts(S.msl_cache_dir);
-    if (!pack.empty()) {
-        TunedPhase tp("shaders");
-        PreparePhase("shaders of earlier sessions", [&](auto tick) {
-            return ps4gnm_prepare::Run(S.dev, pack, 0, 0, tick, true, tp.ctl.get());
-        });
-    }
-    if (ps4gnm_prepare::ReadFile(title_dir + "/prepare.pack", &pack) && !pack.empty()) {
-        TunedPhase tp("shaders");
-        PreparePhase("shaders", [&](auto tick) { return ps4gnm_prepare::Run(S.dev, pack, 0, 0, tick, false, tp.ctl.get()); });
-    }
-}
-
-// The same for the pipelines of <msl cache>/pipelines.rec that the pipeline archive does not hold.
-void PreparePipelines() {
-    if (PrepareOff() || !ps4gnm_pso_archive::Enabled() || ps4gnm_pso_archive::LookupOnly()) return;
-    // those of the guest record (in order of use), then the others
-    std::vector<ps4gnm_guest::Id> ids;
-    std::vector<std::string> states = GuestPipelineStates(&ids);
+// The pipelines to build before play: those of the guest record (in order of use), then the others of
+// <msl cache>/pipelines.rec, each once.
+std::vector<std::string> PipelineStatesToPrepare(std::vector<ps4gnm_guest::Id>* ids) {
+    std::vector<std::string> states = GuestPipelineStates(ids);
     std::unordered_set<std::string> listed(states.begin(), states.end());
     std::vector<uint8_t> rec;
     ps4gnm_prepare::ReadFile(S.msl_cache_dir + "/pipelines.rec", &rec);
     for (std::string& r : ps4gnm_pipeline_state::Records(rec.data(), rec.size()))
         if (listed.insert(r).second) states.push_back(std::move(r));
+    return states;
+}
+
+// Counts all the work before play once, before any of it starts (g_plan): texts of earlier sessions, the
+// pack, recorded shaders to translate, pipelines to build. What is already there counts as done as soon
+// as its phase finds it.
+void PlanPrepare(const std::string& title_dir) {
+    namespace pt = ps4gnm_prepare_total;
+    if (PrepareOff()) return;
+    g_prep.missing = ps4gnm_prepare::MissingTexts(S.msl_cache_dir);
+    if (!ps4gnm_prepare::ReadFile(title_dir + "/prepare.pack", &g_prep.pack)) g_prep.pack.clear();
+    g_prep.missing_phase = g_plan.Add(pt::CountTexts(g_prep.missing));
+    g_prep.pack_phase = g_plan.Add(pt::CountTexts(g_prep.pack));
+    size_t guest_texts = 0;
+    if (g_guest.Enabled()) {
+        std::vector<ps4gnm_guest::Item> programs;
+        const ps4gnm_guest::Contents c = g_guest.Snapshot();
+        GuestWork(c, &programs, &guest_texts);
+    }
+    g_prep.guest_phase = g_plan.Add(guest_texts);
+    size_t pipelines = 0;
+    { // (the archive opens later; with no archive the phase ends at once, counted as done)
+        std::vector<ps4gnm_guest::Id> ids;
+        pipelines = PipelineStatesToPrepare(&ids).size();
+    }
+    g_prep.pipelines_phase = g_plan.Add(pipelines);
+    g_plan.Start();
+    ps4gnm_compile::g_status.warm_total.store((uint32_t)g_plan.Total(), std::memory_order_relaxed);
+    if (g_plan.Total())
+        fprintf(stderr, "[gnm-prepare] before play: %zu shaders and pipelines to make ready (%zu shaders of earlier sessions, "
+                        "%zu of the pack, %zu recorded, %zu pipelines); what is already there counts as done\n",
+                g_plan.Total(), pt::CountTexts(g_prep.missing), pt::CountTexts(g_prep.pack), guest_texts, pipelines);
+}
+
+// Before the game draws, with the calling thread waiting: compiles the libraries of shaders earlier
+// sessions met whose library never reached the store (a killed process, a quit that ran out of time;
+// without this they are compiled in the next session's frames, and lost again), then those of the pack
+// <title cache>/prepare.pack (ps4_gnm_prepare.h). Nothing to do costs listing two directories.
+// PS4_GNM_NO_PREPARE=1: not at all.
+void PrepareTexts() {
+    if (PrepareOff()) return;
+    if (!g_prep.missing.empty()) {
+        TunedPhase tp("shaders");
+        PreparePhase("shaders of earlier sessions", g_prep.missing_phase, [&](auto tick) {
+            return ps4gnm_prepare::Run(S.dev, g_prep.missing, 0, 0, tick, true, tp.ctl.get());
+        });
+    }
+    std::vector<uint8_t>().swap(g_prep.missing);
+    if (!g_prep.pack.empty()) {
+        TunedPhase tp("shaders");
+        PreparePhase("shaders", g_prep.pack_phase,
+                     [&](auto tick) { return ps4gnm_prepare::Run(S.dev, g_prep.pack, 0, 0, tick, false, tp.ctl.get()); });
+    }
+    std::vector<uint8_t>().swap(g_prep.pack);
+}
+
+// The same for the pipelines of <msl cache>/pipelines.rec that the pipeline archive does not hold.
+void PreparePipelines() {
+    if (PrepareOff() || !ps4gnm_pso_archive::Enabled() || ps4gnm_pso_archive::LookupOnly()) return;
+    std::vector<ps4gnm_guest::Id> ids;
+    std::vector<std::string> states = PipelineStatesToPrepare(&ids);
     if (states.empty()) return;
     std::vector<uint64_t> built, refused;
     {
         TunedPhase tp("pipelines");
-        PreparePhase("pipelines", [&](auto tick) {
+        PreparePhase("pipelines", g_prep.pipelines_phase, [&](auto tick) {
             return ps4gnm_prepare::RunPipelines(S.dev, states, 0, tick, &built, &refused, tp.ctl.get());
         });
     }
@@ -4109,7 +4193,8 @@ void StartShaderWarmup() {
         OpenGuestRecord(title_dir);
         // the configuration is derived from these options (ps4gnm_lib_store::OptionsTag)
         ps4gnm_lib_store::Open(S.dev, title_dir, CompileOptions(nullptr), (uint64_t)v << 20);
-        PrepareTexts(title_dir);
+        PlanPrepare(title_dir);
+        PrepareTexts();
     }
     struct Item {
         std::string path;
@@ -4165,7 +4250,6 @@ void StartShaderWarmup() {
     if (items->empty()) return;
     fprintf(stderr, "[gnm-draw] warming up %zu cached shaders in the background (%zu from the library store, %zu from MSL)\n",
             items->size(), n_stored, items->size() - n_stored);
-    ps4gnm_compile::g_status.warm_total.fetch_add((uint32_t)items->size(), std::memory_order_relaxed);
     id<MTLDevice> dev = S.dev;
     const NSUInteger workers = WarmThreads();
     auto next = std::make_shared<std::atomic<size_t>>(0);
@@ -4223,7 +4307,6 @@ void StartShaderWarmup() {
                 if (i < n_stored && store_done->fetch_add(1) + 1 == n_stored)
                     fprintf(stderr, "[gnm-draw] shader warm-up: %zu libraries from the store ready in %.2f s\n", n_stored,
                             CFAbsoluteTimeGetCurrent() - t0);
-                ps4gnm_compile::g_status.warm_done.fetch_add(1, std::memory_order_relaxed);
                 if (done->fetch_add(1) + 1 == items->size())
                     fprintf(stderr, "[gnm-draw] shader warm-up finished: %zu shaders in %.1f s\n", items->size(),
                             CFAbsoluteTimeGetCurrent() - t0);
@@ -12389,7 +12472,12 @@ bool Init(GuestContext* ctx) {
             fprintf(stderr, "[gnm-draw] triangle expansions: %zu pairs known from earlier sessions\n",
                     g_expansions.Open(ps4gnm_shader_cache::Dir() + "/expansions.gsc"));
         PrepareGuestTexts();
+        g_plan.Finish(g_prep.guest_phase); // also when it had nothing to do
         if (!S.msl_cache_dir.empty()) PreparePipelines();
+        g_plan.Finish(g_prep.pipelines_phase);
+        g_plan.Finish(g_prep.pack_phase);
+        g_plan.Finish(g_prep.missing_phase);
+        ShowPrepare(true);
         gcn_set_log_level(4);
         if (const char* cf = getenv("PS4_GNM_CAPTURE_FRAME"); cf && *cf) cap::Setup(strtoull(cf, nullptr, 0), proc->mem_size);
         if (const char* t = getenv("PS4_GNM_TRACE")) {
