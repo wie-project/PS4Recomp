@@ -65,6 +65,7 @@
 #include <mach-o/loader.h>
 
 #include "gcn_recompiler.h"
+#include "ps4_gnm_indirect_mode.h"
 #include "ps4_gnm_draw.h"
 #include "ps4_gnm_lod_stats.h"
 #include "ps4_gnm_completion_fence.h"
@@ -12444,7 +12445,7 @@ std::atomic<std::atomic<uint64_t>*> g_gpu_pages[2] = {};
 std::atomic<uint64_t> g_gpu_page_words{0}; // 64 pages each; the same value from every thread that sets it
 
 // The writes of queued work (MarkGpuPages), for IndirectRecordSettled. CP thread.
-static const bool g_indirect_final_on = getenv("PS4_GNM_INDIRECT_CPU_FINAL") != nullptr;
+static const bool g_indirect_final_on = ps4gnm_indirect_cpu_final_mode(getenv("PS4_GNM_INDIRECT_CPU_FINAL")) != 0;
 static GnmQueuedWrites& g_queued_writes = *new GnmQueuedWrites;
 
 static std::atomic<uint64_t>* GpuPages(GpuPageMap map) {
@@ -18468,7 +18469,7 @@ void Dispatch(GuestContext* ctx, const uint32_t* regs, uint32_t dim_x, uint32_t 
         r.known_only_checked = g_fill_check && r.known;
         // PS4_GNM_INDIRECT_CPU_FINAL: the buffers this dispatch writes, before the encoder notes
         // them (IndirectRecordFinal's page check runs on this thread meanwhile)
-        static const bool mark_pages = getenv("PS4_GNM_INDIRECT_CPU_FINAL") != nullptr;
+        static const bool mark_pages = g_indirect_final_on;
         if (mark_pages && r.known && !r.known_only_checked)
             MarkGpuPages(r.known->addr, r.known->Bytes());
         else if (mark_pages)
@@ -19453,7 +19454,7 @@ template <class Describe> void PresentStats(Describe&& describe) {
             g_attachments = {};
         }
         g_pass_splits = {};
-        S.n_passes =S.n_depth_loads = S.n_cencs = S.n_cbarriers = S.n_cdisp = S.n_occl_splits = 0;
+        S.n_passes = S.n_depth_loads = S.n_cencs = S.n_cbarriers = S.n_cdisp = S.n_occl_splits = 0;
         S.n_occl_events = S.n_occl_draws = S.n_occl_missed = 0;
         {
             static GnmBackendStats last{};

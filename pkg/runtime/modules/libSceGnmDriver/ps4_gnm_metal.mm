@@ -17,6 +17,7 @@
 #include <functional>
 #include <thread>
 #include <deque>
+#include "ps4_gnm_indirect_mode.h"
 #include "ps4_gnm_metal.h"
 #include "ps4_gnm_draw.h"
 #include "ps4_gnm_resources.h"
@@ -225,11 +226,7 @@ static const bool g_barrier_census = getenv("PS4_GNM_BARRIER_CENSUS") != nullptr
 // PS4_GNM_INDIRECT_CPU_FINAL (lane C): an indirect draw the GPU path cannot take is made from the
 // CPU copy of its record; 1: without draining the GPU first when no pending GPU work writes the
 // record (ps4draw::IndirectRecordFinal); census: judge and count, but drain as before.
-static const int g_indirect_cpu_final = [] {
-    const char *v = getenv("PS4_GNM_INDIRECT_CPU_FINAL");
-    if (!v) return 0;
-    return strcmp(v, "census") == 0 ? 2 : (v[0] == '1' ? 1 : 0);
-}();
+static const int g_indirect_cpu_final = ps4gnm_indirect_cpu_final_mode(getenv("PS4_GNM_INDIRECT_CPU_FINAL"));
 // With PS4_GNM_INDIRECT_CPU_FINAL=1, unless PS4_GNM_INDIRECT_CPU_FIRST=0: an indirect draw whose
 // record the CPU may read now (ps4draw::IndirectRecordSettled) is drawn from it at once, without
 // trying the GPU path first; one that draws nothing costs no more than that. The CP looks a draw's
