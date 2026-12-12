@@ -58,8 +58,14 @@ void LowerHardwareIntrinsics(IR::Program& program);
 void LowerPhisToRegsPass(IR::Program& program);
 void DeadCodeEliminationPass(IR::Program& program);
 void ConstantPropagationPass(IR::BlockList& program);
-void FlattenExtendedUserdataPass(IR::Program& program);
+void FlattenExtendedUserdataPass(IR::Program& program, const Profile& profile);
 void ReadLaneEliminationPass(IR::Program& program);
+// PS4Recomp (absent_lanes_pass.cpp, Profile::emulate_absent_lanes): reads of lanes a compute workgroup
+// smaller than a wave leaves out. AbsentLanesRead: the workgroup's size if the program has such reads (0:
+// none); then EmitPrologue gives EXEC an expression that AbsentLanesPass, right after SsaRewritePass,
+// works with and takes out again.
+u32 AbsentLanesRead(const IR::Program& program, const RuntimeInfo& runtime_info, const Profile& profile);
+void AbsentLanesPass(IR::Program& program, IR::Inst* started, u32 num_threads);
 ResourceDiscoveryList ResourceDiscoverPass(IR::Program& program, const Profile& profile);
 void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& sharp_usages,
                           const Profile& profile, u64 ta_bc_base,

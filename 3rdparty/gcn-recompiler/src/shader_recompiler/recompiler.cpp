@@ -31,7 +31,8 @@ IR::BlockList GenerateBlocks(const IR::AbstractSyntaxList& syntax_list) {
     return blocks;
 }
 
-void EmitControlFlowGraph(IR::Program& program, Pools& pools, Gcn::CFG& cfg,
+// Returns EXEC's starting value where AbsentLanesPass has to run, else nullptr.
+IR::Inst* EmitControlFlowGraph(IR::Program& program, Pools& pools, Gcn::CFG& cfg,
                           RuntimeInfo& runtime_info, const Profile& profile) {
     Gcn::Translator translator{program.info, runtime_info, profile};
     translator.SetSkippedLoads(cfg.SkippedLoads());
@@ -51,7 +52,8 @@ void EmitControlFlowGraph(IR::Program& program, Pools& pools, Gcn::CFG& cfg,
         }
         program.blocks.push_back(ir_block);
     }
-    translator.EmitPrologue(program.blocks.front());
+    const u32 absent_from = Optimization::AbsentLanesRead(program, runtime_info, profile);
+    IR::Inst* const started = translator.EmitPrologue(program.blocks.front(), absent_from);
     ASSERT_MSG(!program.info.translation_failed, "Shader translation has failed");
     for (auto& block : cfg) {
         auto* ir_block = block.ir_block;
@@ -65,6 +67,7 @@ void EmitControlFlowGraph(IR::Program& program, Pools& pools, Gcn::CFG& cfg,
         }
     }
     program.post_order_blocks = Shader::IR::PostOrder(program.blocks.front());
+    return started;
 }
 
 IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Info& info,
@@ -92,7 +95,7 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
     // Create control flow graph
     Common::ObjectPool<Gcn::Block> gcn_block_pool{64};
     Gcn::CFG cfg{gcn_block_pool, program.ins_list, std::move(read_code)};
-    EmitControlFlowGraph(program, pools, cfg, runtime_info, profile);
+    IR::Inst* const started = EmitControlFlowGraph(program, pools, cfg, runtime_info, profile);
 
     // On NVIDIA GPUs HW interpolation of clip distance values seems broken, and we need to emulate
     // it with expensive discard in PS.
@@ -103,6 +106,10 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
         Shader::Optimization::LowerFp64ToFp32(program);
     }
     Shader::Optimization::SsaRewritePass(program);
+    if (started) {
+        const auto [x, y, z] = runtime_info.hw.cs.workgroup_size;
+        Shader::Optimization::AbsentLanesPass(program, started, x * y * z);
+    }
     Shader::Optimization::ConstantPropagationPass(program.post_order_blocks);
     Shader::Optimization::ReadLaneEliminationPass(program);
     if (info.sw_stage == SwStage::TessellationControl) {
@@ -115,7 +122,7 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
     Shader::Optimization::RingAccessElimination(program, runtime_info);
     Shader::IR::DumpProgram(program, info, "pre-res-discover.");
     auto resources = Shader::Optimization::ResourceDiscoverPass(program, profile);
-    Shader::Optimization::FlattenExtendedUserdataPass(program);
+    Shader::Optimization::FlattenExtendedUserdataPass(program, profile);
     Shader::IR::DumpProgram(program, info, "pre-res-patch.");
     Shader::Optimization::ResourcePatchingPass(program.info, resources, profile,
                                                runtime_info.ta_bc_base, program.post_order_blocks);

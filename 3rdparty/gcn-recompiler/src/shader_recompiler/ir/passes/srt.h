@@ -104,6 +104,13 @@ enum class SrtOp : u32 {
     // slot that only instructions under a condition of flatbuf values read, cleared when the
     // condition is false for the draw (GuardImageSlots): the hardware never reads it then.
     ClearUnless,
+    // PS4Recomp: tvs, tsize, first, stride, count, n, dst, cmp: the first n entries of a T# table whose
+    // index nothing bounds (Profile::open_table_entries): flat[dst + count * k ..] = entry k, read as
+    // CopyBufferDwords does, flat[cmp + k] = first + stride * k, the dword offset that selects it. The
+    // textures of a shader's array are all of one type: an entry that is not valid or of another type
+    // than entry 0 is a placeholder (or not an entry any more). It gets entry 0's T#, so that the
+    // specialization stays the same, and flat[cmp + k] = ~0u, an offset no read of the table has.
+    CopyOpenTable,
 };
 
 // SelectImageVariant flags: how the image instructions read the T#.

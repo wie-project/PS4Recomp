@@ -82,11 +82,18 @@ Translator::Translator(Info& info_, const RuntimeInfo& runtime_info_, const Prof
     });
 }
 
-void Translator::EmitPrologue(IR::Block* first_block) {
+IR::Inst* Translator::EmitPrologue(IR::Block* first_block, u32 absent_from) {
     ir = IR::IREmitter(*first_block, first_block->begin());
 
     ir.Prologue();
-    ir.SetExec(ir.Imm1(true));
+    IR::Inst* started = nullptr;
+    if (absent_from != 0) {
+        const IR::U1 is_started = ir.ILessThan(ir.LaneId(), ir.Imm32(absent_from), false);
+        started = is_started.Inst();
+        ir.SetExec(is_started);
+    } else {
+        ir.SetExec(ir.Imm1(true));
+    }
 
     // Initialize user data.
     IR::ScalarReg dst_sreg = IR::ScalarReg::S0;
@@ -342,6 +349,7 @@ void Translator::EmitPrologue(IR::Block* first_block) {
     default:
         UNREACHABLE_MSG("Unknown shader stage");
     }
+    return started;
 }
 
 IR::VectorReg Translator::GetScratchVgpr(u32 offset) {

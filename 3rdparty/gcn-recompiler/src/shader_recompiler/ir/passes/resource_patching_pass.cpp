@@ -1524,6 +1524,7 @@ struct DynamicImageTables {
     std::map<std::array<u32, 6>, std::vector<u32>> group_scans;
     std::map<std::array<u32, 6>, u32> group_union;
     bool allow_large = false; // tables with more than PreferredImageTableEntries entries
+    u32 open_entries = 0;     // Profile::open_table_entries
 };
 
 // Appends ops to the SRT program (before its End) and refreshes the compile-time flatbuf.
@@ -1803,6 +1804,24 @@ bool LowerDynamicImageTable(const ResourceDiscovery& resource, Info& info, Descr
             reached = static_cast<u32>(n);
         }
     }
+    // PS4Recomp: a table behind a bare pointer, its index read from memory at an address only the shader
+    // knows (reflection cubes: the cube number in a probe's record): nothing bounds it.
+    // Its first entries, as many as the profile says; a read past them gives 0.
+    const bool open = chosen == ~0u && lowering.open_entries != 0 && table_src->size_imm != 0 &&
+                      (site->leaf->GetOpcode() == IR::Opcode::ReadConst ||
+                       site->leaf->GetOpcode() == IR::Opcode::ReadConstBuffer) &&
+                      site->num_dwords == 8;
+    if (open) {
+        ImageTableBound b{};
+        b.kind = ImageTableKind::Records;
+        b.vs = table_src->vs;
+        b.size_imm = (site->first + site->stride * (lowering.open_entries - 1) + 1) * 4;
+        b.first_dw = site->first;
+        b.stride_dw = site->stride;
+        bounds[0] = b;
+        chosen = 0;
+        num_entries = reached = lowering.open_entries;
+    }
     fits = chosen != ~0u;
     if (num_bounds == 0) {
         LOG_ERROR(Render_Recompiler,
@@ -1860,6 +1879,8 @@ bool LowerDynamicImageTable(const ResourceDiscovery& resource, Info& info, Descr
         key.scalar_index_flat = scalar_index_flat;
     } else if (kind == ImageTableKind::Runs) {
         key.count_dw = bounds[chosen].count_dw;
+    } else if (open) {
+        key.compare = num_entries;
     }
 
     // The table: found (another site reads it) or added, its entries copied by the SRT program.
@@ -1936,7 +1957,17 @@ bool LowerDynamicImageTable(const ResourceDiscovery& resource, Info& info, Descr
         if (t.kind != ImageTableKind::None) {
             const u32 dst0 = info.srt_info.flattened_bufsize_dw;
             u32 next_cmp = dst0 + t.num_entries * nd;
+            if (open) {
+                AppendSrtOps(info,
+                             {static_cast<u32>(SrtOp::CopyOpenTable), u32(table_src->vs), table_src->size_imm,
+                              site->first, site->stride, nd, t.num_entries, dst0, next_cmp},
+                             0);
+            }
             for (u32 k = 0; k < t.num_entries; ++k) {
+                if (open) {
+                    lowered.entries.push_back(TableEntry{dst0 + k * nd, 0, next_cmp++, 0});
+                    continue;
+                }
                 const u32 dst = dst0 + k * nd;
                 if (kind == ImageTableKind::Runs) {
                     const u32 run_info_dw = bounds[chosen].count_dw + 1 + 2 * k;
@@ -3541,6 +3572,7 @@ void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resou
     // has its binding (the table's); the others read the null image (PatchImageSharp)
     std::vector<std::pair<IR::Inst*, IR::U1>> table_clones;
     DynamicImageTables tables;
+    tables.open_entries = profile.open_table_entries;
     for (const size_t i : deferred) {
         LowerDynamicImageTable(resources[i], info, descriptors, tables, table_clones, true);
     }
