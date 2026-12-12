@@ -12,6 +12,7 @@
 #include <time.h>
 
 #include "ps4_pad.h"
+#include "ps4_pad_map.h"
 #include "ps4_pad_motion.h"
 
 #define MAX_PAD_HANDLES 4
@@ -158,13 +159,140 @@ static PadHandleSlot *find_slot(int32_t handle) {
   return NULL;
 }
 
-// The controller the pad reads come from (call inside an autorelease pool). Automated background
-// runs (PS4_BACKGROUND_WINDOW) take input only from the debug scripts: they must neither react to
-// the user's gamepad nor have it override scripted sticks, and they do not rumble it.
-static GCController *pad_controller(void) {
+// Connected controllers: each is polled on every read, and the one used last is the one the pad
+// reads come from (a controller plugged in or out while playing, a DualSense and a Switch Pro at
+// once). Its stick calibration (ps4_pad_map.h) is kept with it.
+#define PAD_MAX_CONTROLLERS 8
+typedef struct PadHostController {
+  __weak GCController *controller;
+  uint64_t last_active;
+  ps4_pad_cal cal;
+  ps4_pad_mapped mapped;
+} PadHostController;
+static PadHostController g_host_pads[PAD_MAX_CONTROLLERS];
+static int g_host_pad_count;
+static __weak GCController *g_host_selected;
+static uint64_t g_host_activity; // grows with every use of any controller
+static ps4_pad_layout g_pad_layout;
+
+static ps4_pad_gc_input pad_gc_input(GCExtendedGamepad *gp, GCController *controller) {
+  ps4_pad_gc_input in;
+  memset(&in, 0, sizeof(in));
+  in.a = gp.buttonA.isPressed;
+  in.b = gp.buttonB.isPressed;
+  in.x = gp.buttonX.isPressed;
+  in.y = gp.buttonY.isPressed;
+  in.l1 = gp.leftShoulder.isPressed;
+  in.r1 = gp.rightShoulder.isPressed;
+  in.l3 = gp.leftThumbstickButton && gp.leftThumbstickButton.isPressed;
+  in.r3 = gp.rightThumbstickButton && gp.rightThumbstickButton.isPressed;
+  in.menu = gp.buttonMenu.isPressed;
+  in.options = gp.buttonOptions && gp.buttonOptions.isPressed;
+  in.up = gp.dpad.up.isPressed;
+  in.down = gp.dpad.down.isPressed;
+  in.left = gp.dpad.left.isPressed;
+  in.right = gp.dpad.right.isPressed;
+  in.l2 = gp.leftTrigger.value;
+  in.r2 = gp.rightTrigger.value;
+  in.l2_pressed = gp.leftTrigger.isPressed;
+  in.r2_pressed = gp.rightTrigger.isPressed;
+  in.lx = gp.leftThumbstick.xAxis.value;
+  in.ly = gp.leftThumbstick.yAxis.value;
+  in.rx = gp.rightThumbstick.xAxis.value;
+  in.ry = gp.rightThumbstick.yAxis.value;
+  // DualShock 4 / DualSense touch pad click
+  in.touch_click = controller.physicalInputProfile.buttons[GCInputDualShockTouchpadButton].isPressed;
+  return in;
+}
+
+_Static_assert(PS4_PADMAP_CROSS == ORBIS_PAD_BUTTON_CROSS && PS4_PADMAP_CIRCLE == ORBIS_PAD_BUTTON_CIRCLE &&
+                   PS4_PADMAP_SQUARE == ORBIS_PAD_BUTTON_SQUARE && PS4_PADMAP_TRIANGLE == ORBIS_PAD_BUTTON_TRIANGLE &&
+                   PS4_PADMAP_L1 == ORBIS_PAD_BUTTON_L1 && PS4_PADMAP_R1 == ORBIS_PAD_BUTTON_R1 &&
+                   PS4_PADMAP_L2 == ORBIS_PAD_BUTTON_L2 && PS4_PADMAP_R2 == ORBIS_PAD_BUTTON_R2 &&
+                   PS4_PADMAP_L3 == ORBIS_PAD_BUTTON_L3 && PS4_PADMAP_R3 == ORBIS_PAD_BUTTON_R3 &&
+                   PS4_PADMAP_OPTIONS == ORBIS_PAD_BUTTON_OPTIONS && PS4_PADMAP_UP == ORBIS_PAD_BUTTON_UP &&
+                   PS4_PADMAP_DOWN == ORBIS_PAD_BUTTON_DOWN && PS4_PADMAP_LEFT == ORBIS_PAD_BUTTON_LEFT &&
+                   PS4_PADMAP_RIGHT == ORBIS_PAD_BUTTON_RIGHT && PS4_PADMAP_TOUCH_PAD == ORBIS_PAD_BUTTON_TOUCH_PAD,
+               "ps4_pad_map.h button bits match ScePadButton");
+
+// Polls every connected controller and picks the one used last. The mapped read of the picked one
+// is returned in *mapped (NULL when there is none or it has no extended gamepad). Call inside an
+// autorelease pool. Automated background runs (PS4_BACKGROUND_WINDOW) take input only from the
+// debug scripts: they must neither react to the user's gamepad nor have it override scripted
+// sticks, and they do not rumble it.
+static GCController *pad_controller(ps4_pad_mapped *mapped) {
   static int background = -1;
-  if (background < 0) background = getenv("PS4_BACKGROUND_WINDOW") != NULL;
-  return background ? nil : [GCController controllers].firstObject;
+  if (background < 0) {
+    background = getenv("PS4_BACKGROUND_WINDOW") != NULL;
+    g_pad_layout = ps4_pad_layout_from_string(getenv("PS4_PAD_LAYOUT"));
+    // PS4_PAD_BACKGROUND=1: read the gamepad whether or not the window has the focus (a game started
+    // from a script can open without becoming the active app, and macOS then keeps the gamepad's
+    // input from it). Off by default: the gamepad would also drive the game while another app is used.
+    if (!background) {
+      const char *bg_input = getenv("PS4_PAD_BACKGROUND");
+      if (bg_input && !strcmp(bg_input, "1")) {
+        if (@available(macOS 11.3, *)) GCController.shouldMonitorBackgroundEvents = YES;
+      }
+    }
+  }
+  if (background) return nil;
+  NSArray<GCController *> *list = [GCController controllers];
+  PadHostController next[PAD_MAX_CONTROLLERS] = {0}; // ARC: zeroed, weak references nil
+  int n = 0;
+  for (GCController *c in list) {
+    if (n >= PAD_MAX_CONTROLLERS) break;
+    bool known = false;
+    for (int i = 0; i < g_host_pad_count; i++) {
+      if (g_host_pads[i].controller == c) {
+        next[n] = g_host_pads[i];
+        known = true;
+        break;
+      }
+    }
+    next[n].controller = c;
+    ps4_pad_kind kind = ps4_pad_kind_from_category(c.productCategory.UTF8String);
+    GCExtendedGamepad *gp = c.extendedGamepad;
+    if (gp) {
+      const ps4_pad_mapped prev = next[n].mapped;
+      ps4_pad_gc_input in = pad_gc_input(gp, c);
+      ps4_pad_map(kind, g_pad_layout, &in, &next[n].cal, &next[n].mapped);
+      if (ps4_pad_fresh_use(known ? &prev : NULL, &next[n].mapped)) next[n].last_active = ++g_host_activity;
+    } else {
+      memset(&next[n].mapped, 0, sizeof(next[n].mapped)); // no gamepad profile (yet): at rest
+      next[n].mapped.lx = next[n].mapped.ly = next[n].mapped.rx = next[n].mapped.ry = 128;
+    }
+    n++;
+  }
+  uint64_t last[PAD_MAX_CONTROLLERS];
+  int current = -1;
+  GCController *prev = g_host_selected;
+  for (int i = 0; i < n; i++) {
+    last[i] = next[i].last_active;
+    if (next[i].controller == prev) current = i;
+  }
+  int pick = ps4_pad_select(last, n, current);
+  for (int i = 0; i < PAD_MAX_CONTROLLERS; i++) g_host_pads[i] = next[i];
+  g_host_pad_count = n;
+  GCController *chosen = pick >= 0 ? g_host_pads[pick].controller : nil;
+  if (chosen != prev) {
+    g_host_selected = chosen;
+    if (chosen) {
+      GCDeviceHaptics *h = chosen.haptics;
+      fprintf(stderr, "[pad] controller: %s %s extended=%d haptics=%s motion=%d layout=%s (%d connected)\n",
+              chosen.vendorName.UTF8String ?: "?", chosen.productCategory.UTF8String ?: "?",
+              chosen.extendedGamepad != nil, h ? [[h.supportedLocalities.allObjects componentsJoinedByString:@","] UTF8String] : "none",
+              chosen.motion != nil, g_pad_layout == PS4_PAD_LAYOUT_LABEL ? "label" : "position", n);
+    } else {
+      fprintf(stderr, "[pad] controller: none connected\n");
+    }
+  }
+  if (pick >= 0 && chosen.extendedGamepad) {
+    if (mapped) *mapped = g_host_pads[pick].mapped;
+  } else if (mapped) {
+    memset(mapped, 0, sizeof(*mapped));
+    mapped->lx = mapped->ly = mapped->rx = mapped->ry = 128;
+  }
+  return chosen;
 }
 
 // Rumble (scePadSetVibration). The pad's large motor (left grip, low frequency) and small motor
@@ -309,7 +437,7 @@ static void rumble_set(uint8_t large, uint8_t small) {
   g_rumble_want[0] = large;
   g_rumble_want[1] = small;
   @autoreleasepool {
-    rumble_sync(pad_controller());
+    rumble_sync(pad_controller(NULL));
   }
 }
 
@@ -731,11 +859,13 @@ int32_t scePadReadState(int32_t handle, OrbisPadData *data) {
   }
   uint8_t lx = g_key_lx;
   uint8_t ly = g_key_ly;
+  uint8_t rx = g_key_rx;
+  uint8_t ry = g_key_ry;
   {
     // Debug aid: PS4_PAD_SCRIPT="<step>,<step>,..." with steps at absolute times since the first
     // pad read:
-    //   <t_ms>:<hex mask>[:<dur_ms>[:<lx>:<ly>]]       press the buttons (and optionally set the
-    //                                                   left stick) for dur_ms (default 200)
+    //   <t_ms>:<hex mask>[:<dur_ms>[:<lx>:<ly>[:<rx>:<ry>]]]  press the buttons (and optionally set
+    //                                                   the sticks) for dur_ms (default 200)
     //   <t_ms>:shake:<amp_g>[:<dur_ms>[:<hz>]]          rattle the virtual pad up and down:
     //                                                   amp_g * sin(2 pi hz t) of vertical
     //                                                   acceleration for dur_ms (default 1000, 6 Hz)
@@ -749,14 +879,14 @@ int32_t scePadReadState(int32_t handle, OrbisPadData *data) {
     // Menus auto-repeat a held direction, so use about 100 ms for one menu step (see PS4_PAD_CTL
     // above). PS4_PAD_AUTOPRESS keeps pressing for the whole run unless PS4_PAD_AUTOPRESS_UNTIL
     // ends it, and its presses then confirm whatever a menu has selected.
-    typedef struct { long t, dur; uint32_t mask; int lx, ly; int tilt, shake, done; double roll, pitch, yaw, amp, hz; } PadStep;
+    typedef struct { long t, dur; uint32_t mask; int lx, ly, rx, ry; int tilt, shake, done; double roll, pitch, yaw, amp, hz; } PadStep;
     static PadStep steps[256];
     static int nsteps = -1;
     if (nsteps < 0) {
       nsteps = 0;
       const char *env = getenv("PS4_PAD_SCRIPT");
       while (env && *env && nsteps < 256) {
-        PadStep st = {0, 200, 0, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0};
+        PadStep st = {0, 200, 0, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0};
         char *end;
         st.t = strtol(env, &end, 10);
         if (strncmp(end, ":shake:", 7) == 0) {
@@ -778,6 +908,8 @@ int32_t scePadReadState(int32_t handle, OrbisPadData *data) {
           if (*end == ':') st.dur = strtol(end + 1, &end, 10);
           if (*end == ':') st.lx = (int)strtol(end + 1, &end, 10);
           if (*end == ':') st.ly = (int)strtol(end + 1, &end, 10);
+          if (*end == ':') st.rx = (int)strtol(end + 1, &end, 10);
+          if (*end == ':') st.ry = (int)strtol(end + 1, &end, 10);
         }
         steps[nsteps++] = st;
         env = strchr(end, ',');
@@ -813,12 +945,12 @@ int32_t scePadReadState(int32_t handle, OrbisPadData *data) {
           buttons |= steps[i].mask;
           if (steps[i].lx >= 0) lx = (uint8_t)steps[i].lx;
           if (steps[i].ly >= 0) ly = (uint8_t)steps[i].ly;
+          if (steps[i].rx >= 0) rx = (uint8_t)steps[i].rx;
+          if (steps[i].ry >= 0) ry = (uint8_t)steps[i].ry;
         }
       }
     }
   }
-  uint8_t rx = g_key_rx;
-  uint8_t ry = g_key_ry;
   uint8_t l2 = g_key_l2;
   uint8_t r2 = g_key_r2;
   ps4_pad_control_file(&buttons, &lx, &ly, &rx, &ry);
@@ -826,77 +958,23 @@ int32_t scePadReadState(int32_t handle, OrbisPadData *data) {
   PadMotionSample motion = virtual_sample(script_us);
   ps4_pad_touch_input touch_in = {{0, 0}, {0, 0}, false, false};
   @autoreleasepool {
-    GCController *controller = pad_controller();
+    ps4_pad_mapped pm;
+    GCController *controller = pad_controller(&pm);
     rumble_sync(controller);
 
     if (controller && controller.extendedGamepad) {
-      GCExtendedGamepad *gp = controller.extendedGamepad;
-
-      if (gp.dpad.up.isPressed)
-        buttons |= ORBIS_PAD_BUTTON_UP;
-      if (gp.dpad.down.isPressed)
-        buttons |= ORBIS_PAD_BUTTON_DOWN;
-      if (gp.dpad.left.isPressed)
-        buttons |= ORBIS_PAD_BUTTON_LEFT;
-      if (gp.dpad.right.isPressed)
-        buttons |= ORBIS_PAD_BUTTON_RIGHT;
-
-      if (gp.buttonA.isPressed)
-        buttons |= ORBIS_PAD_BUTTON_CROSS;
-      if (gp.buttonB.isPressed)
-        buttons |= ORBIS_PAD_BUTTON_CIRCLE;
-      if (gp.buttonX.isPressed)
-        buttons |= ORBIS_PAD_BUTTON_SQUARE;
-      if (gp.buttonY.isPressed)
-        buttons |= ORBIS_PAD_BUTTON_TRIANGLE;
-
-      if (gp.leftShoulder.isPressed)
-        buttons |= ORBIS_PAD_BUTTON_L1;
-      if (gp.rightShoulder.isPressed)
-        buttons |= ORBIS_PAD_BUTTON_R1;
-
-      float l2Val = gp.leftTrigger.value;
-      if (l2Val > 0.05f) {
-        buttons |= ORBIS_PAD_BUTTON_L2;
-        uint8_t val = (uint8_t)(l2Val * 255.0f);
-        if (val > l2)
-          l2 = val;
-      }
-
-      float r2Val = gp.rightTrigger.value;
-      if (r2Val > 0.05f) {
-        buttons |= ORBIS_PAD_BUTTON_R2;
-        uint8_t val = (uint8_t)(r2Val * 255.0f);
-        if (val > r2)
-          r2 = val;
-      }
-
-      if (gp.leftThumbstickButton && gp.leftThumbstickButton.isPressed) {
-        buttons |= ORBIS_PAD_BUTTON_L3;
-      }
-      if (gp.rightThumbstickButton && gp.rightThumbstickButton.isPressed) {
-        buttons |= ORBIS_PAD_BUTTON_R3;
-      }
-
-      if (gp.buttonMenu.isPressed ||
-          (gp.buttonOptions && gp.buttonOptions.isPressed)) {
-        buttons |= ORBIS_PAD_BUTTON_OPTIONS;
-      }
-
-      float stickX = gp.leftThumbstick.xAxis.value;
-      float stickY = gp.leftThumbstick.yAxis.value;
-      lx = (uint8_t)((stickX + 1.0f) * 127.5f);
-      ly = (uint8_t)((-stickY + 1.0f) * 127.5f);
-
-      float rstickX = gp.rightThumbstick.xAxis.value;
-      float rstickY = gp.rightThumbstick.yAxis.value;
-      rx = (uint8_t)((rstickX + 1.0f) * 127.5f);
-      ry = (uint8_t)((-rstickY + 1.0f) * 127.5f);
+      buttons |= pm.buttons;
+      if (pm.l2 > l2) l2 = pm.l2;
+      if (pm.r2 > r2) r2 = pm.r2;
+      // an axis at rest does not override the keyboard's or a script's value on that axis
+      if (pm.lx != 128) lx = pm.lx;
+      if (pm.ly != 128) ly = pm.ly;
+      if (pm.rx != 128) rx = pm.rx;
+      if (pm.ry != 128) ry = pm.ry;
     }
     if (controller) {
       // DualShock 4 / DualSense touch pad: its click and up to two fingers
       GCPhysicalInputProfile *prof = controller.physicalInputProfile;
-      if (prof.buttons[GCInputDualShockTouchpadButton].isPressed) buttons |= ORBIS_PAD_BUTTON_TOUCH_PAD;
       GCControllerDirectionPad *fingers[2] = {prof.dpads[GCInputDualShockTouchpadOne],
                                               prof.dpads[GCInputDualShockTouchpadTwo]};
       for (int i = 0; i < 2; i++) {
