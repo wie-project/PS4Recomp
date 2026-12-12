@@ -27,26 +27,29 @@ static void metal_screen_open_settings(void);
 @implementation PS4ScreenDelegate
 
 - (BOOL)windowShouldClose:(NSWindow *)sender {
-    (void)sender;
-    ps4_host_quit(0);
-    return YES;
+    // The window is hidden, not closed: the game may still present a frame while it finishes a save.
+    ps4_host_quit_user(0);
+    [sender orderOut:nil];
+    return NO;
 }
 
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
-    ps4_host_quit(0);
+    ps4_host_quit_user(0);
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
     (void)sender;
-    ps4_host_quit(0);
+    ps4_host_quit_user(0);
     return YES;
 }
 
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
     (void)sender;
-    ps4_host_quit(0);
-    return NSTerminateNow;
+    ps4_host_quit_user(0);
+    for (NSWindow *w in NSApp.windows) [w orderOut:nil];
+    // the quit thread ends the process once the save is written; AppKit must not exit before
+    return NSTerminateCancel;
 }
 
 - (void)openSettings:(id)sender {
@@ -1852,7 +1855,9 @@ static void metal_screen_pump_events_main(void) {
             if (event.type == NSEventTypeKeyDown) {
                 // Cmd+Q quits; Escape is the pad's Options button (pause menu).
                 if ((event.modifierFlags & NSEventModifierFlagCommand) && event.keyCode == 12) {
-                    ps4_host_quit(0);
+                    ps4_host_quit_user(0);
+                    [g_window orderOut:nil];
+                    continue;
                 }
                 if ((event.modifierFlags & NSEventModifierFlagCommand) &&
                     [event.charactersIgnoringModifiers isEqualToString:@","]) {
@@ -1903,7 +1908,7 @@ static void metal_screen_pump_events_main(void) {
 
         // Failsafe: if window was closed or hidden and not minimized, exit cleanly
         if (g_inited && g_window && ![g_window isVisible] && ![g_window isMiniaturized]) {
-            ps4_host_quit(0);
+            ps4_host_quit_user(0);
         }
     }
 }

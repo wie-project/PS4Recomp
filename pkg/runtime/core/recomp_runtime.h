@@ -124,6 +124,11 @@ void ps4_host_run_main_loop(void);
 // Ends the process from an exit path (window close, Cmd+Q) without running static
 // destructors: game threads and Metal completion handlers still use global state.
 void ps4_host_quit(int code) __attribute__((noreturn));
+// A quit the user asked for (window close, Cmd+Q, SIGTERM): waits until the guest has finished a
+// save it is writing (ps4_quit.h, at most PS4_QUIT_SAVE_CAP_S), then ps4_host_quit. On the main
+// thread it returns at once and the wait runs on a thread of its own; elsewhere it does not return.
+// Later calls while a quit is under way do nothing.
+void ps4_host_quit_user(int code);
 // Replaces the process by a fresh start of the same program, with the same arguments, environment
 // and pid. Returns an errno value when that failed and the game goes on.
 int ps4_host_restart(void);

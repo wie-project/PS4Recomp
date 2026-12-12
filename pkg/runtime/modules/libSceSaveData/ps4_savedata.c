@@ -1,4 +1,5 @@
 #include "ps4_savedata.h"
+#include "ps4_quit.h"
 #include "ps4_sfo.h"
 #include "ps4_vfs.h"
 #include <stdio.h>
@@ -1647,4 +1648,19 @@ int32_t sceSaveDataClearProgress(void) {
 void shim_sceSaveDataClearProgress(GuestContext *ctx) {
     ctx->rax = (uint64_t)(int64_t)sceSaveDataClearProgress();
     SHIM_RETURN();
+}
+
+// For a quit (ps4_quit.h): a save data call is under way right now. A save that is only mounted
+// does not count (a title may keep it mounted all the time); its files tell whether they are
+// being written (ps4_savedata_write_age).
+bool ps4_savedata_writing(void) {
+    if (pthread_mutex_trylock(&g_savedata_mutex) != 0) return true;
+    pthread_mutex_unlock(&g_savedata_mutex);
+    return false;
+}
+
+double ps4_savedata_write_age(void) {
+    char dir[1024];
+    get_savedata_base_dir(dir, sizeof(dir));
+    return ps4_quit_newest_file_age(dir);
 }

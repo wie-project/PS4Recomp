@@ -3,6 +3,7 @@
 #include "ps4_sysmodule.h"
 #include "ps4_vfs.h"
 #include "ps4_log.h"
+#include "ps4_quit.h"
 
 #include <errno.h>
 #include <stdatomic.h>
@@ -379,6 +380,7 @@ GuestContext *recomp_init_runtime(size_t guest_mem_sz, const uint8_t *elf_image,
 
   g_current_ctx = ctx;
   recomp_install_crash_handler();
+  ps4_quit_on_term(ps4_host_quit_user);
 
   // Dynamic memory size calculation without hardcoded limits
   if (guest_mem_sz == 0) {
@@ -2078,6 +2080,9 @@ __attribute__((weak)) void ps4_gnm_pso_archive_save_for_quit(double timeout_s) {
 // A GNM frame capture in progress (PS4_GNM_CAPTURE_FRAME) writes what it recorded; the Metal
 // driver provides the strong definition.
 __attribute__((weak)) void ps4_gnm_capture_save_for_quit(double timeout_s) { (void)timeout_s; }
+// Whether the guest is writing a save, and how long ago it wrote the newest one (libSceSaveData).
+__attribute__((weak)) bool ps4_savedata_writing(void) { return false; }
+__attribute__((weak)) double ps4_savedata_write_age(void) { return -1.0; }
 
 // ---- Guest spin-wait throttle -------------------------------------------------------------
 // x86 PAUSE carries no architectural effect: the guest thread is telling the CPU that it is
@@ -2133,6 +2138,29 @@ static void host_save_for_quit(void) {
 void ps4_host_quit(int code) {
   host_save_for_quit();
   _exit(code);
+}
+
+// A quit the user asked for: the guest goes on until its save is written (ps4_quit.h), then as
+// ps4_host_quit. Not for the guest's own exit: the thread that would finish the save is the caller.
+static _Atomic bool g_user_quit;
+
+static void *user_quit_thread(void *arg) {
+  static const ps4_quit_saves saves = {ps4_savedata_writing, ps4_savedata_write_age};
+  ps4_quit_wait_for_saves(&saves);
+  ps4_host_quit((int)(intptr_t)arg);
+}
+
+void ps4_host_quit_user(int code) {
+  const bool main_thread = pthread_main_np() != 0;
+  if (atomic_exchange(&g_user_quit, true)) {
+    if (main_thread) return; // the quit is under way on its own thread
+    for (;;) pause();
+  }
+  if (!main_thread) user_quit_thread((void *)(intptr_t)code);
+  // AppKit's thread keeps running (the window stays responsive) while the save is finished
+  pthread_t t;
+  if (pthread_create(&t, NULL, user_quit_thread, (void *)(intptr_t)code) != 0) ps4_host_quit(code);
+  pthread_detach(t);
 }
 
 int ps4_host_restart(void) {
