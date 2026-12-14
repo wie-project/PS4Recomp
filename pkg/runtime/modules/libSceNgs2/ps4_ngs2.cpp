@@ -114,7 +114,7 @@ constexpr uint32_t MaxMatrices = 4;
 constexpr uint32_t MaxMatrixLevels = MaxChannels * MaxChannels;
 constexpr uint32_t MaxQueuedBlocks = 32;
 constexpr uint32_t DecodeChunk = 256;             // samples per decode step: one ATRAC9 frame at most
-constexpr uint32_t FifoFrames = 2 * DecodeChunk;  // a step only runs with fewer than 2 samples held
+constexpr uint32_t FifoFrames = 9 * DecodeChunk;  // eight grains of lookahead plus room for one decode step
 constexpr uint32_t MaxParams = 64;                // params followed per sceNgs2VoiceControl call
 constexpr uint32_t MaxCustomModules = 24;
 constexpr uint32_t MaxCustomBuffers = 8;
@@ -1126,6 +1126,14 @@ static void OpenPass(Sampler& s, const QueuedBlock& q) {
     s.pass_open = true;
     s.byte = 0;
     s.skip_left = q.block.numSkipSamples;
+    // NBA 2K14 repeats the full track length and encoder delay on each
+    // streaming chunk. Only the first chunk contains the encoder priming.
+    if (s.decoder == Decoder::Atrac9 && s.decoded_bytes && !q.block.numRepeats &&
+        s.at9_info.superframeSize > 0 && q.block.dataSize % s.at9_info.superframeSize == 0) {
+        const uint64_t capacity = uint64_t(q.block.dataSize / s.at9_info.superframeSize) *
+                                  s.at9_info.framesInSuperframe * s.at9_info.frameSamples;
+        if (q.block.numSamples > capacity) s.skip_left = 0;
+    }
     s.pass_samples = 0;
     if (s.decoder == Decoder::Atrac9) {
         // A block starts on a superframe, and so must the decoder (libatrac9 rejects a superframe
@@ -1679,7 +1687,8 @@ static bool RenderSampler(GuestContext* ctx, System& sys, Voice& v, uint32_t fra
     }
     float peak = 0.0f;
     for (uint32_t f = 0; f < frames; ++f) {
-        while (s.fifo_count < 2 && DecodeStep(ctx, v)) {
+        // Decode ahead so the title sees consumed blocks in time to refill the stream.
+        while (s.fifo_count <= FifoFrames - DecodeChunk && DecodeStep(ctx, v)) {
         }
         if (s.fifo_count == 0) break;
         const float* a = s.fifo + (size_t)s.fifo_read * MaxChannels;
@@ -3437,12 +3446,12 @@ extern "C" {
 
 void shim_sceNgs2SystemCreateWithAllocator(GuestContext *ctx) {
     NGS2_REFUSE_IN_USER_FX("sceNgs2SystemCreateWithAllocator");
-    if (!ctx->rdi || !ctx->rsi || !ctx->rdx) {
+    if (!ctx->rsi || !ctx->rdx) {
         ctx->rax = (uint64_t)ORBIS_NGS2_ERROR_INVALID_OUT_ADDRESS;
         SHIM_RETURN();
     }
 
-    const auto* opt = (const OrbisNgs2SystemOption*)(ctx->mem_base + ctx->rdi);
+    const auto* opt = ctx->rdi ? (const OrbisNgs2SystemOption*)(ctx->mem_base + ctx->rdi) : nullptr;
     const uint8_t* alloc_bytes = GuestRange(ctx, ctx->rsi, sizeof(OrbisNgs2BufferAllocator));
     if (!alloc_bytes) {
         NGS2_WARN(16, "system allocator at 0x%llx is outside guest memory\n", (unsigned long long)ctx->rsi);
@@ -3994,11 +4003,16 @@ void shim_sceNgs2VoiceGetState(GuestContext *ctx) {
     }
     const Voice& v = *it->second;
 
+    auto flags = v.state;
+    // Request the next compressed block while already decoded samples still play.
+    if (v.rack->kind == RackKind::Sampler && !v.sampler.count && v.sampler.fifo_count && !v.sampler.ended)
+        flags |= StateEmpty;
+
     if (v.rack->kind == RackKind::Sampler && v.rack->rack_id == ORBIS_NGS2_RACK_ID_CUSTOM_SAMPLER) {
         OrbisNgs2CustomSamplerVoiceState s{};
-        s.stateFlags = v.state;
+        s.stateFlags = flags;
         const Sampler& smp = v.sampler;
-        s.numDecodedSamples = smp.decoded_samples;
+        s.numDecodedSamples = smp.decoded_samples + smp.fifo_count;
         s.decodedDataSize = smp.decoded_bytes;
         if (smp.count) {
             const QueuedBlock& q = smp.queue[smp.head];
@@ -4030,12 +4044,12 @@ void shim_sceNgs2VoiceGetState(GuestContext *ctx) {
     }
 
     OrbisNgs2SamplerVoiceState s{};
-    s.stateFlags = v.state;
+    s.stateFlags = flags;
     if (v.rack->kind == RackKind::Sampler) {
         const Sampler& smp = v.sampler;
         s.envelopeHeight = (v.state & StatePlaying) ? 1.0f : 0.0f;
         s.peakHeight = smp.peak;
-        s.numDecodedSamples = smp.decoded_samples;
+        s.numDecodedSamples = smp.decoded_samples + smp.fifo_count;
         s.numDecodedBytes = smp.decoded_bytes;
         if (smp.count) {
             const QueuedBlock& q = smp.queue[smp.head];
