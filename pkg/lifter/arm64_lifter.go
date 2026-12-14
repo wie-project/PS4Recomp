@@ -1144,6 +1144,12 @@ func (l *Arm64Lifter) liftInstructionInternal(inst disasm.Instruction, nextPC ui
 		lines = append(lines, "    bl _recomp_spin_pause")
 		return lines, nil
 
+	case x86asm.CLFLUSH:
+		// CUSA00104 uses CLFLUSH to publish data to a coherent shared GPU buffer.
+		// Complete those accesses without attempting privileged cache eviction.
+		lines = append(lines, "    dsb ish")
+		return lines, nil
+
 	case x86asm.MFENCE:
 		lines = append(lines, "    dmb ish")
 		return lines, nil

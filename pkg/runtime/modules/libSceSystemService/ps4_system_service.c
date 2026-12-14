@@ -110,7 +110,10 @@ int32_t sceSystemServiceGetStatus(OrbisSystemServiceStatus *status) {
     pthread_mutex_unlock(&g_event_mutex);
     status->is_system_ui_overlaid = false;
     status->is_in_background_execution = false;
-    status->is_cpu_mode7_cpu_normal = true;
+    // CUSA00104 reads the entire word at offset 4 as the system overlay
+    // flag. Keep the newer CPU mode byte clear for this legacy layout.
+    const char *legacy = getenv("PS4_LEGACY_OVERLAY_WORD");
+    status->is_cpu_mode7_cpu_normal = !(legacy && !strcmp(legacy, "1"));
     status->is_game_live_streaming_on_air = false;
     status->is_out_of_vr_play_area = false;
     return 0;

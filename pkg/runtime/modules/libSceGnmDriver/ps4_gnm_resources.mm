@@ -1606,6 +1606,10 @@ static bool DecodeImageUncached(const uint32_t* dwords, uint32_t num_dwords, Ima
     const bool msaa = out->type == ImageType::Color2DMsaa || out->type == ImageType::Color2DMsaaArray;
     out->num_levels = msaa ? 1 : out->last_level + 1;
     out->num_samples = msaa ? 1u << out->last_level : 1;
+    // A single-sample GCN descriptor needs an ordinary 2D view in Metal.
+    if (msaa && out->num_samples == 1) {
+        out->type = out->type == ImageType::Color2DMsaa ? ImageType::Color2D : ImageType::Color2DArray;
+    }
     out->depth = out->type == ImageType::Color3D ? depth_field + 1 : 1;
     uint32_t slices = depth_field + 1;
     if (out->type == ImageType::Color3D) slices = 1;
@@ -4768,27 +4772,43 @@ uint32_t TextureCache::FindVolumeMips(const ImageDesc& img, __strong id<MTLTextu
 
 uint32_t TextureCache::FindPackedMipTargets(const ImageDesc& img, __strong id<MTLTexture> (&srcs)[kMaxMips],
                                             uint64_t* addrs) const {
-    if (!img.pixel.compressed || img.pixel.bytes_per_block != 16 || img.mtl_texture_type != MTLTextureType2D ||
-        img.num_samples != 1 || img.tile_mode != TileMode::Thin1DThin || !HintNear(img.address, 1))
+    if (!img.pixel.compressed || (img.pixel.bytes_per_block != 16 && img.pixel.bytes_per_block != 8) || img.mtl_texture_type != MTLTextureType2D ||
+        img.num_samples != 1 || (img.tile_mode != TileMode::Thin1DThin && img.tile_mode != TileMode::Thin2DThin) || !HintNear(img.address, 1))
         return 0;
     TimedLock lk(mutex_);
     const auto latest = [&](uint64_t address) {
         return LastWrittenLocked(address, Entry::Color, [](const Entry*) { return true; });
     };
+    const auto format = img.pixel.bytes_per_block == 8 ? MTLPixelFormatRG32Uint : MTLPixelFormatRGBA32Uint;
     const Entry* base = latest(img.address);
-    if (!base || base->mtl_format != MTLPixelFormatRGBA32Uint || !base->write_order) return 0;
+    if (!base || base->mtl_format != format || !base->write_order) return 0;
     // The Neo alternate layout and bank swizzle affect macro tiles, not Thin1DThin.
     const SurfaceDesc sd = img.ToSurfaceDesc();
     SurfaceLayout layout{};
     if (sd.layers != 1 || !ComputeSurfaceLayout(sd, &layout) ||
         layout.num_mips > MaxMips(img.width, img.height, 1))
         return 0;
-    // shortcut: only a complete GPU chain, until GPU/guest composition is supported per mip.
+    // Macro-tiled targets are already linearized by Metal. Use the matching leading
+    // levels and let the sampler clamp to the last available mip for small tails.
+    if (img.tile_mode == TileMode::Thin2DThin) {
+        uint32_t n = 0;
+        for (; n < layout.num_mips && n < kMaxMips; ++n) {
+            const uint64_t addr = img.address + layout.mips[n].offset;
+            const Entry* e = latest(addr);
+            if (!e || e->mtl_format != format || !e->write_order || e->tex_type != MTLTextureType2D ||
+                e->samples != 1 || e->width != (std::max(1u,img.width >> n)+3)/4 ||
+                e->height != (std::max(1u,img.height >> n)+3)/4) break;
+            TouchLocked(e);
+            srcs[n] = e->tex;
+            if (addrs) addrs[n] = addr;
+        }
+        return n;
+    }
     for (uint32_t m = 0; m < layout.num_mips; ++m) {
         const uint64_t addr = img.address + layout.mips[m].offset;
         const Entry* e = m == 0 ? base : latest(addr);
         const MipLayout& level = layout.mips[m];
-        if (!e || !e->write_order || e->mtl_format != MTLPixelFormatRGBA32Uint ||
+        if (!e || !e->write_order || e->mtl_format != format ||
             e->tex_type != MTLTextureType2D || e->samples != 1 || e->levels != 1 ||
             e->width != (std::max(1u, img.width >> m) + 3) / 4 ||
             e->height != (std::max(1u, img.height >> m) + 3) / 4 ||
