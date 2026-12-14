@@ -881,6 +881,8 @@ void shim_sceKernelAllocateDirectMemory(GuestContext *ctx) {
     uint64_t physAddrOutGuest = ctx->r9;
 
     off_t physAddr = 0;
+    // This local CUSA00104 build treats physical page zero as an invalid allocation.
+    if (!searchStart) searchStart = 16384;
     int rc = sceKernelAllocateDirectMemory(searchStart, searchEnd, length, alignment, type, &physAddr);
     if (rc == 0 && physAddrOutGuest != 0) {
         *(off_t *)(ctx->mem_base + physAddrOutGuest) = physAddr;

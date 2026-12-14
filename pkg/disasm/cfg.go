@@ -423,6 +423,45 @@ func (d *Disassembler) seedableFunc(addr uint64) bool {
 	return codePointerEntry(d.elf, addr)
 }
 
+// Non-PIE executables can pass a callback as an absolute MOV immediate.
+// Require a known function start or a return followed by alignment padding
+// so ordinary integer constants do not seed arbitrary instruction interiors.
+func (d *Disassembler) absoluteCallback(inst x86asm.Inst) uint64 {
+	imm, ok := inst.Args[1].(x86asm.Imm)
+	if !ok || imm < 16 || inst.DataSize < 32 || d.elf == nil {
+		return 0
+	}
+	a := uint64(imm)
+	if a&15 != 0 || !d.inCode(a) || a >= uint64(len(d.elf.MemoryImage)) {
+		return 0
+	}
+	if d.elf.IsFuncEntry(a) {
+		return a
+	}
+	if d.elf.InUnwindScope(a) && !d.elf.InUnwindGap(a) {
+		return 0
+	}
+	img := d.elf.MemoryImage
+	for offset := uint64(1); offset <= 16; offset++ {
+		i := a - offset
+		if img[i] != 0xc3 {
+			continue
+		}
+		j := i + 1
+		for j < a {
+			pad, err := x86asm.Decode(img[j:a], 64)
+			if err != nil || pad.Op != x86asm.NOP || pad.Len == 0 {
+				break
+			}
+			j += uint64(pad.Len)
+		}
+		if j == a && looksLikeGapFuncStart(img, a) {
+			return a
+		}
+	}
+	return 0
+}
+
 // AnalyzeReachable traverses and discovers all functions reachable from the given entry addresses.
 func (d *Disassembler) AnalyzeReachable(entryAddrs []uint64) error {
 	return d.WalkReachable(entryAddrs, func(fn *Function) error {
@@ -609,6 +648,11 @@ func (d *Disassembler) disasmLinearFunction(entryAddr uint64, size uint64) (*Fun
 			}
 		}
 
+		if inst.Op == x86asm.MOV {
+			if a := d.absoluteCallback(inst); a != 0 {
+				discoveredCalls = append(discoveredCalls, a)
+			}
+		}
 		// Record function pointers loaded via LEA RIP+disp.
 		// Jump tables also use LEA; only seed a call if the target looks like a prologue.
 		if inst.Op == x86asm.LEA {
@@ -1044,6 +1088,10 @@ func (d *Disassembler) disasmBranchFollowing(entryAddr uint64) (*Function, []uin
 						if d.isNoReturn(target) {
 							isTerminal = true
 						}
+					}
+				case x86asm.MOV:
+					if a := d.absoluteCallback(inst); a != 0 {
+						discoveredCalls = append(discoveredCalls, a)
 					}
 				case x86asm.LEA:
 					if mem, ok := inst.Args[1].(x86asm.Mem); ok && mem.Base == x86asm.RIP {
