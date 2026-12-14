@@ -2254,6 +2254,8 @@ id<MTLTexture> MipChainFor(ImageDesc& img, bool encode);
 // A multisampled color target with the samples in the guest's order (the copy of one whose passes had
 // a PassKey::sample_order); others unchanged.
 id<MTLTexture> SampleOrderCopy(id<MTLTexture> t, bool encode);
+id<MTLTexture> EqaaTwin(id<MTLTexture> t, uint32_t samples);
+void EqaaCopy(id<MTLTexture> src, id<MTLTexture> dst, uint32_t sample_order);
 // The color target at `address` for a level of `w` x `h`: the last written one of that size, else
 // the last written one.
 id<MTLTexture> ColorTargetFor(uint64_t address, uint32_t w, uint32_t h);
@@ -6112,6 +6114,11 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
                     tex ? "ok" : "nil");
         if (ib.table != UINT32_MAX) NoteTableEntry(s, flat, i, tex != nil, table_counts ? &*table_counts : nullptr);
         const MTLTextureType want = ShaderTextureType(ib);
+        if (want == MTLTextureType2DMultisample && tex && tex.textureType == MTLTextureType2D) {
+            id<MTLTexture> source = S.tex->FindColorTarget(img.address);
+            auto it = S.eqaa_twin.find((__bridge void*)source);
+            if (it != S.eqaa_twin.end()) tex = it->second;
+        }
         for (uint32_t k = 0; k < nb; ++k) {
             id<MTLTexture> v = nil;
             if (tex) {
@@ -6673,8 +6680,8 @@ id<MTLTexture> MipChainFor(ImageDesc& img, bool encode) {
     const bool volume = img.mtl_texture_type == MTLTextureType3D;
     if ((!volume && !IsMipChainType(img.mtl_texture_type)) || (!packed && img.num_levels < 2 && img.mtl_texture_type != MTLTextureType2DArray))
         return nil;
-    if (packed && (img.mtl_texture_type != MTLTextureType2D || img.pixel.bytes_per_block != 16 ||
-                   img.tile_mode != TileMode::Thin1DThin))
+    if (packed && (img.mtl_texture_type != MTLTextureType2D || (img.pixel.bytes_per_block != 16 && img.pixel.bytes_per_block != 8) ||
+                   (img.tile_mode != TileMode::Thin1DThin && img.tile_mode != TileMode::Thin2DThin)))
         return nil;
     const uint32_t total_slices =
         volume || img.mtl_texture_type == MTLTextureType2D ? 1u : std::max(1u, img.num_layers);
@@ -6944,6 +6951,17 @@ void PrepareDepthCompanions(const Shader* s, const std::vector<uint32_t>& flat) 
         }
         if (id<MTLTexture> dt = DepthTargetAsColor(img)) {
             DepthCompanion(dt, true);
+        } else if (s->imgs[i].view_type == 14 && img.num_samples == 1) {
+            // A Metal texture2d_ms cannot alias a 1x render target. Spread its value to
+            // every sample before binding it to the multisample shader.
+            id<MTLTexture> src = S.tex->FindColorTarget(img.address);
+            if (src && src.textureType == MTLTextureType2D && src.width == img.width && src.height == img.height) {
+                id<MTLTexture> twin = EqaaTwin(src, 2);
+                if (twin) {
+                    EndEncoders();
+                    EqaaCopy(src, twin, 0);
+                }
+            }
         } else if (img.num_samples > 1) {
             SampleOrderCopy(S.tex->FindColorTarget(img.address), true);
         } else {

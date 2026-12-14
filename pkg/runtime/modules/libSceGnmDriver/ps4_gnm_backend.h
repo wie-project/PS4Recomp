@@ -338,10 +338,10 @@ public:
     virtual void CopyBufferToTexture(id<MTLBuffer> src, uint64_t src_off, uint64_t row_bytes, uint64_t image_bytes,
                                      MTLSize size, id<MTLTexture> dst, uint32_t slice, uint32_t level,
                                      MTLOrigin origin) = 0;
-    // One RGBA32Uint texel holds one 16-byte BC block; Metal cannot blit between their formats.
+    // An RG32Uint or RGBA32Uint texel holds one 8- or 16-byte BC block; Metal cannot blit between their formats.
     void CopyPackedMipLevel(id<MTLTexture> blocks, id<MTLBuffer> staging, id<MTLTexture> dst,
                             uint32_t level, MTLSize size) {
-        const uint64_t row = blocks.width * 16;
+        const uint64_t row = blocks.width * (blocks.pixelFormat == MTLPixelFormatRG32Uint ? 8 : 16);
         CopyTextureToBuffer(blocks, MTLSizeMake(blocks.width, blocks.height, 1), staging, row);
         CopyBufferToTexture(staging, 0, row, 0, size, dst, 0, level, MTLOriginMake(0, 0, 0));
     }
