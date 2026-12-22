@@ -199,11 +199,17 @@ uint64_t ps4_gpumem_overlap(uint64_t lo, uint64_t hi, const uint64_t (*ranges)[2
 // 512 MiB (607 MiB on 8 GB).
 typedef struct ps4_lowmem_preset {
     int on;
-    uint64_t gpu_budget_mb, tex_cache_mb, window_idle_s, scrub_s;
+    uint64_t gpu_budget_mb, tex_cache_mb, window_idle_s, scrub_s, window_mb;
 } ps4_lowmem_preset;
 void ps4_lowmem_preset_init(ps4_lowmem_preset *p, uint64_t mem_total, const char *word);
 // The value to use for one word: the environment's when set, else the preset's (as text in buf), else NULL.
 const char *ps4_lowmem_pick(const char *env, int preset_on, uint64_t preset_value, char *buf, unsigned long size);
+
+// Size of the shared no-copy window a small guest range is bound through (PS4_GNM_WINDOW_MB; 16 MiB stock, 4 MiB
+// with the low-memory preset). A no-copy buffer wires every page it covers, so a smaller window pins less. `env`
+// is the word (NULL = unset); a value that is not a power of two in [2, 64] is ignored. Returns bytes.
+#define PS4_GNM_SUBWINDOW_DEFAULT_MB 16ull
+uint64_t ps4_gnm_subwindow_bytes(const char *env, const ps4_lowmem_preset *preset);
 
 // ---- System memory pressure (PS4_GNM_MEMPRESSURE, or on with PS4_LOW_MEMORY) ----
 // A DISPATCH_SOURCE_TYPE_MEMORYPRESSURE event holds the renderer in its over-budget state (idle windows and

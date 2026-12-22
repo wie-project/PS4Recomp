@@ -397,6 +397,18 @@ void ps4_lowmem_preset_init(ps4_lowmem_preset *p, uint64_t mem_total, const char
     p->tex_cache_mb = mb / 4 < 512 ? 512 : mb / 4;
     p->window_idle_s = 2;
     p->scrub_s = 10;
+    p->window_mb = 4;
+}
+
+uint64_t ps4_gnm_subwindow_bytes(const char *env, const ps4_lowmem_preset *preset) {
+    uint64_t mb = PS4_GNM_SUBWINDOW_DEFAULT_MB;
+    if (preset && preset->on && preset->window_mb) mb = preset->window_mb;
+    if (env && *env) {
+        char *e = NULL;
+        const unsigned long long v = strtoull(env, &e, 10);
+        if (e && !*e && v >= 2 && v <= 64 && (v & (v - 1)) == 0) mb = v;
+    }
+    return mb << 20;
 }
 
 const char *ps4_lowmem_pick(const char *env, int preset_on, uint64_t preset_value, char *buf, unsigned long size) {

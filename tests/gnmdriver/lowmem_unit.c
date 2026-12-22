@@ -75,6 +75,25 @@ static void test_policies(void) {
     CHECK(gp.idle_ns == 6 * S);
 }
 
+static void test_subwindow(void) {
+    ps4_lowmem_preset off, on;
+    ps4_lowmem_preset_init(&off, 8 * GiB, NULL);
+    ps4_lowmem_preset_init(&on, 8 * GiB, "1");
+    CHECK(on.window_mb == 4);
+    CHECK(ps4_gnm_subwindow_bytes(NULL, &off) == 16 * MiB);  // stock unchanged
+    CHECK(ps4_gnm_subwindow_bytes(NULL, NULL) == 16 * MiB);
+    CHECK(ps4_gnm_subwindow_bytes(NULL, &on) == 4 * MiB);    // preset lowers it
+    CHECK(ps4_gnm_subwindow_bytes("8", &on) == 8 * MiB);     // explicit word wins
+    CHECK(ps4_gnm_subwindow_bytes("32", &off) == 32 * MiB);
+    CHECK(ps4_gnm_subwindow_bytes("2", &off) == 2 * MiB);
+    CHECK(ps4_gnm_subwindow_bytes("64", &off) == 64 * MiB);
+    CHECK(ps4_gnm_subwindow_bytes("1", &off) == 16 * MiB);   // too small: ignored
+    CHECK(ps4_gnm_subwindow_bytes("128", &on) == 4 * MiB);   // too large: ignored
+    CHECK(ps4_gnm_subwindow_bytes("12", &off) == 16 * MiB);  // not a power of two
+    CHECK(ps4_gnm_subwindow_bytes("8x", &off) == 16 * MiB);  // junk
+    CHECK(ps4_gnm_subwindow_bytes("", &on) == 4 * MiB);
+}
+
 static void test_pressure(void) {
     const uint64_t now = 100 * S;
     CHECK(ps4_gpumem_pressure_until(2, now, 0) == now + 10 * S);          // WARN
@@ -94,6 +113,7 @@ int main(void) {
     test_preset_values();
     test_pick();
     test_policies();
+    test_subwindow();
     test_pressure();
     if (fails) {
         fprintf(stderr, "lowmem_unit: %d failure(s)\n", fails);

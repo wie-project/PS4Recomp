@@ -1755,7 +1755,12 @@ bool GuestAddressMapped(void* c, uint64_t addr) {
 // NULL page area (ps4_gnm_guest_window.h).
 // =====================================================================================
 const uint64_t kWindow = PS4_GNM_WINDOW_SIZE;
-const uint64_t kSubWindow = 16ull << 20;
+// PS4_GNM_WINDOW_MB: size of the shared window a small guest range is bound through (16 MiB; 4 MiB with PS4_LOW_MEMORY)
+static const uint64_t kSubWindow = [] {
+    ps4_lowmem_preset low{};
+    ps4_lowmem_preset_init(&low, ps4_gpumem_mem_total(), getenv("PS4_LOW_MEMORY"));
+    return ps4_gnm_subwindow_bytes(getenv("PS4_GNM_WINDOW_MB"), &low);
+}();
 const uint64_t kCrossWindowAlign = 2ull << 20;
 const uint64_t kAcctWindow = 2ull << 20;
 
