@@ -383,3 +383,39 @@ void ps4_gpumem_map_line(char *buf, unsigned long size, const void *guest, uint6
     if (size) buf[0] = 0;
 #endif
 }
+
+void ps4_lowmem_preset_init(ps4_lowmem_preset *p, uint64_t mem_total, const char *word) {
+    memset(p, 0, sizeof(*p));
+    if (!word) return;
+    if (strcmp(word, "1") == 0) p->on = 1;
+    else if (strcmp(word, "auto") == 0) p->on = mem_total && mem_total <= (8ull << 30);
+    if (!p->on) return;
+    uint64_t mb = mem_total ? (mem_total >> 20) / 100 * 30 : 2048;
+    if (mb < 1536) mb = 1536;
+    if (mb > 3072) mb = 3072;
+    p->gpu_budget_mb = mb;
+    p->tex_cache_mb = mb / 4 < 512 ? 512 : mb / 4;
+    p->window_idle_s = 2;
+    p->scrub_s = 10;
+}
+
+const char *ps4_lowmem_pick(const char *env, int preset_on, uint64_t preset_value, char *buf, unsigned long size) {
+    if (env) return env;
+    if (!preset_on || !buf || size < 2) return NULL;
+    snprintf(buf, size, "%llu", (unsigned long long)preset_value);
+    return buf;
+}
+
+uint64_t ps4_gpumem_pressure_until(unsigned long level, uint64_t now_ns, uint64_t until_ns) {
+    uint64_t hold = 0;
+    if (level & 4ul) hold = 30000000000ull;      // DISPATCH_MEMORYPRESSURE_CRITICAL
+    else if (level & 2ul) hold = 10000000000ull; // DISPATCH_MEMORYPRESSURE_WARN
+    else if (level & 1ul) return 0;              // DISPATCH_MEMORYPRESSURE_NORMAL: pressure is over
+    else return until_ns;
+    const uint64_t end = now_ns + hold;
+    return end > until_ns ? end : until_ns;
+}
+
+int ps4_gpumem_effective_over(int budget_over, uint64_t now_ns, uint64_t pressure_until_ns) {
+    return budget_over || now_ns < pressure_until_ns;
+}

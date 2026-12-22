@@ -190,6 +190,30 @@ void ps4_gpumem_map_line(char *buf, unsigned long size, const void *guest, uint6
 // Bytes of [lo, hi) that lie in the n sorted disjoint ranges.
 uint64_t ps4_gpumem_overlap(uint64_t lo, uint64_t hi, const uint64_t (*ranges)[2], uint64_t n);
 
+// ---- Low-memory mode (PS4_LOW_MEMORY, docs/gpu-memory-budget.md) ----
+// One switch for Macs with 8 GB (or tight 16 GB): smaller GPU and texture budgets, guest windows released after
+// 2 s unused, pages at unmapped guest addresses given back every 10 s. word: PS4_LOW_MEMORY (NULL/"0"/junk = off,
+// "1" = on, "auto" = on when hw.memsize <= 8 GiB). Each value is only a default: the explicit word
+// (PS4_GNM_GPU_BUDGET_MB, PS4_GNM_TEX_CACHE_MB, PS4_GNM_GPU_WINDOW_IDLE_S, PS4_GNM_MEM_SCRUB) still wins.
+// GPU budget: 30% of RAM clamped to [1536, 3072] MiB (2430 MiB on 8 GB); texture cache: a quarter of it, at least
+// 512 MiB (607 MiB on 8 GB).
+typedef struct ps4_lowmem_preset {
+    int on;
+    uint64_t gpu_budget_mb, tex_cache_mb, window_idle_s, scrub_s;
+} ps4_lowmem_preset;
+void ps4_lowmem_preset_init(ps4_lowmem_preset *p, uint64_t mem_total, const char *word);
+// The value to use for one word: the environment's when set, else the preset's (as text in buf), else NULL.
+const char *ps4_lowmem_pick(const char *env, int preset_on, uint64_t preset_value, char *buf, unsigned long size);
+
+// ---- System memory pressure (PS4_GNM_MEMPRESSURE, or on with PS4_LOW_MEMORY) ----
+// A DISPATCH_SOURCE_TYPE_MEMORYPRESSURE event holds the renderer in its over-budget state (idle windows and
+// sampled textures released, staging caches purged) for a while, as if the GPU budget were exceeded.
+// level: the dispatch flags (1 NORMAL, 2 WARN, 4 CRITICAL). Returns the new hold end: WARN 10 s, CRITICAL 30 s
+// after now_ns (never earlier than the current until_ns); NORMAL ends the hold (0).
+uint64_t ps4_gpumem_pressure_until(unsigned long level, uint64_t now_ns, uint64_t until_ns);
+// Over-budget state the renderer acts on: the budget's own, or a pressure hold not yet ended.
+int ps4_gpumem_effective_over(int budget_over, uint64_t now_ns, uint64_t pressure_until_ns);
+
 #ifdef __cplusplus
 }
 #endif

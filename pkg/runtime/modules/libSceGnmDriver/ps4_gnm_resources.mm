@@ -20,6 +20,7 @@
 #include <mach/mach_vm.h>
 #endif
 #include "ps4_gnm_resources.h"
+#include "ps4_gnm_mipskip.h"
 #include "ps4_hitch.h"
 
 #include <math.h>
@@ -1710,13 +1711,18 @@ uint32_t LevelsLeftOut(const ImageDesc& img) {
         const char* v = getenv("PS4_GNM_TEX_ALL_LEVELS");
         return v && v[0] == '1';
     }();
+    static const ps4gnm_mipskip::Policy skip =
+        ps4gnm_mipskip::ParsePolicy(getenv("PS4_GNM_TEX_MIP_SKIP"), getenv("PS4_GNM_TEX_MIP_SKIP_MIN"));
     // Block-compressed: nothing the GPU draws or stores into shares the texture. Levels of one 2D
     // surface follow each other in memory, the largest first.
-    if (all || !img.valid || !img.base_level || img.type != ImageType::Color2D ||
+    if (all || !img.valid || (!img.base_level && !skip.skip) || img.type != ImageType::Color2D ||
         img.mtl_texture_type != MTLTextureType2D || !img.tiled || !img.pixel.compressed || img.num_samples != 1)
         return 0;
     const uint32_t levels = std::min(std::min(img.num_levels, (uint32_t)kMaxMips), MaxMips(img.width, img.height, 1));
-    return img.base_level < levels ? img.base_level : 0;
+    const uint32_t streamed = img.base_level < levels ? img.base_level : 0;
+    // PS4_GNM_TEX_MIP_SKIP: the largest levels of big textures too (ps4_gnm_mipskip.h)
+    const uint32_t skipped = ps4gnm_mipskip::LevelsToSkip(skip, img.width, img.height, levels);
+    return std::max(streamed, skipped);
 }
 
 extern "C" int32_t sceKernelIsNeoMode(void);
