@@ -72,6 +72,7 @@
 #include "ps4_gnm_compute_hazard.h"
 #include "ps4_gnm_flat_hazard.h"
 #include "ps4_gnm_guest_window.h"
+#include <malloc/malloc.h>
 #include "ps4_gnm_membudget.h"
 #include "ps4_gnm_mipskip.h"
 #include "ps4_gnm_frame_gaps.h"
@@ -1915,9 +1916,11 @@ void StartGpuMemSampler(uint64_t mem_size) {
     const uint64_t map_s = mv ? strtoull(mv, nullptr, 10) : 0;
     const char* sv = w_scrub;
     const uint64_t scrub_s = sv ? strtoull(sv, nullptr, 10) : 0;
-    std::thread([period_s, map_s, scrub_s] {
+    const char* rv = getenv("PS4_GNM_HEAP_RELIEF");
+    const uint64_t relief_s = rv ? strtoull(rv, nullptr, 10) : (low.on ? 30 : 0);
+    std::thread([period_s, map_s, scrub_s, relief_s] {
         pthread_setname_np("gnm-mem");
-        uint64_t map_last = 0, scrub_last = 0, scrub_bytes = 0;
+        uint64_t map_last = 0, scrub_last = 0, scrub_bytes = 0, relief_last = 0;
         bool was_pressed = false;
         ps4_gpumem_log_state log{};
         ps4_gpumem_budget_state budget{};
@@ -2013,6 +2016,13 @@ void StartGpuMemSampler(uint64_t mem_size) {
                     fprintf(stderr, "[gnm-mem] gave back %llu MiB of pages at unmapped guest addresses (%llu MiB in all; "
                                     "longest step %.2f ms)\n",
                             (unsigned long long)(bytes >> 20), (unsigned long long)(scrub_bytes >> 20), most / 1e6);
+            }
+            // PS4_GNM_HEAP_RELIEF=<seconds> (30 s with PS4_LOW_MEMORY): hand the malloc zones' freed pages back to the system
+            if (relief_s && s.t_ns - relief_last >= relief_s * 1000000000ull) {
+                relief_last = s.t_ns;
+                const size_t back = malloc_zone_pressure_relief(nullptr, 0);
+                if (back >= (32ull << 20))
+                    fprintf(stderr, "[gnm-mem] malloc gave back %llu MiB of freed pages\n", (unsigned long long)(back >> 20));
             }
             if (map_s && s.t_ns - map_last >= map_s * 1000000000ull) {
                 map_last = s.t_ns;
@@ -12339,6 +12349,11 @@ bool Init(GuestContext* ctx) {
             long long mb_v = mb ? strtoll(mb, &mb_end, 10) : 0;
             if (!mb || mb_end == mb || *mb_end || mb_v <= 0 || mb_v > (1ll << 20)) mb_v = 384;
             const uint64_t budget = (uint64_t)mb_v << 20;
+            {   // PS4_LOW_MEMORY: no archive file opened at the start (ps4_gnm_pipeline_archive.h, PS4_GNM_PSO_BULK=2)
+                ps4_lowmem_preset lm{};
+                ps4_lowmem_preset_init(&lm, ps4_gpumem_mem_total(), getenv("PS4_LOW_MEMORY"));
+                if (lm.on) setenv("PS4_GNM_PSO_BULK", "2", 0);
+            }
             if (ps4gnm_pso_archive::Open(S.dev, S.msl_cache_dir, budget)) ps4gnm_pso_archive::StartPeriodicSave(300);
         }
         ps4gnm_shader_cache::Start(S.profile, S.msl);
