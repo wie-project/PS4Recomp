@@ -15,6 +15,7 @@
 #include "ps4_output_gamma.h"
 #include "ps4_present_queue.h"
 #include "ps4_present_stats.h"
+#include "ps4_compile_notice_view.h"
 #include "ps4_screenshot_cadence.h"
 #include "ps4_title_stats.h"
 #include "ps4_vblank_clock.h"
@@ -96,6 +97,45 @@ static id<MTLTexture> g_screenTexture = nil;
 static int g_width = 1920;
 static int g_height = 1080;
 static BOOL g_inited = NO;
+
+// The notice of shader compiles in the window's bottom-left corner (ps4_compile_notice.h;
+// PS4_COMPILE_NOTICE=0: off, PS4_COMPILE_NOTICE_LOG=1: log what it shows). It runs on the main
+// thread's own timer, so it also shows while the game presents nothing.
+static void (*_Atomic g_compile_source)(ps4_compile_counts *);
+
+void ps4_metal_screen_set_compile_source(void (*read)(ps4_compile_counts *out)) {
+    atomic_store_explicit(&g_compile_source, read, memory_order_release);
+}
+
+static void compile_notice_tick(PS4CompileNotice *n, bool log) {
+    static ps4_compile_notice state; // main thread only
+    void (*read)(ps4_compile_counts *) = atomic_load_explicit(&g_compile_source, memory_order_acquire);
+    if (!read) return;
+    ps4_compile_counts counts = {0};
+    read(&counts);
+    ps4_notice_view v;
+    ps4_compile_notice_step(&state, (uint64_t)(CACurrentMediaTime() * 1000.0), &counts, &v);
+    @autoreleasepool {
+        const bool changed = notice_apply(n, &v, g_metalLayer, g_window ? g_window.backingScaleFactor : 1.0);
+        if (changed && log)
+            fprintf(stderr, "[compile-notice] t=%.1f s: %s%s%s\n", CACurrentMediaTime(), v.mode == PS4_NOTICE_HIDDEN ? "hidden" : v.title,
+                    v.extra[0] ? "  " : "", v.extra);
+    }
+}
+
+static void compile_notice_start(void) {
+    static dispatch_source_t timer;
+    const char *e = getenv("PS4_COMPILE_NOTICE"), *l = getenv("PS4_COMPILE_NOTICE_LOG");
+    if (timer || (e && strcmp(e, "0") == 0)) return;
+    const bool log = l && strcmp(l, "1") == 0;
+    PS4CompileNotice *n = notice_new();
+    timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC, 20 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(timer, ^{
+        compile_notice_tick(n, log);
+    });
+    dispatch_resume(timer);
+}
 
 // AppKit must be driven from the host main thread. Guest code runs on other
 // host threads (see ps4_host_run_main_loop), so marshal AppKit work there.
@@ -333,6 +373,7 @@ static int metal_screen_init_main(int width, int height, const char *title) {
         g_screenTexture = [g_device newTextureWithDescriptor:texDesc];
 
         g_inited = YES;
+        compile_notice_start();
     }
 
     ps4_metal_screen_pump_events();

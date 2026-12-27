@@ -62,18 +62,21 @@ struct Header {
     uint32_t stage;
     uint64_t h1, h2;
     uint32_t msl_len;
-    uint32_t reserved;
+    uint32_t flags; // kUnused
     uint64_t payload_size;
     uint64_t payload_hash;
 };
 static_assert(sizeof(Header) == 56, "library store header layout");
+// Header::flags: written before play (SetPreparing) and not loaded by any session yet. The first Load
+// clears it. Entries of other versions have 0 here.
+constexpr uint32_t kUnused = 1;
 
 enum class Status { kOk, kTooSmall, kBadMagic, kBadVersion, kWrongKey, kWrongStage, kBadSize, kBadHash };
 const char* StatusName(Status s);
 
 // 64-bit hash of a payload (the same word hash as MakeKey's h2).
 uint64_t PayloadHash(const uint8_t* p, size_t n);
-void Encode(const Key& k, uint32_t stage, const uint8_t* payload, size_t n, std::vector<uint8_t>* out);
+void Encode(const Key& k, uint32_t stage, const uint8_t* payload, size_t n, std::vector<uint8_t>* out, uint32_t flags = 0);
 // Checks a file's bytes against the expected key and stage; on kOk *payload/*payload_n locate
 // the archive bytes inside data.
 Status Decode(const uint8_t* data, size_t n, const Key& want, uint32_t stage, const uint8_t** payload,
@@ -105,8 +108,8 @@ const std::string& Dir();
 // True if an entry for k is on disk or being written.
 bool Has(const Key& k);
 // Reads the header of the entry named by k.h1/k.h2 (k.len is not used): its full key and stage.
-// False if there is no such entry or its header is not of this format.
-bool Peek(const Key& k, Key* full, uint32_t* stage);
+// False if there is no such entry or its header is not of this format. unused (optional): Header::kUnused.
+bool Peek(const Key& k, Key* full, uint32_t* stage, bool* unused = nullptr);
 // The function of stage `stage` from the entry of k, or nil. Reads and checks the file, creates
 // the library from it; an entry that fails is deleted (it is written again by a later pipeline).
 // why (optional) gets the reason of a failure.
@@ -119,6 +122,9 @@ id<MTLFunction> Load(const Key& k, uint32_t stage, std::string* why);
 bool ReportPipelineFailure(const Key* a, const Key* b = nullptr);
 // Failures counted this session (refused loads and reported pipelines).
 uint32_t Failures();
+
+// Entries written from now on are prepared ones (kUnused): no pipeline of the game asked for them yet.
+void SetPreparing(bool on);
 
 // Writes entries for the functions of a pipeline that has just been built, for each given key
 // without an entry (vs or ps may be null). Asynchronous; the descriptor is copied.

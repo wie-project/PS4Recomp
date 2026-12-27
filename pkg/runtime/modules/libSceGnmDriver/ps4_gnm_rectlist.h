@@ -18,6 +18,7 @@
 #include <string>
 
 #include "ps4_gnm_backend.h"
+#include "ps4_gnm_compile_status.h"
 
 namespace ps4gnm_rect {
 
@@ -58,6 +59,22 @@ inline uint64_t IndirectTriangleSlots(uint32_t max_index, Assembly how) {
     return MaxTriangleSlots(max_index > 0xfffffffcu ? 0xffffffffu : max_index + 3, how);
 }
 
+// The slots of a list of n indices: out[i] = in[i] - the lowest, which is returned (n > 0; *hi the
+// highest). Plain loops over arrays that do not overlap, which the compiler vectorizes: in one scene
+// the renderer makes some 2,000 of these a frame.
+template <class Index>
+inline uint32_t ListSlots(const Index* __restrict in, uint32_t n, uint32_t* __restrict out, uint32_t* hi) {
+    Index lo = in[0], top = in[0];
+    for (uint32_t i = 0; i < n; ++i) {
+        lo = in[i] < lo ? in[i] : lo;
+        top = in[i] > top ? in[i] : top;
+    }
+    const uint32_t base = lo;
+    for (uint32_t i = 0; i < n; ++i) out[i] = (uint32_t)in[i] - base;
+    *hi = top;
+    return base;
+}
+
 // Slots of a TriangleList, TriangleStrip or QuadList of `count` vertices (the index buffer values
 // of an indexed draw, 0..count-1 otherwise): 3 per complete triangle, in the order the vertices
 // make it. A strip's odd triangle n is (n, n+2, n+1), the winding of its even neighbours with n
@@ -74,7 +91,17 @@ inline uint32_t BuildTriangleSlots(const void* indices, bool i32, uint32_t count
     };
     uint32_t n = 0;
     if (how == Assembly::List) {
-        for (uint32_t i = 0; i < count - count % 3; ++i) slots[n++] = at(i); // an incomplete last one is dropped
+        n = count - count % 3; // an incomplete last one is dropped
+        uint32_t lo = 0, hi = n ? n - 1 : 0;
+        if (!n || !indices)
+            for (uint32_t i = 0; i < n; ++i) slots[i] = i;
+        else if (i32)
+            lo = ListSlots(static_cast<const uint32_t*>(indices), n, slots, &hi);
+        else
+            lo = ListSlots(static_cast<const uint16_t*>(indices), n, slots, &hi);
+        *first = lo;
+        *range = n ? hi - lo + 1 : 0;
+        return n;
     } else if (how == Assembly::Quads) {
         for (uint32_t q = 0; q + 4 <= count; q += 4) {
             const uint32_t a = at(q), b = at(q + 1), c = at(q + 2), d = at(q + 3);
@@ -278,9 +305,11 @@ inline MTLCompileOptions* LibraryOptions() {
 // until the compile is done (the caller's heap objects), never into a stack frame.
 inline void CompileLibrary(id<MTLDevice> dev, const std::string& msl, __strong id<MTLFunction>* fn, bool* pending,
                            LibraryStatus* status, uint64_t code_addr, bool expand) {
+    ps4gnm_compile::Begin();
     [dev newLibraryWithSource:[NSString stringWithUTF8String:msl.c_str()]
                       options:LibraryOptions()
             completionHandler:^(id<MTLLibrary> lib, NSError* e) {
+                ps4gnm_compile::End();
                 LibraryDone(lib, e, fn, pending, status, code_addr, expand);
             }];
 }

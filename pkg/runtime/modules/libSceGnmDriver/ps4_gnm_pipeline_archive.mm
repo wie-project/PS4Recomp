@@ -79,8 +79,9 @@ constexpr uint32_t kIndexVersion = 3; // 1: a single pipelines.metalar; 2: keys 
 // 64 additions per file, 128 files hold about 8000 pipelines. Over the cap (or the size budget)
 // the oldest files are deleted.
 constexpr int kMaxFiles = 128;
-// A save starts as soon as this many pipelines were added since the last one.
+// A save starts as soon as this many pipelines were added since the last one (SetSaveBatch).
 constexpr size_t kSaveBatch = 64;
+std::atomic<size_t> g_save_batch{kSaveBatch};
 // The periodic save skips smaller additions (the next batch or the quit save takes them), so
 // files are not created for one or two pipelines.
 constexpr size_t kTimerMin = 16;
@@ -328,7 +329,7 @@ void AddImpl(uint64_t key, Desc* d, AddFn add) {
             {
                 std::lock_guard<std::mutex> lk(A.mu);
                 A.unsaved.push_back(key);
-                full = A.unsaved.size() >= kSaveBatch;
+                full = A.unsaved.size() >= g_save_batch;
             }
             A.dirty = true;
             if (full) SaveOnQueue(SaveKind::Batch);
@@ -519,6 +520,10 @@ void Add(uint64_t key, MTLComputePipelineDescriptor* d) {
     AddImpl(key, d, ^bool(MTLComputePipelineDescriptor* c, NSError** e) {
         return [A.archive addComputePipelineFunctionsWithDescriptor:c error:e];
     });
+}
+
+void SetSaveBatch(size_t n) {
+    g_save_batch = n ? n : kSaveBatch;
 }
 
 bool SaveNow(double timeout_s) {
