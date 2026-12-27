@@ -113,7 +113,8 @@ bool Peek(const Key& k, Key* full, uint32_t* stage, bool* unused = nullptr);
 // The function of stage `stage` from the entry of k, or nil. Reads and checks the file, creates
 // the library from it; an entry that fails is deleted (it is written again by a later pipeline).
 // why (optional) gets the reason of a failure.
-id<MTLFunction> Load(const Key& k, uint32_t stage, std::string* why);
+// mark: the game asked for it (it counts as used: kUnused, and the least recently used order).
+id<MTLFunction> Load(const Key& k, uint32_t stage, std::string* why, bool mark = true);
 // One pipeline could not be built with functions loaded from the entries a and b (either may be
 // null; pass only the stored ones): deletes the entries (the caller compiles the MSL and
 // retries) and counts one failure toward the circuit breaker — none if every entry has counted

@@ -61,6 +61,7 @@
 #include "ps4_gnm_draw.h"
 #include "ps4_gnm_completion_fence.h"
 #include "ps4_gnm_depth_companion.h"
+#include "ps4_gnm_compute_hazard.h"
 #include "ps4_gnm_flat_hazard.h"
 #include "ps4_gnm_guest_window.h"
 #include "ps4_gnm_membudget.h"
@@ -69,6 +70,7 @@
 #include "ps4_gnm_record_writes.h"
 #include "ps4_gnm_buffer_fill.h"
 #include "ps4_gnm_copy_shader.h"
+#include "ps4_gnm_prep_pool.h"
 #include "ps4_gnm_rectlist.h"
 #include "ps4_gnm_push_data.h"
 #include "ps4_gnm_clear_color.h"
@@ -1782,6 +1784,8 @@ void SweepGuestWindows() {
         std::lock_guard<std::mutex> lk(S.arena.free_mu);
         for (id<MTLBuffer> b : S.arena.free_list) S.arena.on_drop(b); // free chunks: no work uses them
         S.arena.free_list.clear();
+        for (id<MTLBuffer> b : S.arena.free_big) S.arena.on_drop(b);
+        S.arena.free_big.clear();
         g_mem.purges.fetch_add(1, std::memory_order_relaxed);
         g_mem.tex_purge = true;
     } else if (over && g_mem.purge.futile == 10) {
@@ -3446,6 +3450,11 @@ void StartShaderWarmup() {
     auto next = std::make_shared<std::atomic<size_t>>(0);
     auto done = std::make_shared<std::atomic<size_t>>(0);
     auto store_done = std::make_shared<std::atomic<size_t>>(0);
+    struct Later {
+        std::mutex mu;
+        std::vector<std::pair<ps4gnm_lib_store::Key, uint32_t>> entries; // key, stage
+    };
+    auto later = std::make_shared<Later>();
     const double t0 = CFAbsoluteTimeGetCurrent();
     for (NSUInteger w = 0; w < workers; ++w) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
@@ -3462,9 +3471,15 @@ void StartShaderWarmup() {
                         ps4gnm_lib_store::Key full;
                         uint32_t stage = 0;
                         id<MTLFunction> fn = nil;
-                        bool unused = false; // prepared before play, not used so far: loaded when the game asks for it
-                        if (ps4gnm_lib_store::Peek(it.key, &full, &stage, &unused) && !unused)
-                            fn = ps4gnm_lib_store::Load(full, stage, nullptr);
+                        bool unused = false; // prepared before play, not used so far: after the others
+                        if (ps4gnm_lib_store::Peek(it.key, &full, &stage, &unused)) {
+                            if (unused) {
+                                std::lock_guard<std::mutex> lk(later->mu);
+                                later->entries.push_back({full, stage});
+                            } else {
+                                fn = ps4gnm_lib_store::Load(full, stage, nullptr);
+                            }
+                        }
                         if (fn) {
                             std::lock_guard<std::mutex> lk(S.async_mu);
                             if (!S.prewarm_taken.count(full.h1)) S.prewarmed[full.h1] = {full.h2, nil, fn};
@@ -3487,6 +3502,27 @@ void StartShaderWarmup() {
                 ps4gnm_compile::g_status.warm_done.fetch_add(1, std::memory_order_relaxed);
                 if (done->fetch_add(1) + 1 == items->size())
                     fprintf(stderr, "[gnm-draw] shader warm-up finished: %zu shaders in %.1f s\n", items->size(),
+                            CFAbsoluteTimeGetCurrent() - t0);
+            }
+            // The prepared entries: a new area asks for hundreds in one frame, 0.3 ms each when loaded
+            // there. They cost little here (the files stay mapped: 12,600 entries are 31 MB).
+            for (;;) {
+                std::pair<ps4gnm_lib_store::Key, uint32_t> e;
+                size_t left;
+                {
+                    std::lock_guard<std::mutex> lk(later->mu);
+                    if (later->entries.empty()) break;
+                    e = later->entries.back();
+                    later->entries.pop_back();
+                    left = later->entries.size();
+                }
+                @autoreleasepool {
+                    id<MTLFunction> fn = ps4gnm_lib_store::Load(e.first, e.second, nullptr, false);
+                    std::lock_guard<std::mutex> lk(S.async_mu);
+                    if (fn && !S.prewarm_taken.count(e.first.h1)) S.prewarmed[e.first.h1] = {e.first.h2, nil, fn};
+                }
+                if (!left)
+                    fprintf(stderr, "[gnm-draw] shader warm-up: prepared libraries ready in %.1f s\n",
                             CFAbsoluteTimeGetCurrent() - t0);
             }
         });
@@ -4376,7 +4412,6 @@ uint32_t TriBatch() {
         const char* v = getenv("PS4_GNM_TRI_BATCH");
         return v ? (uint32_t)strtoul(v, nullptr, 10) : 0u;
     }();
-    // in a a debug A/B run run only its own arm ("off 0x200") batches
     return n;
 }
 
@@ -11935,6 +11970,68 @@ struct VtxIn {
     BufferDesc bd;
     VertexFormatInfo vf;
 };
+// ---- PS4_GNM_PAR=<1-4> (off by default): preparation workers (ps4_gnm_prep_pool.h).
+// First job: the slots of a triangle-expanded draw (ps4gnm_rect::BuildTriangleSlots), which need
+// nothing but the draw's index memory. The CP queues it with the draw (QueueTriPrep) when no GPU work
+// that is queued, encoded or in flight writes those indices (GuestRangeSettled: the bytes are then
+// the ones the encoder would read), a worker builds the slots into the ticket's own memory, and the
+// encoder copies them into the arena where it would have built them (DrawEncode); it builds them
+// itself when no worker has started on them, when the inputs it works out differ from the ticket's,
+// or when the draw has no ticket. Nothing else changes: arena memory, Metal calls and every write the
+// guest can see stay on the encoder thread, in the queue's order.
+// What the threads share:
+//   the ticket (state word; job inputs and outputs)   ps4_gnm_prep_pool.h's hand-over rule, no lock
+//   DrawRec::prep                                      the CP until the draw is queued, then the encoder
+//   guest index memory                                 read only (as the encoder reads it, earlier)
+//   g_par_stats                                        relaxed atomic counters
+// A worker never touches S, the arena, the texture cache, Metal or the log.
+// PS4_GNM_PAR_CHECK=<n> (debug): the encoder also builds the slots of every n-th prepared draw itself
+// and counts the ones that differ (the [gnm-par] line's "differ").
+struct TriSlotJob {
+    const void* src = nullptr; // index memory, null for a non-indexed draw
+    bool i32 = false;
+    uint32_t count = 0;
+    ps4gnm_rect::Assembly how = ps4gnm_rect::Assembly::List;
+    std::vector<uint32_t> slots; // only grows: no fill per job
+    uint32_t n = 0, first = 0, range = 0;
+    void Run() {
+        const size_t need = (size_t)ps4gnm_rect::MaxTriangleSlots(count, how) + 1;
+        if (slots.size() < need) slots.resize(need);
+        n = ps4gnm_rect::BuildTriangleSlots(src, i32, count, how, slots.data(), &first, &range);
+    }
+};
+using TriPrepPool = ps4gnm::PrepPool<TriSlotJob>;
+constexpr uint64_t kParMaxSlots = 32768; // per ticket: 128 KiB at most, kept
+constexpr size_t kParTickets = 1024;
+struct ParStats {
+    std::atomic<uint64_t> used{0}, input_miss{0}, unsettled{0}, too_big{0}, checked{0}, differ{0};
+} g_par_stats;
+std::atomic<uint32_t> g_par_check{0}; // every n-th prepared draw, 0: none
+// The pool, or null (off). Never destroyed: its workers sleep until the process ends.
+TriPrepPool* ParPool() {
+    static TriPrepPool* const pool = []() -> TriPrepPool* {
+        const char* v = getenv("PS4_GNM_PAR");
+        if (!v || !*v || !strcmp(v, "0")) return nullptr;
+        if (v[1] || v[0] < '1' || v[0] > '4') {
+            fprintf(stderr, "[gnm-draw] FATAL: PS4_GNM_PAR=%s (1-4: preparation workers, 0 or unset: none)\n", v);
+            abort();
+        }
+        if (const char* c = getenv("PS4_GNM_PAR_CHECK"))
+            g_par_check.store(std::max(1u, (uint32_t)strtoul(c, nullptr, 10)), std::memory_order_relaxed);
+        TriPrepPool* p = new TriPrepPool(kParTickets);
+        p->Start((unsigned)(v[0] - '0'), [](unsigned i) {
+            char name[32];
+            snprintf(name, sizeof(name), "GNM Prep %u", i);
+            pthread_setname_np(name);
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        });
+        fprintf(stderr, "[gnm-draw] preparation workers on (PS4_GNM_PAR=%s): triangle slots%s\n", v,
+                g_par_check.load(std::memory_order_relaxed) ? ", results checked (PS4_GNM_PAR_CHECK)" : "");
+        return p;
+    }();
+    return pool;
+}
+
 struct DrawRec {
     DrawArgs args;
     RenderState rs;
@@ -11945,6 +12042,7 @@ struct DrawRec {
     Shader* ps = nullptr;
     // the PS reads parameters per vertex: the VS's capture and triangle expansion (VertexParamShaders)
     const Shader::RectList* tri = nullptr;
+    TriPrepPool::Ticket* prep = nullptr; // PS4_GNM_PAR: its slots are being prepared (QueueTriPrep)
     Shader* ls_es = nullptr;
     Shader* hs_gs = nullptr;
     uint64_t vs_addr = 0, ps_addr = 0;
@@ -11992,6 +12090,47 @@ struct DrawRec {
     }
 };
 void DrawEncode(DrawRec& r);
+
+// CP thread, as the last thing before the draw is queued (r is complete): PS4_GNM_PAR's ticket for
+// the slots of a triangle-expanded draw, where a worker would read what the encoder would.
+void QueueTriPrep(TriPrepPool* pool, DrawRec& r) {
+    const DrawArgs& a = r.args;
+    const ps4gnm_rect::Assembly how = TriAssembly(r.rs.raster.prim);
+    if (!a.count) return;
+    if (ps4gnm_rect::MaxTriangleSlots(a.count, how) > kParMaxSlots) {
+        g_par_stats.too_big.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    const uint8_t* src = nullptr;
+    if (a.indexed) {
+        const uint64_t isz = a.index_type == 1 ? 4 : 2;
+        const uint64_t addr = a.index_base + (uint64_t)a.index_offset * isz, bytes = (uint64_t)a.count * isz;
+        if (!a.index_base || !S.ctx || addr < a.index_base || addr >= S.ctx->mem_size || bytes > S.ctx->mem_size - addr ||
+            !GuestAddressMapped(S.ctx, addr) || !GuestAddressMapped(S.ctx, addr + bytes - 1))
+            return; // the encoder skips or reports it
+        if (GuestRangeSettled(addr, bytes) == Settled::No) {
+            g_par_stats.unsettled.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        src = S.ctx->mem_base + addr;
+    }
+    TriPrepPool::Ticket* t = pool->Begin();
+    if (!t) return;
+    t->job.src = src;
+    t->job.i32 = a.index_type == 1;
+    t->job.count = a.count;
+    t->job.how = how;
+    r.prep = t;
+    pool->Queue(t);
+}
+
+// Encoder: a draw that ended before it took its ticket (skipped, or no expansion after all).
+void DropTriPrep(DrawRec& r) {
+    TriPrepPool::Ticket* t = r.prep;
+    if (!t) return;
+    r.prep = nullptr;
+    if (ParPool()->Take(t)) ParPool()->Release(t);
+}
 
 bool RefreshVertexInputs(DrawRec& r, const Shader* s, const uint32_t ud[16]) {
     r.vtx.resize(s->attrs.size());
@@ -12612,9 +12751,12 @@ bool Draw(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
         }
         r.regs.Capture(regs);
         table_read.armed = false; // DrawEncode ends it
+        if (r.tri && !args.indirect_addr && r.stage_mode == 0)
+            if (TriPrepPool* pool = ParPool()) QueueTriPrep(pool, r);
         DrawRec* raw_rec = rp.release();
         encq::DeferDraw([raw_rec] {
             DrawEncode(*raw_rec);
+            DropTriPrep(*raw_rec);
             g_draw_recs.Put(raw_rec);
         }, raw_rec);
     }
@@ -14925,8 +15067,41 @@ void DrawEncode(DrawRec& r) {
                 return;
             }
             uint32_t range = 0;
-            tri_slots = ps4gnm_rect::BuildTriangleSlots(src, args.index_type == 1, args.count, how, (uint32_t*)sp,
-                                                        &tri_first, &range);
+            bool prepared = false;
+            if (TriPrepPool::Ticket* t = r.prep) { // PS4_GNM_PAR: a worker has them, or is at it
+                r.prep = nullptr;
+                TriPrepPool* pool = ParPool();
+                if (pool->Take(t)) {
+                    const TriSlotJob& j = t->job;
+                    if (j.src == (const void*)src && j.i32 == (args.index_type == 1) && j.count == args.count &&
+                        j.how == how && j.n <= max_slots) {
+                        memcpy(sp, j.slots.data(), (size_t)j.n * 4);
+                        tri_slots = j.n;
+                        tri_first = j.first;
+                        range = j.range;
+                        prepared = true;
+                        g_par_stats.used.fetch_add(1, std::memory_order_relaxed);
+                        static uint32_t check_n = 0; // encoder state
+                        const uint32_t check_every = g_par_check.load(std::memory_order_relaxed);
+                        if (check_every && ++check_n % check_every == 0) {
+                            g_par_stats.checked.fetch_add(1, std::memory_order_relaxed);
+                            static std::vector<uint32_t> own; // encoder state
+                            own.resize((size_t)max_slots + 1);
+                            uint32_t f = 0, rg = 0;
+                            const uint32_t n = ps4gnm_rect::BuildTriangleSlots(src, args.index_type == 1, args.count, how,
+                                                                               own.data(), &f, &rg);
+                            if (n != j.n || f != j.first || rg != j.range || memcmp(own.data(), j.slots.data(), (size_t)n * 4))
+                                g_par_stats.differ.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    } else {
+                        g_par_stats.input_miss.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    pool->Release(t);
+                }
+            }
+            if (!prepared)
+                tri_slots = ps4gnm_rect::BuildTriangleSlots(src, args.index_type == 1, args.count, how, (uint32_t*)sp,
+                                                            &tri_first, &range);
             if (!tri_slots) return; // no complete triangle: nothing to draw
             ((uint32_t*)pp)[0] = range; // captured vertices per instance
             ((uint32_t*)pp)[1] = 0;     // the expansion reads the slots
@@ -15400,6 +15575,111 @@ void GmCommandBufferFailed(const std::vector<std::shared_ptr<GmTicket>>& tickets
     GmNotify();
 }
 
+// ---- Dispatches of one concurrent compute encoder that touch the same guest memory. Metal runs
+// them at once unless a barrier is between them. The guest's sync packets put one there
+// (ComputeBarrier); a dependency none of them marks is found here, by guest address: the buffers
+// and images a dispatch uses against those used since the encoder's last barrier. The rule:
+// ps4_gnm_compute_hazard.h.
+// PS4_GNM_COMPUTE_HAZARDS=1: a barrier before a dispatch that reads what an earlier one writes, or
+// writes what it reads, or stores to an image it stores to; all: also before one that writes a
+// buffer an earlier one writes; count: only counted and named (PrintComputeHazards); unset: off.
+// Dispatches through guest memory (uses_guest_memory) are not known by range and not judged.
+// Encoder thread.
+struct ComputeHazardState {
+    uint64_t serial = 0, barriers = 0; // of the encoder and ComputeBarrierImpl the rule's list is for
+    ps4gnm::ComputeHazards rule;
+    std::vector<ps4gnm::ComputeAccess> now;
+    struct Pair {
+        uint64_t n = 0, lo = 0;
+        const char* kind = "";
+    };
+    std::map<std::pair<uint64_t, uint64_t>, Pair> pairs; // (earlier shader, this one)
+    uint64_t dispatches = 0, overlaps = 0, inserted = 0, full = 0;
+};
+ComputeHazardState& g_chaz = *new ComputeHazardState;
+
+void SettleComputeHazards(const DispatchRec& r) {
+    enum { Off, Count, Data, All };
+    static const int mode = [] {
+        const char* v = getenv("PS4_GNM_COMPUTE_HAZARDS");
+        return !v ? Off : !strcmp(v, "count") ? Count : !strcmp(v, "all") ? All : v[0] == '1' ? Data : Off;
+    }();
+    if (mode == Off) return;
+    ComputeHazardState& h = g_chaz;
+    const uint64_t serial = S.be->EncoderSerial();
+    if (h.serial != serial || h.barriers != S.cbarriers_total) {
+        h.rule.Barrier();
+        h.serial = serial;
+        h.barriers = S.cbarriers_total;
+    }
+    h.now.clear();
+    h.dispatches++;
+    const Shader* s = r.cs;
+    for (uint32_t i = 0; i < s->bufs.size(); ++i) {
+        const gcn_buffer_binding& bb = s->bufs[i];
+        if (bb.type == GCN_BUFFER_GDS) { // one range of its own, above every guest address
+            h.now.push_back({1ull << 60, (1ull << 60) + 0x10000, r.addr, true, true, false});
+            continue;
+        }
+        uint32_t v[4];
+        gcn_buffer_desc d{};
+        if (bb.type != GCN_BUFFER_GUEST || !gcn_shader_fetch_buffer_sharp(s->sh, i, r.flat.data(), s->code_addr, v)) continue;
+        gcn_decode_buffer(v, &d);
+        const uint64_t n = d.size_bytes >= 0x80000000u ? 64u << 20 : d.size_bytes; // as BindStage binds it
+        if (d.base_address && n)
+            h.now.push_back({d.base_address, d.base_address + n, r.addr, bb.is_read || !bb.is_written, bb.is_written, false});
+    }
+    ImageDesc scratch;
+    for (uint32_t i = 0; i < s->imgs.size(); ++i) {
+        uint64_t n = 0;
+        const ImageDesc* img = StageImage(s, r.flat, i, &scratch, &n);
+        if (img && img->valid && img->address && n)
+            h.now.push_back({img->address, img->address + n, r.addr, !s->imgs[i].is_storage, s->imgs[i].is_storage, true});
+    }
+    if (r.indirect_addr) h.now.push_back({r.indirect_addr, r.indirect_addr + 12, r.addr, true, false, false});
+    const ps4gnm::ComputeHazards::Verdict v =
+        h.rule.Judge(h.now, mode == All ? ps4gnm::ComputeHazards::Rule::All : ps4gnm::ComputeHazards::Rule::Data);
+    const bool overlap = v.hazard != ps4gnm::ComputeHazard::None;
+    if (overlap) {
+        h.overlaps++;
+        auto& p = h.pairs[{v.was.shader, r.addr}];
+        p.n++;
+        p.lo = std::max(v.was.lo, v.is.lo);
+        p.kind = v.Kind();
+    }
+    if (mode != Count && v.NeedsBarrier()) {
+        S.be->Barrier(kGnmStageDispatch | kGnmStageBlit, kGnmStageDispatch | kGnmStageBlit, kGnmScopeBuffers | kGnmScopeTextures);
+        S.n_cbarriers++;
+        h.barriers = ++S.cbarriers_total;
+        h.rule.Barrier();
+        (overlap ? h.inserted : h.full)++;
+    } else if (v.full) {
+        h.rule.Barrier(); // counting only
+    }
+    h.rule.Add(h.now);
+}
+
+// With each PS4_GNM_FPS_EVERY line: how many dispatches depended on an earlier one with no barrier
+// between them, and the most frequent pairs.
+void PrintComputeHazards() {
+    ComputeHazardState& h = g_chaz;
+    if (!h.dispatches) return;
+    fprintf(stderr, "[gnm-hazard] dispatches %llu, depending on an earlier one without a barrier %llu (barriers put in %llu, for a long list %llu)\n",
+            (unsigned long long)h.dispatches, (unsigned long long)h.overlaps, (unsigned long long)h.inserted, (unsigned long long)h.full);
+    std::vector<std::pair<uint64_t, std::string>> top;
+    for (const auto& [k, p] : h.pairs) {
+        char t[160];
+        snprintf(t, sizeof(t), "CS 0x%llx -> 0x%llx %s at 0x%llx", (unsigned long long)k.first, (unsigned long long)k.second, p.kind,
+                 (unsigned long long)p.lo);
+        top.emplace_back(p.n, t);
+    }
+    std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (size_t i = 0; i < top.size() && i < 8; ++i)
+        fprintf(stderr, "[gnm-hazard]   %llu x %s\n", (unsigned long long)top[i].first, top[i].second.c_str());
+    h.pairs.clear();
+    h.dispatches = h.overlaps = h.inserted = h.full = 0;
+}
+
 // Binds and encodes one dispatch of r's shader: on `forced` (a re-run on the second queue) or on
 // the open compute encoder (nil). args: indirect arguments to dispatch with instead of r's size
 // (a guest memory pass: the gate's). tex_out: records the textures bound; tex_in: binds these
@@ -15449,6 +15729,7 @@ bool EncodeCs(DispatchRec& r, id<MTLComputePipelineState> pso, MTLSize tg, id<MT
             return false;
         }
     }
+    if (!forced && !r.cs->info.uses_guest_memory) SettleComputeHazards(r);
     if (args) {
         enc.DispatchIndirect(args, args_off, tg);
     } else if (r.indirect_addr) {
@@ -17277,6 +17558,20 @@ template <class Describe> void PresentStats(Describe&& describe) {
                     gs.step, arm);
         fw_t0 = now, fw_commits0 = S.n_commits, fw_waits0 = S.n_waits, fw_wait0 = S.wait_ms, fw_syncs0 = syncs;
         fw_gpu0 = gpu, fw_cp0 = cp, fw_enc0 = enc, fw_enc_cpu0 = enc_cpu;
+        PrintComputeHazards();
+    }
+    if (fps_every && (presents + 1) % (fps_every * 10) == 0) {
+        if (TriPrepPool* pool = ParPool()) { // totals since the start
+            const TriPrepPool::Counts c = pool->GetCounts();
+            fprintf(stderr, "[gnm-par] present %llu: tickets %llu, prepared and used %llu, built by the encoder first %llu, "
+                            "encoder waited for a worker %llu, other inputs %llu, no ticket free %llu, indices not settled "
+                            "%llu, too big %llu, checked %llu, differ %llu\n",
+                    (unsigned long long)presents + 1, (unsigned long long)c.queued,
+                    (unsigned long long)g_par_stats.used.load(), (unsigned long long)c.stolen, (unsigned long long)c.waited,
+                    (unsigned long long)g_par_stats.input_miss.load(), (unsigned long long)c.no_ticket,
+                    (unsigned long long)g_par_stats.unsettled.load(), (unsigned long long)g_par_stats.too_big.load(),
+                    (unsigned long long)g_par_stats.checked.load(), (unsigned long long)g_par_stats.differ.load());
+        }
     }
     // PS4_GNM_ARENA_KEEP=<n>: free 4 MiB upload chunks kept, instead of UploadArena::kKeep
     static const size_t arena_keep = [] {

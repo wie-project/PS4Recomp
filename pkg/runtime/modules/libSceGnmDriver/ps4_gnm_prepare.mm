@@ -351,7 +351,9 @@ Progress RunPipelines(id<MTLDevice> dev, const std::vector<std::string>& states,
         if (tick) tick(pr);
     }
     for (std::thread& t : threads) t.join();
-    ar::SaveNow(120);
+    // The archive adds on one thread, 20 to 50 a second: thousands take minutes. A pipeline reported as
+    // built must be in it: the renderer builds those inside a frame.
+    if (!ar::SaveNow(3600)) fprintf(stderr, "[gnm-prepare] the pipeline archive was not saved\n");
     ar::SetSaveBatch(0);
     read();
     if (tick) tick(pr);
