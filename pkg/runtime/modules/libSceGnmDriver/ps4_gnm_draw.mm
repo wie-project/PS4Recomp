@@ -2215,24 +2215,45 @@ bool GuestBuffer(uint64_t addr, uint64_t size, GuestAccess access, __strong id<M
             }
         }
     }
-    const uint64_t key = PackGuestWinKey(base, end);
+    uint64_t key = PackGuestWinKey(base, end);
     if (it == S.guest_bufs.end()) it = S.guest_bufs.find(key);
-    if (it == S.guest_bufs.end()) {
+    // A shared window with holes is refused; the range's own pages may all be mapped (a guest that
+    // maps 64 KiB pieces into reserved address space): then the tightest window over them is tried
+    // once (ps4_gnm_guest_tight_range). allow_copy false (GuestPageWindow) asks for this window only.
+    for (bool tight_tried = false; it == S.guest_bufs.end();) {
         auto rit = g_mem.refused.find(key);
-        if (rit != g_mem.refused.end())
-            return RefusedGuestBuffer(addr, size, base, end, (enum ps4_gpumem_admit)rit->second, access, out, offset,
-                                      allow_copy);
         const uint64_t mb_t0 = ps4_hitch_now_ns();
-        // size first: a too large span is refused without walking its VM regions
-        enum ps4_gpumem_admit adm = ps4_gpumem_admit_nocopy(&g_mem.policy, end - base, 0);
-        if (adm != PS4_GPUMEM_REFUSE_TOO_LARGE)
-            adm = ps4_gpumem_admit_nocopy(&g_mem.policy, end - base,
-                                          ps4_gpumem_range_has_holes(ctx->mem_base + base, end - base));
+        enum ps4_gpumem_admit adm;
+        if (rit != g_mem.refused.end()) {
+            adm = (enum ps4_gpumem_admit)rit->second;
+        } else {
+            // size first: a too large span is refused without walking its VM regions
+            adm = ps4_gpumem_admit_nocopy(&g_mem.policy, end - base, 0);
+            if (adm != PS4_GPUMEM_REFUSE_TOO_LARGE)
+                adm = ps4_gpumem_admit_nocopy(&g_mem.policy, end - base,
+                                              ps4_gpumem_range_has_holes(ctx->mem_base + base, end - base));
+            if (adm == PS4_GPUMEM_REFUSE_TOO_LARGE || adm == PS4_GPUMEM_REFUSE_HOLES) {
+                ps4_hitch_add_ns(PS4_HITCH_MTLBUF, ps4_hitch_now_ns() - mb_t0);
+                (adm == PS4_GPUMEM_REFUSE_TOO_LARGE ? g_mem.refused_large : g_mem.refused_holes)
+                    .fetch_add(1, std::memory_order_relaxed);
+                g_mem.refused[key] = (uint8_t)adm;
+            }
+        }
         if (adm == PS4_GPUMEM_REFUSE_TOO_LARGE || adm == PS4_GPUMEM_REFUSE_HOLES) {
-            ps4_hitch_add_ns(PS4_HITCH_MTLBUF, ps4_hitch_now_ns() - mb_t0);
-            (adm == PS4_GPUMEM_REFUSE_TOO_LARGE ? g_mem.refused_large : g_mem.refused_holes)
-                .fetch_add(1, std::memory_order_relaxed);
-            g_mem.refused[key] = (uint8_t)adm;
+            uint64_t tb, te;
+            if (adm == PS4_GPUMEM_REFUSE_HOLES && allow_copy && !tight_tried &&
+                ps4_gnm_guest_tight_range(addr, size, ctx->mem_size, base, end, &tb, &te)) {
+                tight_tried = true;
+                RLog("guestbuf-tight", "[gnm-mem] guest window 0x%llx+0x%llx has holes: trying the range's own pages "
+                                       "0x%llx+0x%llx (for 0x%llx+0x%llx)",
+                     (unsigned long long)base, (unsigned long long)(end - base), (unsigned long long)tb,
+                     (unsigned long long)(te - tb), (unsigned long long)addr, (unsigned long long)size);
+                base = tb;
+                end = te;
+                key = PackGuestWinKey(base, end);
+                it = S.guest_bufs.find(key);
+                continue;
+            }
             return RefusedGuestBuffer(addr, size, base, end, adm, access, out, offset, allow_copy);
         }
         if (adm == PS4_GPUMEM_ADMIT_LARGE) {
@@ -2922,6 +2943,14 @@ void Commit() {
         // belong to the next command buffer
         S.be->CommitUpload();
         if (S.tex) S.tex->SetUse(S.committed_seq + 1, g_mem.tick);
+        if (MainCmdOpen()) {
+            // EnsureCmd got no command buffer from Metal: the next work asks again. Left set, the flag
+            // would say for ever that one is open, and the labels and flips after it would never complete.
+            g_cmd_open.store(false, std::memory_order_release);
+            static uint64_t lost = 0;
+            if (++lost <= 8)
+                fprintf(stderr, "[gnm-draw] Metal gave no command buffer (%llu times): its work is lost\n", (unsigned long long)lost);
+        }
         return;
     }
     S.cmd_start_epoch = S.write_epoch + 1; // writes noted from now on belong to the next command buffer
@@ -3455,6 +3484,9 @@ void StartShaderWarmup() {
         std::vector<std::pair<ps4gnm_lib_store::Key, uint32_t>> entries; // key, stage
     };
     auto later = std::make_shared<Later>();
+    // PS4_GNM_WARM_PREPARED=0: prepared libraries are loaded only when the game asks for them
+    const char* const wp = getenv("PS4_GNM_WARM_PREPARED");
+    const bool warm_prepared = !wp || strcmp(wp, "0") != 0;
     const double t0 = CFAbsoluteTimeGetCurrent();
     for (NSUInteger w = 0; w < workers; ++w) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
@@ -3475,7 +3507,7 @@ void StartShaderWarmup() {
                         if (ps4gnm_lib_store::Peek(it.key, &full, &stage, &unused)) {
                             if (unused) {
                                 std::lock_guard<std::mutex> lk(later->mu);
-                                later->entries.push_back({full, stage});
+                                if (warm_prepared) later->entries.push_back({full, stage});
                             } else {
                                 fn = ps4gnm_lib_store::Load(full, stage, nullptr);
                             }
@@ -8559,9 +8591,16 @@ id<MTLRenderPipelineState> GetGfxPipeline(const Shader* vs, const Shader* ps, co
             p = [S.dev newRenderPipelineStateWithDescriptor:d error:&e];
         }
     }
-    g_hitch.pso_ms += (CFAbsoluteTimeGetCurrent() - pso_t0) * 1000.0;
+    const double pso_ms = (CFAbsoluteTimeGetCurrent() - pso_t0) * 1000.0;
+    g_hitch.pso_ms += pso_ms;
     g_hitch.psos++;
-    g_compile.pso_sync.Add((CFAbsoluteTimeGetCurrent() - pso_t0) * 1000.0);
+    g_compile.pso_sync.Add(pso_ms);
+    if (pso_ms > 20.0) // why it was built in the frame, and whether the archive should have served it
+        fprintf(stderr, "[gnm-draw] slow render pipeline: %.1f ms, vs %016llx ps %016llx; built before %d, in the archive %d, "
+                        "depth target %d, vs from the store %d, ps from the store %d\n",
+                pso_ms, (unsigned long long)vs->msl_hash, (unsigned long long)ps_mh, (int)known,
+                (int)ps4gnm_pso_archive::Contains(stable), (int)(depth_fmt != 0), (int)vs->from_store,
+                (int)(ps && ps->from_store));
     if (p && !known) RememberPipeline(stable);
     if (p) RecordPipelineState(stable_key.data(), stable_key.size());
     // known pipelines missing from the archive are added once (the next session loads them fast)
@@ -9457,6 +9496,31 @@ std::string TakeIndirectFallbacks() {
         last_unchecked = unchecked;
     }
     return out.empty() ? "none" : out;
+}
+
+// ---- Indices the CPU reads for a draw: a triangle expansion's slots (BuildTriangleSlots), an
+// emulated primitive's index list, the copy of an unaligned index buffer. They are read when the
+// draw is encoded, so GPU work that still has to write them (compute that compacts index buffers)
+// must complete first: unlike a draw whose index buffer the GPU reads, nothing orders the read
+// behind it. Encoder thread, before the draw takes arena memory (its commit recycles it).
+// PS4_GNM_CPU_INDEX=off: not checked (the previous behaviour); check: counted only.
+void SettleCpuIndices(const DrawArgs& a) {
+    static const int mode = [] { // 0 off, 1 counted, 2 drained
+        const char* v = getenv("PS4_GNM_CPU_INDEX");
+        return v && strcmp(v, "off") == 0 ? 0 : v && strcmp(v, "check") == 0 ? 1 : 2;
+    }();
+    if (!mode || !a.indexed || !a.index_base) return;
+    const uint64_t isz = a.index_type == 1 ? 4 : 2;
+    const uint64_t addr = a.index_base + (uint64_t)a.index_offset * isz;
+    PruneCompletedWrites();
+    GpuWrite hit{};
+    if (!OverlapsPendingWrite(addr, (uint64_t)a.count * isz, &hit)) return;
+    RLog("cpu-index", "%s: indices 0x%llx (%u, %llu-bit) the CPU reads are written by pending GPU work (0x%llx+0x%llx)%s",
+         a.name, (unsigned long long)addr, a.count, (unsigned long long)isz * 8, (unsigned long long)hit.addr,
+         (unsigned long long)hit.size, mode == 2 ? ": draining" : "");
+    if (mode != 2) return;
+    Commit();
+    WaitAll();
 }
 
 // ---- Indirect quad-list draws on the GPU. Kernels (ps4_gnm_util_passes) on the GPU timeline,
@@ -11101,6 +11165,13 @@ static bool CopyOverlapsOpenWrites(uint64_t lo, uint64_t hi) {
     return false;
 }
 
+// A fill of a surface's CMASK / HTILE is the surface's fast clear, whoever makes it: the CPU (NotifyGuestWriteImpl), a
+// dispatch (BindStage) or, here, a GPU fill of the CP's.
+static void NoteMetaFill(uint64_t addr, uint64_t n) {
+    auto it = S.meta.find(addr);
+    if (it != S.meta.end()) ArmMetaClear(it->second, n, S.committed_seq + 1);
+}
+
 bool GpuDmaImpl(bool src_gds, bool src_fill, uint64_t src, uint32_t fill_value, bool dst_gds, uint64_t dst, uint32_t n,
                 int queue, int ring) {
     FlushPendingTess();
@@ -11155,6 +11226,7 @@ bool GpuDmaImpl(bool src_gds, bool src_fill, uint64_t src, uint32_t fill_value, 
             if (!dst_gds) {
                 NoteGpuWrite(dst, n);
                 NoteBufferWriteMarking(dst, n);
+                if (src_fill) NoteMetaFill(dst, n);
             }
             g_async_stats.eligible.fetch_add(1, std::memory_order_relaxed);
             return true;
@@ -11183,6 +11255,7 @@ bool GpuDmaImpl(bool src_gds, bool src_fill, uint64_t src, uint32_t fill_value, 
     if (!dst_gds) {
         NoteGpuWrite(dst, n);
         if (S.tex) S.tex->NoteBufferWrite(dst, n, S.write_epoch); // encoded above
+        if (src_fill) NoteMetaFill(dst, n);
     }
     return true;
 }
@@ -11734,8 +11807,8 @@ void OnSubmit() {
     // Games that never emit EOP/RELEASE_MEM fences (e.g. double-buffered ring allocators without
     // GPU fences) can overwrite guest vertex/constant memory immediately after sceGnmSubmit*
     // returns while the background encoder thread is still reading it.
-    static const bool async_no_fence = getenv("PS4_GNM_ASYNC_NO_FENCE") != nullptr;
-    if (!(async_no_fence) && !g_gpu_fence_state.HasSubmitSideFence()) encq::Sync();
+    static const ps4gnm::EncoderSync sync_mode = ps4gnm::ParseAsyncNoFence(getenv("PS4_GNM_ASYNC_NO_FENCE"));
+    if (ps4gnm::SyncEncoderAtSubmit(sync_mode, g_gpu_fence_state.HasSubmitSideFence())) encq::Sync();
     if (g_indirect_final_on)
         g_queued_writes.Prune(encq::pushed.load(std::memory_order_relaxed), encq::done.load(std::memory_order_acquire));
 }
@@ -14957,6 +15030,10 @@ void DrawEncode(DrawRec& r) {
             PrepareDepthCompanions(vs, vs_flat);
             if (ps) PrepareDepthCompanions(ps, ps_flat);
         }
+        if (!indirect && args.indexed &&
+            (rect || rs.raster.needs_emulation ||
+             ((args.index_base + (uint64_t)args.index_offset * (args.index_type == 1 ? 4 : 2)) & 3)))
+            SettleCpuIndices(args);
         const uint64_t arena_taken = S.arena.taken; // of the argument, index and capture memory below
         // ---- index data / primitive emulation
         MTLPrimitiveType prim = (MTLPrimitiveType)rs.raster.mtl_primitive;
@@ -15107,8 +15184,9 @@ void DrawEncode(DrawRec& r) {
             ((uint32_t*)pp)[1] = 0;     // the expansion reads the slots
             const uint64_t bytes = (uint64_t)range * inst * rect->vertex_stride;
             if (bytes > kRectCaptureBytes) {
-                RLog("pv-size", "%s: %u vertices x %u instances need %llu bytes of capture; skipped", args.name, range,
-                     inst, (unsigned long long)bytes);
+                RLog("pv-size", "%s: %u vertices x %u instances need %llu bytes of capture; skipped (VS 0x%llx, indices 0x%llx + "
+                     "%u, %u of type %u)", args.name, range, inst, (unsigned long long)bytes, (unsigned long long)vs->code_addr,
+                     (unsigned long long)args.index_base, args.index_offset, args.count, args.index_type);
                 NoteSkip(SkipReason::RectSize);
                 return;
             }
@@ -17139,7 +17217,8 @@ void DispatchEncode(DispatchRec*& rp) {
             const uint64_t ck[2] = {cs->msl_hash, wg};
             const uint64_t cstable = Fnv(ck, sizeof(ck), 0x5ca1ab1e5ca1ab1eull);
             ps4gnm_pso_archive::Attach(cpd);
-            if (!ps4gnm_pso_archive::Contains(cstable)) g_compile.live_compute++;
+            const bool cpso_archived = ps4gnm_pso_archive::Contains(cstable);
+            if (!cpso_archived) g_compile.live_compute++;
             ps4gnm_compile::Scope in_frame;
             const double cpso_t0 = CFAbsoluteTimeGetCurrent();
             pso = [S.dev newComputePipelineStateWithDescriptor:cpd options:MTLPipelineOptionNone reflection:nil error:&e];
@@ -17153,9 +17232,13 @@ void DispatchEncode(DispatchRec*& rp) {
             if (pso && cs->lib_stage == ps4gnm_lib_store::kKernel && !ps4gnm_lib_store::Has(cs->lib_key))
                 ps4gnm_lib_store::StoreCompute(cs->lib_key, cpd);
             if (!pso) pso = [S.dev newComputePipelineStateWithFunction:PipelineFn(cs) error:&e];
-            g_hitch.pso_ms += (CFAbsoluteTimeGetCurrent() - cpso_t0) * 1000.0;
+            const double cpso_ms = (CFAbsoluteTimeGetCurrent() - cpso_t0) * 1000.0;
+            g_hitch.pso_ms += cpso_ms;
             g_hitch.psos++;
-            g_compile.cpso_sync.Add((CFAbsoluteTimeGetCurrent() - cpso_t0) * 1000.0);
+            g_compile.cpso_sync.Add(cpso_ms);
+            if (cpso_ms > 20.0)
+                fprintf(stderr, "[gnm-draw] slow compute pipeline: %.1f ms, cs %016llx from the store %d, in the archive %d\n",
+                        cpso_ms, (unsigned long long)cs->msl_hash, (int)cs->from_store, (int)cpso_archived);
             if (!pso)
                 RLog("cpso-fail", "compute pipeline 0x%llx failed: %s", (unsigned long long)addr,
                      e.localizedDescription.UTF8String);
@@ -17731,8 +17814,9 @@ bool Present(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t height, 
         return true;
     }
     encq::Defer([run, f = std::move(on_done)]() mutable { run(std::move(f)); });
-    static const bool async_no_fence = getenv("PS4_GNM_ASYNC_NO_FENCE") != nullptr;
-    if (!async_no_fence && !g_gpu_fence_state.HasSubmitSideFence()) encq::Sync();
+    // PS4_GNM_ASYNC_NO_FENCE=frame: the one wait per frame (ps4_gnm_completion_fence.h)
+    static const ps4gnm::EncoderSync sync_mode = ps4gnm::ParseAsyncNoFence(getenv("PS4_GNM_ASYNC_NO_FENCE"));
+    if (ps4gnm::SyncEncoderAtPresent(sync_mode, g_gpu_fence_state.HasSubmitSideFence())) encq::Sync();
     return true;
 }
 
@@ -17875,6 +17959,12 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
             // Frame-time distribution (present-to-present on the submitting thread) and a
             // breakdown of every hitch (> 50 ms) so stutter causes are visible in the log.
             static double last_present = 0;
+            // the threads' work since the last present: what is left of a long frame is the game's
+            static uint64_t last_cp_ns = 0, last_enc_ns = 0, last_enc_cpu_ns = 0;
+            const uint64_t cp_ns = ps4_gnm_peek_cp_ns(), enc_ns = encq::busy_ns.load(std::memory_order_relaxed),
+                           enc_cpu_ns = encq::cpu_ns.load(std::memory_order_relaxed);
+            // (the perf line takes the counters back to 0)
+            auto since = [](uint64_t now, uint64_t last) { return (now >= last ? now - last : now) / 1e6; };
             static std::vector<float>& intervals = *new std::vector<float>;
             const double now_t = CFAbsoluteTimeGetCurrent();
             if (last_present > 0) {
@@ -17894,16 +17984,19 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
                 if (dt > (long_ms > 0 && long_ms < 50.0 ? long_ms : 50.0))
                     fprintf(stderr, "[gnm-draw] hitch: frame %.1f ms; shaders %u (%.1f ms: gcn %.1f, metal %.1f, lookup %.1f, fn %.1f), pipelines %u (%.1f ms), "
                                     "texture uploads %u (%.1f ms), gpu uploads %u, gpu waits %.1f ms, draws waiting for shaders %u, "
-                                    "kernel waits %u (%.1f ms CP, %.1f ms encoder, longest %.1f ms 0x%llx); io %.1f, vm %.1f, mtlbuf %.1f, texlock %.1f, shader_fs %.1f ms\n",
+                                    "kernel waits %u (%.1f ms CP, %.1f ms encoder, longest %.1f ms 0x%llx); io %.1f, vm %.1f, mtlbuf %.1f, texlock %.1f, shader_fs %.1f ms; "
+                                    "all CP work %.1f, all encoder work %.1f (%.1f CPU) ms\n",
                             dt, g_hitch.shaders, g_hitch.shader_ms, g_hitch.gcn_ms, g_hitch.mtl_ms, g_hitch.lookup_ms, g_hitch.fn_ms, g_hitch.psos, g_hitch.pso_ms, g_hitch.uploads,
                             g_hitch.upload_ms, g_hitch.gpu_uploads, g_hitch.wait_ms, g_hitch.pending_draws, g_hitch.kernel_waits,
                             g_hitch.kernel_wait_ms, g_hitch.kernel_enc_wait_ms, g_hitch.kernel_enc_max_ms,
                             (unsigned long long)g_hitch.kernel_enc_max_addr, host_ms[PS4_HITCH_IO], host_ms[PS4_HITCH_VM],
-                            host_ms[PS4_HITCH_MTLBUF], host_ms[PS4_HITCH_TEXLOCK], host_ms[PS4_HITCH_SHADER_FS]);
+                            host_ms[PS4_HITCH_MTLBUF], host_ms[PS4_HITCH_TEXLOCK], host_ms[PS4_HITCH_SHADER_FS],
+                            since(cp_ns, last_cp_ns), since(enc_ns, last_enc_ns), since(enc_cpu_ns, last_enc_cpu_ns));
             } else {
                 for (int k = 0; k < PS4_HITCH_KINDS; ++k) ps4_hitch_take_ns(k);
             }
             last_present = now_t;
+            last_cp_ns = cp_ns, last_enc_ns = enc_ns, last_enc_cpu_ns = enc_cpu_ns;
             g_hitch = HitchStats{};
             if (intervals.size() >= 600) {
                 std::vector<float> v = intervals;

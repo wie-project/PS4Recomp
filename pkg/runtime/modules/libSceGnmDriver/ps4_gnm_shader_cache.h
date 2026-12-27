@@ -11,6 +11,8 @@
  * Environment:
  *   PS4_GNM_NO_SHADER_CACHE   disable every on-disk shader cache (MSL and GCN)
  *   PS4_GNM_NO_GCN_CACHE      disable only this cache
+ *   PS4_GNM_GCN_RAM_MB=<n>    keep compressed copies of the entries in memory, n MiB at most
+ *                             (0, the default: none); a hit then reads no file
  *   PS4_GNM_GCN_CACHE_VERIFY  translate every cache hit again and compare (debug)
  */
 #pragma once

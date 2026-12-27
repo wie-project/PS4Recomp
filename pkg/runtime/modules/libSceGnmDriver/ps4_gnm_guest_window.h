@@ -25,3 +25,22 @@ static inline int ps4_gnm_guest_window_range(uint64_t addr, uint64_t size, uint6
     *end = e;
     return 1;
 }
+
+// The tightest no-copy window over guest [addr, addr + size): its 16 KiB pages, [*base, *end), kept
+// above PS4_GNM_WINDOW0_BASE and below mem_size. GuestBuffer binds a small range through a shared
+// window around it (16 MiB, or 2 MiB aligned across a boundary); when that window has holes (a
+// guest that reserves address space and maps 64 KiB pieces into it leaves PROT_NONE reservations
+// beside its buffers) the range's own pages may still all be mapped. Returns 0 when there is no
+// such window or when it is the window [cur_base, cur_end) already tried.
+static inline int ps4_gnm_guest_tight_range(uint64_t addr, uint64_t size, uint64_t mem_size, uint64_t cur_base,
+                                            uint64_t cur_end, uint64_t *base, uint64_t *end) {
+    if (addr < PS4_GNM_WINDOW0_BASE || size == 0 || addr >= mem_size || size > mem_size - addr) return 0;
+    const uint64_t b = addr & ~16383ull;
+    uint64_t e = (addr + size + 16383ull) & ~16383ull;
+    if (e > (mem_size & ~16383ull)) e = mem_size & ~16383ull;
+    if (e <= addr || e - addr < size) return 0;
+    if (b == cur_base && e == cur_end) return 0;
+    *base = b < PS4_GNM_WINDOW0_BASE ? PS4_GNM_WINDOW0_BASE : b;
+    *end = e;
+    return 1;
+}
