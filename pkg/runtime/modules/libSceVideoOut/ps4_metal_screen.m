@@ -10,6 +10,8 @@
 #include <strings.h>
 #include <stdlib.h>
 #include <string.h>
+#include "ps4_framegen.h"
+#import "ps4_framegen_metal.h"
 #include "ps4_metal_screen.h"
 #include "ps4_mouse.h"
 #include "ps4_output_gamma.h"
@@ -1347,11 +1349,182 @@ static void present_held(int h, id<CAMetalDrawable> drawable);
 static void held_init(void);
 static void presented_one(void);
 
+// ---------------------------------------------------------------------------
+// Frame generation (PS4_FRAMEGEN=1, default off; ps4_framegen.h, docs/frame-generation.md). On the
+// presenter thread: every real frame goes into the generator's ring; a slow one (plan.generate) is
+// shown as generated(N-1, N) and then N, on two drawables, spaced by the plan. The title's frames and
+// game time are not touched.
+// ---------------------------------------------------------------------------
+static struct {
+    dispatch_once_t once;
+    ps4_fg_words w;
+    PS4FrameGen *gen;
+    ps4_fg_history hist;
+    ps4_fg_mode mode;
+    ps4_fg_clock clock; // ps4_fg_plan_target: when the last picture is shown (estimate)
+    uint64_t last_render_ns;
+    pthread_mutex_t mu; // iv: GPU samples arrive on Metal's completion threads
+    ps4_fg_interval iv;
+    double iv_t0;
+    uint64_t gens; // generated frames encoded (GPU sample cadence)
+    bool dump_on;
+    char dump_dir[512];
+    double dump_skip, t_first;
+    long dump_left, dump_n;
+} g_fg = {.mu = PTHREAD_MUTEX_INITIALIZER};
+
+static bool fg_active(void) {
+    dispatch_once(&g_fg.once, ^{
+        g_fg.w = ps4_fg_parse(getenv("PS4_FRAMEGEN"), getenv("PS4_FRAMEGEN_LINES"), getenv("PS4_FRAMEGEN_MIN_MS"),
+                              getenv("PS4_FRAMEGEN_LOG"));
+        ps4_fg_parse_target(&g_fg.w, getenv("PS4_FRAMEGEN_TARGET"), getenv("PS4_FRAMEGEN_MIN_MS"));
+        if (!g_fg.w.on) return;
+        if (g_pr.mode != PS4_PRESENT_VSYNC) {
+            fprintf(stderr, "[framegen] PS4_FRAMEGEN=1 needs PS4_PRESENT_MODE=vsync; off\n");
+            return;
+        }
+        const char *why = NULL;
+        g_fg.gen = [PS4FrameGen frameGenWithDevice:g_device lines:g_fg.w.lines why:&why];
+        if (!g_fg.gen) {
+            fprintf(stderr, "[framegen] PS4_FRAMEGEN=1 but %s; frames are shown as they are\n", why ? why : "?");
+            return;
+        }
+        g_fg.dump_on = ps4_fg_dump_parse(getenv("PS4_FRAMEGEN_DUMP"), g_fg.dump_dir, sizeof g_fg.dump_dir,
+                                         &g_fg.dump_skip, &g_fg.dump_left);
+        if (g_fg.w.target)
+            fprintf(stderr,
+                    "[framegen] on: %d lines, locked at %d shown/s; from the first real frame of %.0f ms (until 2 s of "
+                    "faster ones) a generated frame fills only a period no real frame reached (MetalFX frame "
+                    "interpolation, estimated motion, flat depth)%s\n",
+                    g_fg.w.lines, g_fg.w.target, g_fg.w.min_ms, g_fg.dump_on ? "; dumps on" : "");
+        else
+            fprintf(stderr,
+                    "[framegen] on: %d lines; from the first real frame of %.0f ms (until 2 s of faster ones) every frame "
+                    "gets one generated frame before it (MetalFX frame interpolation, estimated motion, flat depth)%s\n",
+                    g_fg.w.lines, g_fg.w.min_ms, g_fg.dump_on ? "; dumps on" : "");
+    });
+    return g_fg.gen != nil;
+}
+
+// The 10 s line (presenter thread).
+static void fg_line_tick(double now) {
+    if (!g_fg.w.log) return;
+    pthread_mutex_lock(&g_fg.mu);
+    if (g_fg.iv_t0 == 0) g_fg.iv_t0 = now;
+    if (now - g_fg.iv_t0 >= 10.0) {
+        char line[384];
+        ps4_fg_format_line(&g_fg.iv, now - g_fg.iv_t0, g_fg.gen.mib, line, sizeof line);
+        memset(&g_fg.iv, 0, sizeof g_fg.iv);
+        g_fg.iv_t0 = now;
+        pthread_mutex_unlock(&g_fg.mu);
+        fprintf(stderr, "%s\n", line);
+        return;
+    }
+    pthread_mutex_unlock(&g_fg.mu);
+}
+
+// PS4_FRAMEGEN_DUMP: the previous, generated and current working frames as raw BGRA.
+static void fg_dump(id<MTLCommandBuffer> cb, id<MTLTexture> gen, double now) {
+    if (!g_fg.dump_on || g_fg.dump_left <= 0) return;
+    if (g_fg.t_first == 0) g_fg.t_first = now;
+    if (now - g_fg.t_first < g_fg.dump_skip) return;
+    g_fg.dump_left--;
+    const long n = g_fg.dump_n++;
+    id<MTLTexture> src[3] = {g_fg.gen.previous, gen, g_fg.gen.current};
+    const char tag[3] = {'a', 'g', 'b'};
+    const NSUInteger w = gen.width, h = gen.height;
+    id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+    for (int i = 0; i < 3; i++) {
+        id<MTLBuffer> buf = [g_device newBufferWithLength:w * h * 4 options:MTLResourceStorageModeShared];
+        if (!buf) continue;
+        [b copyFromTexture:src[i] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+                  toBuffer:buf destinationOffset:0 destinationBytesPerRow:w * 4 destinationBytesPerImage:w * h * 4];
+        NSString *path = [NSString stringWithFormat:@"%s/fg_%04ld_%c_%lux%lu.raw", g_fg.dump_dir, n, tag[i], (unsigned long)w,
+                                                    (unsigned long)h];
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            (void)done;
+            [[NSFileManager defaultManager] createDirectoryAtPath:path.stringByDeletingLastPathComponent
+                                      withIntermediateDirectories:YES attributes:nil error:nil];
+            FILE *fp = fopen(path.UTF8String, "wb");
+            if (fp) {
+                fwrite(buf.contents, 1, w * h * 4, fp);
+                fclose(fp);
+            }
+        }];
+    }
+    [b endEncoding];
+}
+
+// Presents slot s with frame generation (fg_active()). cb already waits for the renderer's work;
+// min_duration is what the pacing gave the frame.
+static void present_slot_fg(int s, id<CAMetalDrawable> drawable, id<MTLCommandBuffer> cb, double min_duration) {
+    PresentSlot *ps = &g_pr.slot[s];
+    const uint64_t rn = ps->stamp.render_ns;
+    const double interval = (g_fg.last_render_ns && rn > g_fg.last_render_ns) ? (double)(rn - g_fg.last_render_ns) / 1e9 : 0;
+    g_fg.last_render_ns = rn;
+    const uint64_t hz = atomic_load(&g_pr.display_hz);
+    const int active = ps4_fg_mode_frame(&g_fg.mode, &g_fg.w, interval);
+    const double refresh = hz ? 1.0 / (double)hz : 0;
+    const ps4_fg_plan plan = g_fg.w.target
+                                 ? ps4_fg_plan_target(active, interval, CACurrentMediaTime(), refresh, g_fg.w.target,
+                                                      min_duration, &g_fg.clock)
+                                 : ps4_fg_plan_frame(active, interval, refresh, min_duration);
+    int reset = 0;
+    const int eval = ps4_fg_history_frame(&g_fg.hist, plan.cut, plan.evaluate, &reset);
+    id<MTLTexture> gen = [g_fg.gen encode:cb
+                                   source:ps->tex
+                                      cut:plan.cut
+                              interpolate:eval
+                             resetHistory:reset
+                                deltaTime:(float)(interval > 0 ? interval : 0.05)];
+    const bool show = gen && eval && plan.generate && ps4_fg_history_showable(&g_fg.hist);
+    const double now = CACurrentMediaTime();
+    pthread_mutex_lock(&g_fg.mu);
+    g_fg.iv.real++;
+    if (plan.cut) g_fg.iv.cut++;
+    if (!plan.generate && !plan.cut) g_fg.iv.fast++;
+    if (eval && !gen) g_fg.iv.refused++;
+    if (gen && eval && plan.generate && !show) g_fg.iv.warmup++;
+    if (show) g_fg.iv.generated++;
+    pthread_mutex_unlock(&g_fg.mu);
+    if (show) {
+        fg_dump(cb, gen, now);
+        // GPU time of the generation (+ its present copy): every 8th, 40 a line at most
+        if ((g_fg.gens++ & 7) == 0) {
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                const double ms = (done.GPUEndTime - done.GPUStartTime) * 1000.0;
+                pthread_mutex_lock(&g_fg.mu);
+                if (ms > 0 && g_fg.iv.gpu_n < 40) g_fg.iv.gpu_ms[g_fg.iv.gpu_n++] = ms;
+                pthread_mutex_unlock(&g_fg.mu);
+            }];
+        }
+        present_encode(cb, gen, -1, plan.gen_min_s, drawable);
+        [cb commit];
+        presented_one();
+        // the real frame on the next drawable, after the generated one
+        drawable = next_drawable_timed();
+        cb = [g_pr.queue commandBuffer];
+        min_duration = plan.real_min_s;
+    }
+    present_encode(cb, ps->tex, ps->shot_idx, min_duration, drawable);
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        (void)done;
+        ps4_pq_release(&g_pr.q, s);
+    }];
+    [cb commit];
+    presented_one();
+    fg_line_tick(now);
+}
+
 static void present_slot(int s, id<CAMetalDrawable> drawable) {
     PresentSlot *ps = &g_pr.slot[s];
     id<MTLCommandBuffer> cb = [g_pr.queue commandBuffer];
     [cb encodeWaitForEvent:g_pr.ready value:ps->ready];
     const double min_duration = pace_frame(&ps->stamp, g_pr.ready, ps->ready, drawable);
+    if (fg_active()) {
+        present_slot_fg(s, drawable, cb, min_duration);
+        return;
+    }
     present_encode(cb, ps->tex, ps->shot_idx, min_duration, drawable);
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
         (void)done;
