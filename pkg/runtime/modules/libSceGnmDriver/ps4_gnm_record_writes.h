@@ -15,8 +15,16 @@
 #define PS4_GNM_RECORD_WRITES_H
 
 #include <stdint.h>
+#include <string.h>
 
+#include <algorithm>
+#include <atomic>
+#include <iterator>
+#include <memory>
 #include <mutex>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "ps4_gnm_pending_writes.h"
 
@@ -74,6 +82,107 @@ public:
 private:
     GnmPendingWrites w_;
     uint64_t epoch_ = 0;
+};
+
+// Queued GPU writes whose result the CP knows (a fill: KnownFill in ps4_gnm_draw.mm). The GPU does
+// them, at their place in the command stream; the CP, which is ahead of the GPU, lays their values
+// over what it reads from guest memory for the work after them, and nobody has to wait. Guest memory
+// itself is never changed here, so work before such a write still finds what it should.
+// A write is dropped once the GPU has done it: guest memory has it then, or something newer.
+// CP thread, but for Write::seq.
+class GnmKnownWrites {
+public:
+    struct Write {
+        uint64_t addr = 0; // of words[0], a multiple of 4
+        std::vector<uint32_t> words;
+        uint64_t number = 0; // counted by Note
+        // set by the encoder once it encoded the write: the newest command buffer that may hold it
+        std::atomic<uint64_t> seq{0};
+        uint64_t Bytes() const { return words.size() * 4; }
+        bool Done(uint64_t completed) const {
+            const uint64_t s = seq.load(std::memory_order_acquire);
+            return s && s <= completed;
+        }
+    };
+
+    std::shared_ptr<Write> Note(uint64_t addr, std::vector<uint32_t> words) {
+        auto w = std::make_shared<Write>();
+        w->addr = addr;
+        w->words = std::move(words);
+        w->number = ++noted_;
+        if (w->words.empty()) return w;
+        const uint64_t end = addr + w->Bytes();
+        for (uint64_t p = addr >> kPageShift; p <= (end - 1) >> kPageShift; ++p) {
+            auto& list = pages_[p];
+            // older ones it covers are never seen again
+            list.erase(std::remove_if(list.begin(), list.end(),
+                                      [&](const auto& o) { return o->addr >= addr && o->addr + o->Bytes() <= end; }),
+                       list.end());
+            list.push_back(w);
+            Hint(p) |= HintBit(p);
+        }
+        return w;
+    }
+
+    bool Empty() const { return pages_.empty(); }
+    uint64_t Noted() const { return noted_; } // writes so far
+
+    // The last write into [addr, addr + size) that the GPU has not done yet; null: none.
+    std::shared_ptr<Write> Last(uint64_t addr, uint64_t size, uint64_t completed) const {
+        std::shared_ptr<Write> last;
+        if (!size) return last;
+        for (uint64_t p = addr >> kPageShift; p <= (addr + size - 1) >> kPageShift; ++p) {
+            if (!(hint_[(p >> 6) % kHintWords] & HintBit(p))) continue;
+            const auto it = pages_.find(p);
+            if (it == pages_.end()) continue;
+            for (const auto& w : it->second)
+                if (w->addr < addr + size && addr < w->addr + w->Bytes() && !w->Done(completed) &&
+                    (!last || last->number < w->number))
+                    last = w;
+        }
+        return last;
+    }
+
+    // dst holds guest [addr, addr + size) as it is in memory: lays the writes over it that the GPU
+    // has not done yet (`completed`: the last completed command buffer), the older ones first.
+    void Apply(uint64_t addr, void* dst, uint64_t size, uint64_t completed) const {
+        if (!size || pages_.empty()) return;
+        for (uint64_t p = addr >> kPageShift; p <= (addr + size - 1) >> kPageShift; ++p) {
+            if (!(hint_[(p >> 6) % kHintWords] & HintBit(p))) continue;
+            const auto it = pages_.find(p);
+            if (it == pages_.end()) continue;
+            const uint64_t from = std::max(addr, p << kPageShift), to = std::min(addr + size, (p + 1) << kPageShift);
+            for (const auto& w : it->second) {
+                const uint64_t a = std::max(from, w->addr), b = std::min(to, w->addr + w->Bytes());
+                if (a >= b || w->Done(completed)) continue;
+                memcpy((uint8_t*)dst + (a - addr), (const uint8_t*)w->words.data() + (a - w->addr), b - a);
+            }
+        }
+    }
+
+    // Drops the writes the GPU has done (walks every one kept: once per submission).
+    void Prune(uint64_t completed) {
+        if (pages_.empty()) return;
+        std::fill(std::begin(hint_), std::end(hint_), 0);
+        for (auto it = pages_.begin(); it != pages_.end();) {
+            auto& list = it->second;
+            list.erase(std::remove_if(list.begin(), list.end(), [&](const auto& w) { return w->Done(completed); }), list.end());
+            if (list.empty()) {
+                it = pages_.erase(it);
+                continue;
+            }
+            Hint(it->first) |= HintBit(it->first);
+            ++it;
+        }
+    }
+
+private:
+    uint64_t noted_ = 0;
+    static constexpr uint32_t kPageShift = 12, kHintWords = 256;
+    static uint64_t HintBit(uint64_t page) { return 1ull << (page & 63); }
+    uint64_t& Hint(uint64_t page) { return hint_[(page >> 6) % kHintWords]; }
+    uint64_t hint_[kHintWords] = {}; // a page with writes has its bit set: most reads are of other pages
+    std::unordered_map<uint64_t, std::vector<std::shared_ptr<Write>>> pages_; // by guest page, oldest first
 };
 
 } // namespace ps4gnm

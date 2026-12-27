@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "ps4_gnm_backend.h"
+#include "ps4_gnm_gpu_opt.h"
 #include "ps4_gnm_residency.h"
 
 namespace ps4gnm {
@@ -67,6 +68,9 @@ public:
     void EndEncoder() override;
     void SetEncoderLabel(NSString* label) override;
     void Barrier(uint32_t after, uint32_t before, uint8_t scope) override;
+    void NoteFragmentStores() override { early_vertex_[(int)cur_].FragmentStored(); }
+    void NoteVertexStores() override { early_vertex_[(int)cur_].VertexReadsTarget(); }
+    void NotePassWrites(uint32_t bits) override { Cur().unwritten &= ~bits; }
     // Guest windows that alias need no fence here: every encoder starts with a barrier after all
     // earlier work on the queue, so an access through one window is ordered after every in-flight
     // access through another (docs/gnm-ordering.md, "Aliasing guest windows"). The renderer's
@@ -197,6 +201,9 @@ private:
         bool work = false; // an encoder was opened since the part began
         bool serial = false; // the open compute encoder orders its dispatches (BeginCompute(true))
         bool copied = false, dispatched = false; // since the open compute encoder's last barrier
+        // the open render encoder, GnmPassDesc::tracks_writes: its attachments (PassUse's bits), those
+        // of them loaded and not written by a draw so far
+        uint32_t tracked = 0, unwritten = 0;
         id<MTL4ArgumentTable> table[3] = {}; // GnmStage order
         uint64_t base[3][31] = {};           // gpuAddress bound at each buffer slot (BindBufferOffset)
         // QueueSignal after work not committed yet: issued right after this part's commit
@@ -212,6 +219,10 @@ private:
         void* ctx = nullptr;
     };
     TargetState& Cur() { return t_[(int)cur_]; }
+    void DecideStores(TargetState& x);
+    std::atomic<uint64_t> unstored_{0};
+    EarlyVertex early_vertex_[3]; // per target (kGpuOptEarlyVertex)
+    void NoteVertexTexture(__unsafe_unretained id<MTLTexture> t);
     // keeps t alive until the open part's seq completed (Part::keep); a repeat of the last one is skipped
     static void Keep(TargetState& x, __unsafe_unretained id<MTLTexture> t) {
         if (t && (x.part.keep.empty() || x.part.keep.back() != t)) x.part.keep.push_back(t);

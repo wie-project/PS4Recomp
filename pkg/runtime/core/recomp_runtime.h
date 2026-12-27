@@ -91,6 +91,10 @@ size_t recomp_vm_unmapped_ranges(GuestContext *ctx, uint64_t (*out)[2], size_t m
 // with vm_mutex held by every such change).
 uint64_t recomp_vm_generation(void);
 void recomp_vm_note_change(void);
+// Gives host pages of guest addresses with nothing mapped back to the host (recomp_vm_release.h): one step
+// of at most max extents from *cursor on (0: the start; 0 again at the end). Returns the bytes. From the
+// first call on, the renderer is told of every new mapping: its buffers over such a range hold old pages.
+uint64_t recomp_vm_release_unmapped(GuestContext *ctx, uint64_t *cursor, size_t max);
 
 // Unresolved Symbol Diagnostics & Core Stubs
 typedef struct RecompUnresolvedSym {

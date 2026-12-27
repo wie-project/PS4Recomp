@@ -39,6 +39,7 @@ set(GCN_SOURCES
     src/api/gcn_spirv_geometry.cpp
     src/api/gcn_shader_cache.cpp
     src/api/gcn_rectlist.cpp
+    fit/gcn_fit.cpp # not in src/: its text does not change the shader caches' key (below)
 )
 
 # Build identity for persistent shader caches (gcn_shader_cache_id): a hash of every source that
@@ -110,6 +111,17 @@ if (GCN_BUILD_TOOLS)
     endif()
     enable_testing()
     add_test(NAME gcn_srt_reads COMMAND gcn_srt_reads)
+    # The quick per-draw checks (fit/gcn_fit.cpp) against the full ones; "bench": their times.
+    add_executable(gcn_sharps_fit tests/sharps_fit.cpp)
+    target_link_libraries(gcn_sharps_fit PRIVATE gcn_recompiler)
+    target_include_directories(gcn_sharps_fit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${EXT}/fmt/include
+                               ${EXT}/magic_enum/include ${EXT}/boost ${EXT}/sirit/include
+                               ${EXT}/sirit/externals/SPIRV-Headers/include)
+    target_compile_definitions(gcn_sharps_fit PRIVATE FMT_USE_NONTYPE_TEMPLATE_ARGS=0)
+    if (GCN_BUILD_MSL)
+        target_link_libraries(gcn_sharps_fit PRIVATE ${GCN_SPIRV_CROSS_DIR}/libspirv-cross.a)
+    endif()
+    add_test(NAME gcn_sharps_fit COMMAND gcn_sharps_fit)
     # C-only smoke test proving the API is callable from C.
     add_executable(gcn_c_smoke tools/c_smoke.c)
     target_link_libraries(gcn_c_smoke PRIVATE gcn_recompiler)

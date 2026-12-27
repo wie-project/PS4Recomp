@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of ps4_gnm_record_writes.h (may GPU work that is queued, encoded or in flight write an
-// indirect record?).
+// indirect record? what does queued GPU work leave in a table the CP reads?).
 #include "ps4_gnm_frame_gaps.h"
+#include "ps4_gnm_fill_check.h"
 #include "ps4_gnm_record_writes.h"
 
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <random>
 #include <thread>
+#include <vector>
 
 using namespace ps4gnm;
 
@@ -171,6 +174,159 @@ static void Threads() {
     Check(asked.load() > 100, "the threads overlapped");
 }
 
+static void Known() {
+    GnmKnownWrites known;
+    uint32_t got[4] = {1, 2, 3, 4};
+    known.Apply(0x1000, got, 16, 0);
+    Check(known.Empty() && got[0] == 1, "nothing known");
+    auto a = known.Note(0x1FF8, {10, 11, 12, 13}); // over a page boundary
+    known.Apply(0x1FF4, got, 16, 0);
+    Check(got[0] == 1 && got[1] == 10 && got[2] == 11 && got[3] == 12, "laid over the bytes it writes only");
+    uint8_t bytes[3] = {};
+    known.Apply(0x2001, bytes, 3, 0);
+    Check(bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 0, "the bytes inside a dword (12 = 0c 00 00 00)");
+    known.Apply(0x2000, bytes, 3, 0);
+    Check(bytes[0] == 12, "its first byte");
+    auto b = known.Note(0x2000, {20}); // over a part of a
+    uint32_t four[4] = {};
+    known.Apply(0x1FF8, four, 16, 0);
+    Check(four[0] == 10 && four[1] == 11 && four[2] == 20 && four[3] == 13, "the later one wins");
+    Check(!a->Done(100), "not encoded yet: not done");
+    a->seq = 7;
+    known.Apply(0x1FF8, std::memset(four, 0, 16), 16, 6);
+    Check(four[0] == 10, "encoded, its command buffer not completed");
+    known.Apply(0x1FF8, std::memset(four, 0, 16), 16, 7);
+    Check(four[0] == 0 && four[2] == 20 && four[3] == 0, "done: memory has it (or something newer)");
+    known.Prune(7);
+    known.Apply(0x1FF8, std::memset(four, 0, 16), 16, 0);
+    Check(four[0] == 0 && four[2] == 20, "dropped");
+    b->seq = 8;
+    known.Prune(8);
+    Check(known.Empty(), "all dropped");
+}
+
+// A command stream of fills and of work that reads what they fill: the CP prepares it ahead of the
+// encoder, the encoder is ahead of the GPU. The CP must find every fill before the work it prepares
+// and none after it, and so must the GPU at the work's place. early: the fills done in memory by the
+// CP instead (what the GPU then reads goes wrong).
+static uint64_t FillStream(bool early, uint64_t* laid_over) {
+    struct Job {
+        uint64_t addr = 0;
+        std::vector<uint32_t> words; // of a fill, or what a reader has to find
+        bool fill = false;
+        std::shared_ptr<GnmKnownWrites::Write> known;
+        uint64_t seq = 0;
+    };
+    constexpr uint64_t kDwords = 16 * 1024; // 16 pages
+    std::vector<uint32_t> mem(kDwords), ideal(kDwords);
+    GnmKnownWrites known;
+    std::deque<Job> queued, encoded; // not encoded yet; not run by the GPU yet
+    uint64_t committed = 0, completed = 0, value = 0, wrong = 0;
+    std::mt19937_64 rng(0xF111);
+    const auto table = [&](uint64_t* a, uint64_t* n) {
+        *a = (rng() % 4) * 0x3000 + (rng() % 24) * 0x40 + (rng() % 4 ? 0 : 0xF80); // some cross a page
+        *n = 4 + (rng() % 8) * 4;
+    };
+    const auto gpu = [&](uint64_t seq) { // the GPU runs what it was given up to command buffer seq
+        for (; !encoded.empty() && encoded.front().seq <= seq; encoded.pop_front()) {
+            const Job& j = encoded.front();
+            if (j.fill) {
+                if (!early) std::memcpy(mem.data() + j.addr / 4, j.words.data(), j.words.size() * 4);
+            } else {
+                wrong += std::memcmp(mem.data() + j.addr / 4, j.words.data(), j.words.size() * 4) != 0;
+            }
+        }
+    };
+    for (unsigned step = 0; step < 100000; ++step) {
+        const unsigned op = rng() % 16;
+        Job j;
+        uint64_t n;
+        if (op < 2) { // a fill
+            table(&j.addr, &n);
+            j.fill = true;
+            for (uint64_t i = 0; i < n; ++i) j.words.push_back((uint32_t)++value);
+            std::copy(j.words.begin(), j.words.end(), ideal.begin() + j.addr / 4);
+            if (early) std::copy(j.words.begin(), j.words.end(), mem.begin() + j.addr / 4);
+            else j.known = known.Note(j.addr, j.words);
+            queued.push_back(std::move(j));
+        } else if (op < 8) { // a draw: the CP reads a table, the GPU reads one too
+            table(&j.addr, &n);
+            std::vector<uint32_t> got(mem.begin() + j.addr / 4, mem.begin() + j.addr / 4 + n);
+            j.words.assign(ideal.begin() + j.addr / 4, ideal.begin() + j.addr / 4 + n);
+            const bool behind = got != j.words;
+            known.Apply(j.addr, got.data(), n * 4, completed);
+            wrong += got != j.words;
+            if (behind && got == j.words) ++*laid_over;
+            queued.push_back(std::move(j));
+        } else if (op < 12) { // the encoder encodes some
+            for (uint64_t k = rng() % 4; k && !queued.empty(); --k) {
+                queued.front().seq = committed + 1;
+                if (queued.front().known) queued.front().known->seq = committed + 1 + rng() % 2; // an upper bound
+                encoded.push_back(std::move(queued.front()));
+                queued.pop_front();
+            }
+        } else if (op == 12) {
+            ++committed;
+        } else if (op == 13) { // the GPU runs some, which shows as completed only later
+            gpu(completed + rng() % (committed - completed + 1));
+        } else if (op == 14) {
+            completed += rng() % (committed - completed + 1);
+            gpu(completed);
+        } else {
+            known.Prune(completed);
+        }
+    }
+    return wrong;
+}
+
+static void Fills() {
+    uint64_t laid_over = 0, none = 0;
+    Check(FillStream(false, &laid_over) == 0, "the CP and the GPU find what the stream's order says");
+    Check(laid_over > 1000, "memory did lag behind what the CP has to find");
+    Check(FillStream(true, &none) > 1000, "fills done early in memory do go wrong");
+}
+
+// PS4_GNM_FILL_HLE=3: what the CP would have used against what the drained GPU left.
+static void FillCheckCase() {
+    // a table of four dwords: memory {1 2 3 4} when the CP read it, a fill of {7 8} pending over the first two
+    GnmKnownWrites known;
+    const uint32_t before[4] = {1, 2, 3, 4};
+    uint32_t used[4] = {1, 2, 3, 4};
+    auto fill = known.Note(0x5000, {7, 8});
+    known.Apply(0x5000, used, sizeof used, 0);
+    std::vector<GnmFillDiff> seen;
+    const auto diffs = [&](const uint32_t (&now)[4], size_t size) {
+        seen.clear();
+        return GnmFillDiffs(0x5000, size, (const uint8_t*)used, (const uint8_t*)before, (const uint8_t*)now,
+                            [&](const GnmFillDiff& d) { seen.push_back(d); });
+    };
+    Check(diffs({7, 8, 3, 4}, 16) == 0, "the fill's values and the rest of the table: right");
+    Check(diffs({7, 9, 3, 4}, 16) == 1 && seen[0].addr == 0x5004 && seen[0].now == 9 && seen[0].used == 8 &&
+              seen[0].before == 2 && seen[0].FromFill(),
+          "a fill's value that is not what the GPU left");
+    Check(diffs({7, 8, 3, 5}, 16) == 1 && seen[0].addr == 0x500C && !seen[0].FromFill(),
+          "a word no fill wrote, changed by GPU work");
+    Check(diffs({1, 2, 3, 4}, 16) == 2, "a fill the GPU never did");
+    Check(diffs({7, 8, 0x103, 4}, 9) == 0 && diffs({7, 8, 0x104, 4}, 9) == 1 && seen[0].now == 4, "a part of a dword");
+
+    // which fill a table takes: the last one the GPU has not done
+    Check(known.Noted() == 1 && known.Last(0x5004, 4, 0) == fill && !known.Last(0x5008, 4, 0), "the fill over it, and none");
+    auto later = known.Note(0x5004, {9});
+    Check(known.Last(0x5000, 16, 0) == later && known.Last(0x5000, 4, 0) == fill && later->number > fill->number, "the later one");
+    later->seq = 3;
+    Check(known.Last(0x5000, 16, 3) == fill, "a done one does not count");
+
+    // GPU writes spared by a drain only fills asked for
+    GnmSparedWrites spared;
+    spared.Add(0x9000, 0x100, 1000);
+    spared.Add(0xA000, 0, 1000);
+    Check(spared.Size() == 1 && spared.Find(0x90FC, 8, 1500, 1000) && !spared.Find(0x9100, 8, 1500, 1000), "overlap, next to it");
+    Check(spared.Find(0x9000, 4, 2000, 1000) && !spared.Find(0x9000, 4, 2001, 1000) && spared.Size() == 0, "until it would be done");
+    spared.Add(0x9000, 0x100, 3000);
+    spared.Clear();
+    Check(!spared.Find(0x9000, 4, 3000, 1000), "another drain");
+}
+
 
 static void Gaps() {
     FrameGaps g;
@@ -192,6 +348,9 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(argv[1], "noted-before-push")) NotedBeforePush();
     else if (!std::strcmp(argv[1], "randomized")) Randomized();
     else if (!std::strcmp(argv[1], "threads")) Threads();
+    else if (!std::strcmp(argv[1], "known")) Known();
+    else if (!std::strcmp(argv[1], "fills")) Fills();
+    else if (!std::strcmp(argv[1], "fill-check")) FillCheckCase();
     else if (!std::strcmp(argv[1], "gaps")) Gaps();
     else return 2;
     std::printf("PASS %s\n", argv[1]);

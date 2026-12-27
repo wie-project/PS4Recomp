@@ -36,3 +36,4 @@ int ps4_vfs_resolve(const char *guest_path, char *host_path, size_t host_path_sz
   (void)host_path_sz;
   return -1;
 }
+void ps4_gnm_guest_remapped(unsigned long long addr, unsigned long long size) { (void)addr; (void)size; }

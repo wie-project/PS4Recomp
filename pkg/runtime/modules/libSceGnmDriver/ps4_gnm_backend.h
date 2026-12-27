@@ -109,6 +109,9 @@ struct GnmPassDesc {
     // resident (Metal 4).
     __unsafe_unretained id<MTLBuffer> visibility = nil;
     __unsafe_unretained NSString* label = nil;
+    // The renderer says which attachments the pass's draws write (NotePassWrites): those loaded and
+    // never written are not stored (Metal 4; kGpuOptReadOnly).
+    bool tracks_writes = false;
 };
 
 // Fixed-function state of a render encoder (the renderer's former EncoderState::Fixed). The
@@ -174,6 +177,7 @@ struct GnmBackendStats {
     uint64_t residency_asserts = 0; // Metal 4, PS4_GNM_RESIDENCY_CHECK=1: non-resident resources used
     uint64_t access_fences = 0;     // AccessFence fences made (updated at an encoder's end) so far
     uint64_t alias_waits = 0;       // WaitAccessFence waits encoded so far
+    uint64_t unstored = 0;          // attachments not stored because no draw wrote them (tracks_writes)
 };
 
 // The defaults of every GnmBindOps entry: they abort, naming the op and the backend, so a backend
@@ -264,6 +268,15 @@ public:
     // scope: GnmScopeBits (Metal 3). Nothing when no encoder is open (encoder boundaries are
     // ordered by the backend: Metal 3 tracking, Metal 4 a barrier at each encoder start).
     virtual void Barrier(uint32_t after, uint32_t before, uint8_t scope) = 0;
+    // A fragment shader of the open render pass may store to memory or an image (Metal 4: the next
+    // pass's vertex work waits for it, kGpuOptEarlyVertex).
+    virtual void NoteFragmentStores() {}
+    // The vertex shader of the open pass's next draw may store (after earlier fragment work that may
+    // read there).
+    virtual void NoteVertexStores() {}
+    // A draw of the open render pass (GnmPassDesc::tracks_writes) writes these attachments (PassUse's
+    // bits: colour 0-7, depth 0x100, stencil 0x200).
+    virtual void NotePassWrites(uint32_t) {}
     // Guest windows that alias (docs/gnm-ordering.md, "Aliasing guest windows"): no-copy buffers over
     // the same guest memory, which object-based ordering does not order; the renderer orders the
     // accesses through different windows itself. AccessFence: the id of a fence the open encoder

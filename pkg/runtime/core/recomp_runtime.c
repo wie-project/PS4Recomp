@@ -559,7 +559,9 @@ GuestContext *recomp_init_runtime(size_t guest_mem_sz, const uint8_t *elf_image,
 // (~every 50 us) and logs every change with the video flip count, to find out when (and by
 // whom: CPU or GPU) memory gets clobbered.
 #include <pthread.h>
+#include <stdatomic.h>
 #include <time.h>
+#include "recomp_vm_release.h"
 extern volatile uint64_t g_ps4_videoout_flip_count;
 static uint8_t *g_watch_ptr;
 static size_t g_watch_len;
@@ -1207,6 +1209,24 @@ void recomp_unwind_to(GuestContext *ctx, uint64_t target_ip) {
   abort();
 }
 
+void ps4_gnm_guest_remapped(uint64_t addr, uint64_t size) __attribute__((weak));
+static _Atomic bool g_vm_releasing = false; // recomp_vm_release_unmapped runs
+
+// Memory was mapped at guest [addr, addr + size): the renderer drops its buffers over the range, which may
+// hold the pages recomp_vm_release_unmapped replaced. A reservation maps nothing.
+static void vm_note_mapped(uint64_t addr, uint64_t size, const char *name) {
+  if (atomic_load_explicit(&g_vm_releasing, memory_order_relaxed) && ps4_gnm_guest_remapped &&
+      !(name && strcmp(name, "reserved") == 0))
+    ps4_gnm_guest_remapped(addr, size);
+}
+
+uint64_t recomp_vm_release_unmapped(GuestContext *ctx, uint64_t *cursor, size_t max) {
+  if (!ctx || !cursor)
+    return 0;
+  atomic_store_explicit(&g_vm_releasing, true, memory_order_relaxed);
+  return recomp_vm_release_step(ctx->process_ctx ? ctx->process_ctx : ctx, cursor, max);
+}
+
 uint64_t recomp_vm_alloc_named_aligned(GuestContext *ctx, size_t size,
                                        size_t alignment, int prot, int flags,
                                        const char *name) {
@@ -1348,6 +1368,7 @@ uint64_t recomp_vm_alloc_named_aligned(GuestContext *ctx, size_t size,
   printf("[ps4-vm] recomp_vm_alloc_named_aligned SUCCESS: addr=0x%llx\n",
          (unsigned long long)res);
   fflush(stdout);
+  vm_note_mapped(res, size, name);
   return res;
 }
 
@@ -1456,6 +1477,7 @@ uint64_t recomp_vm_alloc_fixed(GuestContext *ctx, uint64_t desired_addr,
   recomp_vm_note_change();
 
   pthread_mutex_unlock(&proc->vm_mutex);
+  vm_note_mapped(aligned_addr, aligned_size, name);
   return aligned_addr;
 }
 

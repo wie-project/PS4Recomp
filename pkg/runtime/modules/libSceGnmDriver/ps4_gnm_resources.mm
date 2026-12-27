@@ -3104,6 +3104,8 @@ struct TextureCache::Entry {
     uint64_t page_epoch = 0;
     bool readable_known = false;
     bool atomic = false; // tex was made with ShaderAtomic, which MTLTexture.usage does not report
+    bool lean = false;       // GPU-owned: tex has no PixelFormatView usage, counted in lean_n_
+    uint32_t usage_mode = 0; // GPU-owned: MatchUsageLocked's last look (1 not lean, 2 lean)
     uint64_t generation = 0;    // bumped each time a render target is (re)bound
     // alias copies for sampling a render target with different dims/format
     id<MTLTexture> alias = nil;
@@ -3345,8 +3347,10 @@ TextureCache::EvictResult TextureCache::EvictSuperseded(uint64_t idle_ns, uint64
 }
 
 id<MTLTexture> TextureCache::NewTextureLocked(MTLTextureDescriptor* td) {
+    const uint64_t t0 = ps4_hitch_now_ns();
     id<MTLTexture> t = [device_ newTextureWithDescriptor:td];
     if (t && hooks_.created) hooks_.created(hooks_.ctx, t);
+    ps4_hitch_add_ns(PS4_HITCH_TEX_NEW, ps4_hitch_now_ns() - t0);
     return t;
 }
 
@@ -3360,6 +3364,7 @@ id<MTLTexture> TextureCache::AliasCopy(const Entry* e) {
 }
 
 void TextureCache::DropEntryLocked(Entry* e) {
+    if (e->lean) lean_n_.fetch_sub(1, std::memory_order_relaxed);
     RetireLocked(e->volume_view);
     ReleaseTextureLocked(e->volume);
     RetireLocked(e->color_twin);
@@ -3546,10 +3551,12 @@ void TextureCache::HashPagesLocked(Entry* e) {
     const bool linear = e->surf.tile_mode == TileMode::DisplayLinearAligned ||
                         e->surf.tile_mode == TileMode::DisplayLinearGeneral;
     const uint64_t n = e->cpu_digest_valid && !linear ? e->readable_bytes : 0;
+    const uint64_t t0 = ps4_hitch_now_ns();
     e->page_hashes.resize(n > kDigestPage ? (size_t)((n + kDigestPage - 1) / kDigestPage) : 0); // else fully digested
     for (size_t k = 0; k < e->page_hashes.size(); ++k)
         e->page_hashes[k] = HashGuestPage(mem_base_ + e->address + k * kDigestPage,
                                           std::min<uint64_t>(kDigestPage, n - k * kDigestPage));
+    ps4_hitch_add_ns(PS4_HITCH_TEX_HASH, ps4_hitch_now_ns() - t0);
     e->page_next = 0;
     e->page_epoch = cpu_submit_epoch_.load(std::memory_order_relaxed);
 }
@@ -3890,6 +3897,74 @@ bool TextureCache::UpgradeEntryUsageLocked(Entry* e, MTLTextureUsage needed) {
     if (!e || !e->tex) return true;
     const MTLTextureUsage has = e->tex.usage | (e->atomic ? MTLTextureUsageShaderAtomic : MTLTextureUsageUnknown);
     if ((has & needed) == needed) return true;
+    target_usage_.Need(UsageKey(e), (needed & MTLTextureUsagePixelFormatView ? TargetUsage::kFormatView : 0) |
+                                        (needed & MTLTextureUsageShaderWrite ? TargetUsage::kWrite : 0));
+    usage_upgrades_.fetch_add(1, std::memory_order_relaxed);
+    const MTLTextureUsage also =
+        g_gpu_opt.On(kGpuOptLeanTargets) ? 0 : MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView;
+    return RemakeLocked(e, has | also | needed);
+}
+
+uint64_t TextureCache::UsageKey(const Entry* e) {
+    return TargetUsage::Key(e->address, e->mtl_format, e->width, e->height, e->samples);
+}
+
+// Lean targets (kGpuOptLeanTargets): large 2D targets, whose passes lossless compression helps.
+// Others keep every usage: small ones are shared memory, layered ones are viewed as volumes and cubes.
+bool TextureCache::CanBeLean(const Entry* e) {
+    return !e->atomic && e->layers == 1 && e->kind == Entry::Color &&
+           (e->tex_type == MTLTextureType2D || e->tex_type == MTLTextureType2DMultisample) &&
+           (e->samples > 1 || (uint64_t)e->width * e->height >= 256 * 256);
+}
+
+// The usage of a target CanBeLean accepts: what was asked of this surface before, and (not lean)
+// the format view usage that only some surfaces need.
+MTLTextureUsage TextureCache::TargetUsageOf(const Entry* e) const {
+    const uint32_t need = target_usage_.Needed(UsageKey(e));
+    const bool view = !g_gpu_opt.On(kGpuOptLeanTargets) || need & TargetUsage::kFormatView;
+    return MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | (view ? MTLTextureUsagePixelFormatView : 0) |
+           (need & TargetUsage::kWrite ? MTLTextureUsageShaderWrite : 0);
+}
+
+// PS4_GNM_GPU_AB turned lean targets on or off since the target was last drawn to: it is made again
+// with the other usage. Before its pass begins.
+void TextureCache::MatchUsageLocked(Entry* e) {
+    const uint32_t mode = g_gpu_opt.On(kGpuOptLeanTargets) ? 2 : 1;
+    if (e->usage_mode == mode) return;
+    e->usage_mode = mode;
+    if (!CanBeLean(e) || !e->tex || e->tex.storageMode != MTLStorageModePrivate) return;
+    const MTLTextureUsage want = TargetUsageOf(e);
+    if (e->tex.usage != want) RemakeLocked(e, want);
+}
+
+// A sampled image that reads a lean target in another format: the target gets the usage now, as
+// this cannot be done once the pass that samples it has begun. Every target at the address counts:
+// which of them the image reads is decided later.
+void TextureCache::EnsureViewUsage(const ImageDesc& img) {
+    if (!lean_n_.load(std::memory_order_relaxed) || !img.valid || !img.address || img.pixel.compressed ||
+        !HintNear(img.address, 1))
+        return;
+    TimedLock lk(mutex_);
+    auto range = entries_.equal_range(img.address);
+    for (auto it = range.first; it != range.second; ++it) {
+        Entry* e = it->second;
+        if (e->kind == Entry::Color && e->tex && e->lean &&
+            ViewNeedsPixelFormatUsage((MTLPixelFormat)e->mtl_format, (MTLPixelFormat)img.pixel.mtl_format) &&
+            GetPixelFormat(e->dfmt, e->nfmt).bytes_per_block == img.pixel.bytes_per_block)
+            UpgradeEntryUsageLocked(e, MTLTextureUsagePixelFormatView);
+    }
+}
+
+// Counts the entry's texture in lean_n_ (a target the cache views in its own format only).
+void TextureCache::NoteLeanLocked(Entry* e) {
+    const bool lean = CanBeLean(e) && e->tex && !(e->tex.usage & MTLTextureUsagePixelFormatView);
+    if (lean == e->lean) return;
+    e->lean = lean;
+    lean_n_.fetch_add(lean ? 1 : -1, std::memory_order_relaxed);
+}
+
+// The entry's texture is made again with `usage`, its contents copied.
+bool TextureCache::RemakeLocked(Entry* e, MTLTextureUsage usage) {
     MTLTextureDescriptor* td = [MTLTextureDescriptor new];
     td.textureType = e->tex.textureType;
     td.pixelFormat = e->tex.pixelFormat;
@@ -3900,7 +3975,7 @@ bool TextureCache::UpgradeEntryUsageLocked(Entry* e, MTLTextureUsage needed) {
     td.arrayLength = e->tex.arrayLength;
     td.sampleCount = e->tex.sampleCount;
     td.storageMode = e->tex.storageMode;
-    td.usage = has | MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView | needed;
+    td.usage = usage;
     id<MTLTexture> t = NewTextureLocked(td);
     if (!t) return false;
     const MTLSize sz = MTLSizeMake(e->tex.width, e->tex.height, e->tex.depth);
@@ -3923,6 +3998,7 @@ bool TextureCache::UpgradeEntryUsageLocked(Entry* e, MTLTextureUsage needed) {
     TrackLocked(e, -1);
     e->tex = t;
     e->atomic = td.usage & MTLTextureUsageShaderAtomic;
+    NoteLeanLocked(e);
     e->alloc_bytes = (uint64_t)t.allocatedSize;
     TrackLocked(e, +1);
     return true;
@@ -4234,6 +4310,13 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
             const uint32_t alias_levels = is3d ? levels : 1;
             if (!e->alias || e->alias_key != key || e->alias.mipmapLevelCount != alias_levels) {
                 if (ViewNeedsPixelFormatUsage((MTLPixelFormat)e->mtl_format, (MTLPixelFormat)img.pixel.mtl_format)) {
+                    if (e->lean) {
+                        // EnsureViewUsage did not see it coming: the pass is open, so the target gets
+                        // the usage before the next one that samples it
+                        target_usage_.Need(UsageKey(e), TargetUsage::kFormatView);
+                        late_views_.fetch_add(1, std::memory_order_relaxed);
+                        return nil;
+                    }
                     UpgradeEntryUsageLocked(e, MTLTextureUsagePixelFormatView);
                 }
                 ReleaseTextureLocked(AliasCopy(e)); // a copy this view replaces
@@ -4496,6 +4579,7 @@ id<MTLTexture> TextureCache::GetColorTarget(const ColorTarget& cb, bool load_fro
                           e->surf.alt_tile == surface.alt_tile;
         if (e->kind == Entry::Color && (e->mtl_format == cb.mtl_format || twin) && e->width == w &&
             e->height == h && e->samples == cb.num_samples) {
+            if (g_gpu_opt.Ab()) MatchUsageLocked(e);
             if (e->layers < layers && cb.num_samples == 1) {
                 MTLTextureDescriptor* td = [MTLTextureDescriptor new];
                 td.textureType = MTLTextureType2DArray;
@@ -4504,7 +4588,7 @@ id<MTLTexture> TextureCache::GetColorTarget(const ColorTarget& cb, bool load_fro
                 td.height = h;
                 td.arrayLength = layers;
                 td.sampleCount = 1;
-                td.usage = e->tex.usage;
+                td.usage = e->tex.usage | MTLTextureUsagePixelFormatView; // layered: never lean
                 td.storageMode = e->tex.storageMode;
                 id<MTLTexture> t = NewTextureLocked(td);
                 if (!t) return twin ? e->color_twin : e->tex;
@@ -4521,6 +4605,7 @@ id<MTLTexture> TextureCache::GetColorTarget(const ColorTarget& cb, bool load_fro
                 e->tex_type = MTLTextureType2DArray;
                 e->alloc_bytes = (uint64_t)t.allocatedSize;
                 e->layers = layers;
+                NoteLeanLocked(e);
                 e->surf = cb.ToSurfaceDesc();
                 e->surf.width = w;
                 e->surf.height = h;
@@ -4582,8 +4667,11 @@ id<MTLTexture> TextureCache::GetColorTarget(const ColorTarget& cb, bool load_fro
                    ? (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView)
                    : (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
                       MTLTextureUsagePixelFormatView);
+    if (g_gpu_opt.On(kGpuOptLeanTargets) && CanBeLean(e)) td.usage = TargetUsageOf(e);
+    e->usage_mode = g_gpu_opt.On(kGpuOptLeanTargets) ? 2 : 1;
     td.storageMode = large_gpu_rt ? MTLStorageModePrivate : SharedOrManaged(device_);
     e->tex = NewTextureLocked(td);
+    NoteLeanLocked(e);
     if (!e->tex) {
         DropEntryLocked(e); // nothing created yet: reports nothing
         return nil;

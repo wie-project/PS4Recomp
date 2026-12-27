@@ -8,7 +8,15 @@
 extern "C" {
 #endif
 
-enum { PS4_HITCH_IO = 0, PS4_HITCH_VM, PS4_HITCH_MTLBUF, PS4_HITCH_TEXLOCK, PS4_HITCH_SHADER_FS, PS4_HITCH_KINDS };
+enum {
+  PS4_HITCH_IO = 0, PS4_HITCH_VM, PS4_HITCH_MTLBUF, PS4_HITCH_TEXLOCK, PS4_HITCH_SHADER_FS,
+  PS4_HITCH_CP_WAIT,   // the command processor waiting for the encoder thread
+  PS4_HITCH_TEX_NEW,   // textures created
+  PS4_HITCH_TEX_HASH,  // their guest memory hashed
+  PS4_HITCH_TEX_COPY,  // their copies on the GPU encoded (with the detile maps)
+  PS4_HITCH_COMMIT,    // command buffers committed
+  PS4_HITCH_KINDS
+};
 
 uint64_t ps4_hitch_now_ns(void);
 void ps4_hitch_add_ns(int kind, uint64_t ns);

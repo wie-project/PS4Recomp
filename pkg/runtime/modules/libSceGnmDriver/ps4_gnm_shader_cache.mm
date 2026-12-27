@@ -30,6 +30,7 @@
 
 #include "ps4_gnm_shader_cache.h"
 #include "ps4_gnm_blob_cache.h"
+#include "ps4_gnm_gcn_ahead.h"
 #include "ps4_game_key.h"
 
 #include <ctype.h>
@@ -46,10 +47,14 @@
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <time.h>
 
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -105,6 +110,11 @@ uint64_t WordHash(const uint8_t* p, size_t n) {
     return h ^ (h >> 31);
 }
 
+// Of the program bytes and the footer hash, which becomes the shader's pgm_hash (Key::code_hash[0]).
+uint64_t CodeHash(const uint8_t* code, size_t size, uint64_t footer_hash) {
+    return Fnv(&footer_hash, sizeof(footer_hash), Fnv(code, size));
+}
+
 uint64_t BucketOf(const Key& k) {
     uint64_t h = Fnv(&k.hw, sizeof(k.hw));
     h = Fnv(&k.sw, sizeof(k.sw), h);
@@ -157,6 +167,12 @@ struct Cache {
     std::atomic<uint64_t> load_us{0}, lookup_us{0};
     std::atomic<uint64_t> total_hits{0};
     ps4gnm_blob_cache::Cache ram; // the files' contents (PS4_GNM_GCN_RAM_MB)
+    // PS4_GNM_GCN_AHEAD
+    bool ahead = false;
+    std::unordered_map<uint64_t, std::vector<std::pair<uint64_t, uint32_t>>> by_code; // program -> bucket, entry (mu)
+    std::unordered_set<uint64_t> asked; // programs a draw has looked up (mu)
+    ps4gnm_ahead::Ready<gcn_shader> ready{gcn_shader_destroy, 1024};
+    std::atomic<uint64_t> ahead_made{0}, ahead_used{0};
 };
 
 Cache C;
@@ -165,6 +181,7 @@ Cache C;
 void AddEntryLocked(Bucket& b, const Entry& e) {
     const uint32_t idx = (uint32_t)b.entries.size();
     b.entries.push_back(e);
+    if (C.ahead) C.by_code[e.key.code_hash[0]].emplace_back(e.key.bucket, idx);
     if (!gcn_shader_same_resource_layout(e.tmpl, b.entries[0].tmpl)) {
         b.odd.push_back(idx);
         return;
@@ -372,6 +389,7 @@ void Start(const gcn_profile& profile, const gcn_msl_options& msl) {
         const long long v = atoll(mb);
         if (v > 0 && v <= 1024) C.ram.SetLimit((size_t)v << 20);
     }
+    if (const char* e = getenv("PS4_GNM_GCN_AHEAD")) C.ahead = e[0] == '1';
     C.writer = dispatch_queue_create("ps4.gnm.gcn_cache.writer", DISPATCH_QUEUE_SERIAL);
     C.enabled = true;
     fprintf(stderr, "[gnm-cache] GCN translation cache %s: %zu entries (%zu programs)\n", C.dir.c_str(), nfiles,
@@ -509,11 +527,157 @@ bool MakeKey(gcn_hw_stage hw, gcn_sw_stage sw, const gcn_runtime_info& rt, uint6
     out->sw = sw;
     out->code_size = size;
     // The footer hash becomes the shader's pgm_hash, so it is part of the key as well.
-    out->code_hash[0] = Fnv(&footer_hash, sizeof(footer_hash), Fnv(code.data(), size));
+    out->code_hash[0] = CodeHash(code.data(), size, footer_hash);
     out->code_hash[1] = WordHash(code.data(), size);
     out->rt = rt;
     out->bucket = BucketOf(*out);
     return true;
+}
+
+namespace {
+
+// One of a program's permutations at most this often: most programs have one or two.
+constexpr size_t kAheadPerProgram = 4;
+constexpr int kAheadThreads = 4;
+constexpr uint64_t kAheadGapNs = 500'000'000, kAheadKeepNs = 4'000'000'000;
+
+std::string AheadName(const std::string& name, uint64_t code_addr) {
+    char a[24];
+    snprintf(a, sizeof(a), "@%llx", (unsigned long long)code_addr);
+    return name + a;
+}
+
+struct AheadMemory {
+    const uint8_t* base = nullptr;
+    uint64_t size = 0;
+};
+
+// Guest memory through the kernel: fails where the game has unmapped it meanwhile. In small pieces: a
+// large one the kernel may copy by marking the pages copy-on-write, and the game's next write would then
+// go to another page than the one the GPU has.
+bool AheadRead(void* ctx, uint64_t addr, void* dst, uint64_t size) {
+    const AheadMemory& m = *static_cast<const AheadMemory*>(ctx);
+    if (!addr || addr >= m.size || size > m.size - addr) return false;
+    constexpr uint64_t kPiece = 4096;
+    for (uint64_t at = 0; at < size;) {
+        const uint64_t n = std::min(size - at, kPiece - ((addr + at) & (kPiece - 1)));
+        mach_vm_size_t got = 0;
+        if (mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)(m.base + addr + at), n,
+                                   (mach_vm_address_t)dst + at, &got) != KERN_SUCCESS || got != n)
+            return false;
+        at += n;
+    }
+    return true;
+}
+
+// Makes the shaders of the program at code_addr that are in the cache, if no draw asked for it yet.
+void AheadProgram(AheadMemory m, uint64_t code_addr) {
+    uint32_t size = 0;
+    uint64_t footer_hash = 0;
+    if (!gcn_find_binary_info(AheadRead, &m, code_addr, &size, &footer_hash) || size < 8 || size > (1u << 22)) return;
+    std::vector<uint8_t> code(size);
+    if (!AheadRead(&m, code_addr, code.data(), size)) return;
+    const uint64_t hash = CodeHash(code.data(), size, footer_hash);
+    std::vector<std::pair<std::string, Key>> todo;
+    {
+        std::lock_guard<std::mutex> lk(C.mu);
+        if (C.asked.count(hash)) return;
+        auto it = C.by_code.find(hash);
+        if (it == C.by_code.end()) return;
+        for (const auto& [bucket, i] : it->second) {
+            if (todo.size() >= kAheadPerProgram) break;
+            const Entry& e = C.buckets[bucket].entries[i];
+            todo.emplace_back(e.name, e.key);
+        }
+    }
+    for (const auto& [name, key] : todo) {
+        const std::string id = AheadName(name, code_addr);
+        if (!C.ready.Claim(id)) continue;
+        std::vector<uint8_t> data;
+        Key k;
+        const uint8_t* blob = nullptr;
+        size_t blob_size = 0;
+        uint64_t content = 0;
+        gcn_shader* sh = nullptr;
+        const bool ok = (C.ram.Get(name, &data) || ReadFile(C.dir + "/" + name, data)) &&
+                        ParseFile(data, &k, &blob, &blob_size, &content) && SameKey(k, key) &&
+                        gcn_shader_deserialize(blob, blob_size, code_addr, &sh, nullptr, 0) == GCN_OK;
+        if (ok) C.ahead_made++;
+        C.ready.Put(id, ok ? sh : nullptr, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+    }
+}
+
+// The threads that run AheadProgram; never destroyed.
+struct AheadPool {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<std::pair<AheadMemory, uint64_t>> jobs;
+    AheadPool() {
+        for (int i = 0; i < kAheadThreads; ++i)
+            std::thread([this] {
+                pthread_setname_np("GNM Read-ahead");
+                pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+                for (;;) {
+                    std::pair<AheadMemory, uint64_t> job;
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv.wait(lk, [this] { return !jobs.empty(); });
+                        job = jobs.front();
+                        jobs.pop_front();
+                    }
+                    AheadProgram(job.first, job.second);
+                }
+            }).detach();
+    }
+    void Add(AheadMemory m, const std::vector<uint64_t>& addresses) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            for (uint64_t a : addresses) jobs.emplace_back(m, a);
+        }
+        cv.notify_all();
+    }
+};
+
+// On the scan queue: the programs named in a command buffer that were not named lately.
+void AheadScan(AheadMemory m, uint64_t words, uint32_t dwords) {
+    static AheadPool& pool = *new AheadPool;
+    static ps4gnm_ahead::Seen& seen = *new ps4gnm_ahead::Seen(kAheadGapNs);
+    static uint64_t expired_ns = 0;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (now - expired_ns > 1'000'000'000) {
+        expired_ns = now;
+        C.ready.Expire(now - kAheadKeepNs);
+    }
+    const auto load = [&m](uint64_t addr, uint32_t n, std::vector<uint32_t>* out) {
+        if (n > (4u << 20)) return false; // 16 MiB
+        out->resize(n);
+        return AheadRead(&m, addr, out->data(), (uint64_t)n * 4);
+    };
+    std::vector<uint32_t> w;
+    if (!load(words, dwords, &w)) return;
+    std::vector<uint64_t> news;
+    ps4gnm_ahead::ScanPrograms(w.data(), w.size(), [&](uint64_t a) {
+        if (seen.News(a, now)) news.push_back(a);
+    }, load);
+    if (!news.empty()) pool.Add(m, news);
+}
+
+} // namespace
+
+bool AheadEnabled() {
+    return C.enabled && C.ahead;
+}
+
+void AheadSubmit(const uint8_t* mem_base, uint64_t mem_size, const uint32_t* words, uint32_t dwords) {
+    const uint8_t* p = (const uint8_t*)words;
+    if (!AheadEnabled() || !mem_base || !dwords || p < mem_base || p >= mem_base + mem_size) return;
+    static dispatch_queue_t q = dispatch_queue_create(
+        "ps4.gnm.gcn_ahead", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+    const AheadMemory m{mem_base, mem_size};
+    const uint64_t addr = (uint64_t)(p - mem_base);
+    dispatch_async(q, ^{
+        AheadScan(m, addr, dwords);
+    });
 }
 
 gcn_shader* Lookup(const Key& key, uint64_t code_addr, const uint32_t ud[16], gcn_read_guest_fn read, void* ctx) {
@@ -533,6 +697,7 @@ gcn_shader* Lookup(const Key& key, uint64_t code_addr, const uint32_t ud[16], gc
     const gcn_shader* base = nullptr;
     {
         std::lock_guard<std::mutex> lk(C.mu);
+        if (C.ahead) C.asked.insert(key.code_hash[0]);
         auto it = C.buckets.find(key.bucket);
         if (it == C.buckets.end()) return done(nullptr);
         const Bucket& b = it->second;
@@ -631,10 +796,14 @@ gcn_shader* Lookup(const Key& key, uint64_t code_addr, const uint32_t ud[16], gc
         const uint8_t* blob = nullptr;
         size_t blob_size = 0;
         uint64_t content = 0;
+        if (C.ahead && (hit = C.ready.Take(AheadName(found_name, code_addr))) != nullptr) {
+            C.ahead_used++;
+            MarkUsed(path);
+        }
         // (a copy in memory is checked like the file)
-        if ((C.ram.Get(found_name, &data) || ReadFile(path, data)) &&
-            ParseFile(data, &k, &blob, &blob_size, &content) && SameKey(k, key) &&
-            gcn_shader_deserialize(blob, blob_size, code_addr, &hit, nullptr, 0) == GCN_OK)
+        else if ((C.ram.Get(found_name, &data) || ReadFile(path, data)) &&
+                 ParseFile(data, &k, &blob, &blob_size, &content) && SameKey(k, key) &&
+                 gcn_shader_deserialize(blob, blob_size, code_addr, &hit, nullptr, 0) == GCN_OK)
             MarkUsed(path);
     }
     gcn_draw_spec_destroy(ds);
@@ -760,6 +929,9 @@ void PrintStats() {
             (unsigned long long)lookups, (unsigned long long)hits, (unsigned long long)C.total_hits.load(),
             (unsigned long long)stores, (unsigned long long)loaded, load_us / 1000.0, (unsigned long long)rejected,
             lookup_us / 1000.0, (unsigned long long)compared, (unsigned long long)not_ready);
+    if (C.ahead)
+        fprintf(stderr, "[gnm-cache] ahead: %llu made, %llu of them used, %zu waiting\n",
+                (unsigned long long)C.ahead_made.exchange(0), (unsigned long long)C.ahead_used.exchange(0), C.ready.Size());
 }
 
 } // namespace ps4gnm_shader_cache
