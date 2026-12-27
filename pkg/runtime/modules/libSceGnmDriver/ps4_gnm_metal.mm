@@ -255,6 +255,8 @@ extern "C" void ps4_gnm_print_sync_stats(void) {
         fprintf(stderr, "[ps4-gnm] indirect records of CPU-made draws: %s\n", ps4draw::TakeIndirectFinalCensus().c_str());
     static const bool fill_hle = getenv("PS4_GNM_FILL_HLE") != nullptr;
     if (fill_hle) fprintf(stderr, "[ps4-gnm] fill kernel: %s\n", ps4draw::TakeFillCensus().c_str());
+    if (const std::string quick = ps4draw::TakeQuickCensus(); !quick.empty())
+        fprintf(stderr, "[ps4-gnm] quick checks: %s\n", quick.c_str());
 }
 
 static void RaiseInterrupt(uint32_t irq_id, const char *src) {

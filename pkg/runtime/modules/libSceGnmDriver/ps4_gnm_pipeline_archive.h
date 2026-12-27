@@ -108,6 +108,8 @@ void Add(uint64_t stable_key, MTLComputePipelineDescriptor* d);
 // How many additions start a save (0: the default, 64). A preparation adds thousands at once: more per
 // file keeps them within the 128 files.
 void SetSaveBatch(size_t n);
+// Pipelines passed to Add that are not in the archive yet.
+size_t Pending();
 // Writes the additions since the last save into a new archive file (temporary file + rename)
 // after the queued additions; waits at most timeout_s. Returns false on error or timeout.
 bool SaveNow(double timeout_s);

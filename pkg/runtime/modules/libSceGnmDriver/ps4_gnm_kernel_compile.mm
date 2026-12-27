@@ -46,7 +46,7 @@ void Job::Finish(id<MTLLibrary> lib, id<MTLFunction> fn, const std::string& err,
     cv_.notify_all();
 }
 
-Compiler::Compiler(id<MTLDevice> dev, MTLCompileOptions* (*make_options)(), unsigned max_parallel)
+Compiler::Compiler(id<MTLDevice> dev, MTLCompileOptions* (*make_options)(const char* msl), unsigned max_parallel)
     : dev_(dev), make_options_(make_options),
       queue_(dispatch_queue_create("ps4.gnm.kernel_compile",
                                    dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT,
@@ -122,7 +122,7 @@ void Compiler::Run(Queued q) {
         NSError* e = nil;
         const double t0 = CFAbsoluteTimeGetCurrent();
         id<MTLLibrary> lib = [dev_ newLibraryWithSource:[NSString stringWithUTF8String:q.msl->c_str()]
-                                                options:make_options_()
+                                                options:make_options_(q.msl->c_str())
                                                   error:&e];
         id<MTLFunction> fn = nil;
         if (lib) {

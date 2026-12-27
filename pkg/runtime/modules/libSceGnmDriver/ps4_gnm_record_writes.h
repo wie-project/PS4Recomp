@@ -23,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -83,6 +84,23 @@ private:
     GnmPendingWrites w_;
     uint64_t epoch_ = 0;
 };
+
+// Whether [addr, addr + size) may touch a marked page of a map of 4 KiB guest pages, a bit each, 64
+// to a word (false: certainly not). No map, or an address past its end: it may.
+inline bool GnmMayTouchMarked(const std::atomic<uint64_t>* map, uint64_t words, uint64_t addr, uint64_t size) {
+    if (!map) return true;
+    const uint64_t last_byte = addr + (size ? size - 1 : 0);
+    if (last_byte < addr) return true;
+    const uint64_t first = addr >> 12, last = last_byte >> 12;
+    for (uint64_t i = first >> 6; i <= last >> 6; ++i) {
+        if (i >= words) return true;
+        uint64_t m = ~0ull;
+        if (i == first >> 6) m &= ~0ull << (first & 63);
+        if (i == last >> 6) m &= ~0ull >> (63 - (last & 63));
+        if (map[i].load(std::memory_order_relaxed) & m) return true;
+    }
+    return false;
+}
 
 // Queued GPU writes whose result the CP knows (a fill: KnownFill in ps4_gnm_draw.mm). The GPU does
 // them, at their place in the command stream; the CP, which is ahead of the GPU, lays their values
@@ -145,8 +163,10 @@ public:
 
     // dst holds guest [addr, addr + size) as it is in memory: lays the writes over it that the GPU
     // has not done yet (`completed`: the last completed command buffer), the older ones first.
-    void Apply(uint64_t addr, void* dst, uint64_t size, uint64_t completed) const {
-        if (!size || pages_.empty()) return;
+    // Whether there were any.
+    bool Apply(uint64_t addr, void* dst, uint64_t size, uint64_t completed) const {
+        bool laid = false;
+        if (!size || pages_.empty()) return laid;
         for (uint64_t p = addr >> kPageShift; p <= (addr + size - 1) >> kPageShift; ++p) {
             if (!(hint_[(p >> 6) % kHintWords] & HintBit(p))) continue;
             const auto it = pages_.find(p);
@@ -156,8 +176,28 @@ public:
                 const uint64_t a = std::max(from, w->addr), b = std::min(to, w->addr + w->Bytes());
                 if (a >= b || w->Done(completed)) continue;
                 memcpy((uint8_t*)dst + (a - addr), (const uint8_t*)w->words.data() + (a - w->addr), b - a);
+                laid = true;
             }
         }
+        return laid;
+    }
+
+    // Something the CP does not know wrote [addr, addr + size) after them: the writes there are no
+    // longer laid over what it reads (it has to wait for the GPU then). How many.
+    uint32_t Drop(uint64_t addr, uint64_t size) {
+        std::unordered_set<const Write*> gone;
+        if (!size || pages_.empty()) return 0;
+        for (uint64_t p = addr >> kPageShift; p <= (addr + size - 1) >> kPageShift; ++p)
+            if (const auto it = pages_.find(p); it != pages_.end())
+                for (const auto& w : it->second)
+                    if (w->addr < addr + size && addr < w->addr + w->Bytes()) gone.insert(w.get());
+        if (gone.empty()) return 0;
+        for (auto it = pages_.begin(); it != pages_.end();) {
+            auto& list = it->second;
+            list.erase(std::remove_if(list.begin(), list.end(), [&](const auto& w) { return gone.count(w.get()) != 0; }), list.end());
+            it = list.empty() ? pages_.erase(it) : std::next(it);
+        }
+        return (uint32_t)gone.size(); // (hint_ may say more than there is until the next Prune)
     }
 
     // Drops the writes the GPU has done (walks every one kept: once per submission).

@@ -75,10 +75,10 @@ private:
 
 class Compiler {
 public:
-    // make_options: called once per compile (MTLCompileOptions objects are not shared between
-    // threads). The compiles run on a concurrent queue at user-interactive QoS: the frame waits
+    // make_options: called once per compile with its text (MTLCompileOptions objects are not shared
+    // between threads). The compiles run on a concurrent queue at user-interactive QoS: the frame waits
     // for them.
-    Compiler(id<MTLDevice> dev, MTLCompileOptions* (*make_options)(), unsigned max_parallel);
+    Compiler(id<MTLDevice> dev, MTLCompileOptions* (*make_options)(const char* msl), unsigned max_parallel);
     // Waits for the running compiles; queued ones finish as failed ("compile queue shut down")
     // without compiling (an exit, e.g. from a fatal-signal handler, must not sit through a burst).
     ~Compiler();
@@ -117,7 +117,7 @@ private:
     void Run(Queued q);
     void StartQueued(); // with mu_ held
     id<MTLDevice> dev_;
-    MTLCompileOptions* (*make_options_)();
+    MTLCompileOptions* (*make_options_)(const char* msl);
     dispatch_queue_t queue_;
     mutable std::mutex mu_;
     std::unordered_map<uint64_t, std::shared_ptr<Job>> jobs_;

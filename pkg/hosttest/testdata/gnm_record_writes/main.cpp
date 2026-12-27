@@ -203,6 +203,16 @@ static void Known() {
     b->seq = 8;
     known.Prune(8);
     Check(known.Empty(), "all dropped");
+
+    // something else writes over them
+    known.Note(0x1FF8, {1, 2, 3, 4}); // over a page boundary
+    known.Note(0x3000, {5});
+    Check(known.Drop(0x1FF4, 4) == 0 && known.Drop(0x2008, 4) == 0 && known.Drop(0x2FFC, 4) == 0 && known.Drop(0x3000, 0) == 0,
+          "beside them, or nothing: none");
+    Check(!known.Apply(0x2008, four, 16, 0) && known.Apply(0x3000, four, 4, 0), "Apply says whether it laid any");
+    Check(known.Drop(0x1FFC, 1) == 1, "into one of them: that one, on both its pages");
+    Check(!known.Apply(0x1FF8, four, 16, 0) && known.Apply(0x3000, four, 4, 0) && four[0] == 5, "the other one stays");
+    Check(known.Drop(0, 0x10000) == 1 && known.Empty() && known.Drop(0, 0x10000) == 0, "over all");
 }
 
 // A command stream of fills and of work that reads what they fill: the CP prepares it ahead of the
@@ -286,6 +296,45 @@ static void Fills() {
     Check(FillStream(true, &none) > 1000, "fills done early in memory do go wrong");
 }
 
+// PS4_GNM_PAGE_FILTER: a "certainly not" of the page map is never wrong, and it is given.
+static void PageFilter() {
+    constexpr uint64_t kWords = 8; // 512 pages
+    std::atomic<uint64_t> map[kWords] = {};
+    Check(GnmMayTouchMarked(nullptr, 0, 0x1000, 4), "no map: it may");
+    Check(!GnmMayTouchMarked(map, kWords, 0x1000, 0x2000) && !GnmMayTouchMarked(map, kWords, 0x1000, 0), "nothing marked");
+    Check(GnmMayTouchMarked(map, kWords, 0x1FF000, 0x1001) && GnmMayTouchMarked(map, kWords, ~0ull - 2, 8), "past the end: it may");
+    map[0] = 1ull << 5 | 1ull << 63;
+    Check(GnmMayTouchMarked(map, kWords, 0x5FFF, 1) && !GnmMayTouchMarked(map, kWords, 0x6000, 0x1000), "its page, the next one");
+    Check(!GnmMayTouchMarked(map, kWords, 0x4FFF, 1) && GnmMayTouchMarked(map, kWords, 0x4FFF, 2), "up to it, into it");
+    Check(GnmMayTouchMarked(map, kWords, 0x3F800, 4) && GnmMayTouchMarked(map, kWords, 0x3E000, 0x10000), "a word's last page");
+    Check(!GnmMayTouchMarked(map, kWords, 0x40000, 0x40000), "the next words");
+    map[0] = 0;
+
+    std::mt19937_64 rng(0xFA6E);
+    GnmPendingWrites writes;
+    uint64_t seq = 0, epoch = 0, no = 0, hits = 0;
+    for (unsigned step = 0; step < 60000; ++step) {
+        const unsigned op = rng() % 64;
+        // writes into the first 120 pages only, so that much memory is never written
+        const uint64_t a = (rng() % (op < 4 ? 120 : 480)) * 0x1000 + (rng() % 1024) * 4, n = 1 + rng() % 0x300;
+        if (op < 4) {
+            writes.Note(a, n, ++epoch);
+            for (uint64_t p = a >> 12; p <= (a + n - 1) >> 12; ++p)
+                if (p >> 6 < kWords) map[p >> 6] |= 1ull << (p & 63);
+        } else if (op == 4) {
+            writes.Commit(++seq);
+        } else if (op == 5 && seq > 4) {
+            writes.Prune(seq - 4);
+        } else {
+            const bool may = GnmMayTouchMarked(map, kWords, a, n), hit = writes.OverlapsAfter(a, n, seq > 2 ? seq - 2 : 0);
+            Check(may || !hit, "an overlapping write is never ruled out");
+            no += !may;
+            hits += hit;
+        }
+    }
+    Check(no > 5000 && hits > 100, "both answers were exercised");
+}
+
 // PS4_GNM_FILL_HLE=3: what the CP would have used against what the drained GPU left.
 static void FillCheckCase() {
     // a table of four dwords: memory {1 2 3 4} when the CP read it, a fill of {7 8} pending over the first two
@@ -351,6 +400,7 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(argv[1], "known")) Known();
     else if (!std::strcmp(argv[1], "fills")) Fills();
     else if (!std::strcmp(argv[1], "fill-check")) FillCheckCase();
+    else if (!std::strcmp(argv[1], "page-filter")) PageFilter();
     else if (!std::strcmp(argv[1], "gaps")) Gaps();
     else return 2;
     std::printf("PASS %s\n", argv[1]);

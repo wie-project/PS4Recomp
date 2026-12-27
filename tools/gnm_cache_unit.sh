@@ -46,6 +46,17 @@ play $T/c1 quit 3 $A $B;            nothing "another build compiles nothing" $N
                                     check "having translated the record again" $(grep -c 'recorded shaders translated by this build (0 failed)' $T/log) -ge 1
                                     check "once" $(grep -c 'recorded shaders translated by this build' $T/log) -le 2
 unset PS4_GNM_GUEST_ABI
+# a build that writes most texts differently: what its first start prepared, the next must find, also past the archive's
+# file limit, and though nothing of it was drawn yet (the list of what play drew is put back as it was)
+export PS4_GNM_MATH=relaxed
+L=$T/c1/default/msl/pipelines.rec; cp "$L" $T/played.rec
+: > $T/log; PS4_GNM_PSO_ARCHIVE_MAX_FILES=999 play $T/c1 quit 1 draw_rect
+                                    check "texts that changed: their pipelines are prepared" $(grep -cE 'prepared before play: [0-9]+ pipelines' $T/log) -ge 1
+cp $T/played.rec "$L"
+: > $T/log; PS4_GNM_PSO_ARCHIVE_MAX_FILES=1 play $T/c1 quit 1 draw_rect
+                                    check "the archive is over its file limit then" $(grep -c 'oldest files' $T/log) -ge 1
+                                    check "and the prepared pipelines are kept" $(grep -cE 'prepared before play: [0-9]+ pipelines' $T/log) -eq 0
+unset PS4_GNM_MATH
 only_record $T/c1 $T/c2
 play $T/c2 quit 3 $A $B;            nothing "with nothing left but the record, play compiles nothing" $N
                                     check "and draws the same things" $(sum ready_libs) -gt 20
