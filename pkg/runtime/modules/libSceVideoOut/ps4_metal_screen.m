@@ -1913,6 +1913,50 @@ static int held_take(void) {
     return i;
 }
 
+// A held frame (the renderer ran ahead of the presenter) is shown as a real frame without a generated one
+// before it, but it still goes through the interpolator (ring, mode, MetalFX history), so the next slot
+// frame is interpolated against it and not against the frame before it. Returns the frame's minimum
+// duration (with a target: at least one period after the previous picture while generation is on).
+static double fg_held_frame(id<MTLCommandBuffer> cb, id<MTLTexture> tex, const FrameStamp *stamp, double min_duration) {
+    const uint64_t rn = stamp->render_ns;
+    const double interval = (g_fg.last_render_ns && rn > g_fg.last_render_ns) ? (double)(rn - g_fg.last_render_ns) / 1e9 : 0;
+    g_fg.last_render_ns = rn;
+    const uint64_t hz = atomic_load(&g_pr.display_hz);
+    const double refresh = hz ? 1.0 / (double)hz : 0;
+    const int active = ps4_fg_mode_frame(&g_fg.mode, &g_fg.w, interval);
+    const double now = CACurrentMediaTime();
+    double real_min = min_duration;
+    ps4_fg_plan plan;
+    if (g_fg.w.target) {
+        const double P = ps4_fg_target_period(refresh, g_fg.w.target);
+        if (active && real_min < P) real_min = P;
+        plan = ps4_fg_plan_target(0, interval, now, refresh, g_fg.w.target, real_min, &g_fg.clock);
+    } else {
+        plan = ps4_fg_plan_frame(0, interval, refresh, min_duration);
+    }
+    const int want = active && !plan.cut && plan.k <= PS4_FG_MAX_K;
+    int reset = 0;
+    const int eval = ps4_fg_history_frame(&g_fg.hist, plan.cut, want, &reset);
+    const unsigned pw = g_fg.gen.width, ph = g_fg.gen.height;
+    (void)[g_fg.gen encode:cb
+                    source:tex
+                       cut:plan.cut
+               interpolate:eval
+              resetHistory:reset
+                 deltaTime:(float)(interval > 0 ? interval : 0.05)];
+    if (pw && (g_fg.gen.width != pw || g_fg.gen.height != ph)) { // a new interpolator: warm-up hidden as after a cut
+        g_fg.hist.evals = 0;
+        g_fg.hist.last = 0;
+    }
+    pthread_mutex_lock(&g_fg.mu);
+    g_fg.iv.real++;
+    g_fg.iv.held++;
+    if (plan.cut) g_fg.iv.cut++;
+    pthread_mutex_unlock(&g_fg.mu);
+    fg_line_tick(now);
+    return real_min;
+}
+
 static void present_held(int i, id<CAMetalDrawable> drawable) {
     HeldFrame *h = &g_held.f[i]; // PRESENTING: only this thread changes it now
     pthread_mutex_lock(&g_held.mu);
@@ -1922,12 +1966,10 @@ static void present_held(int i, id<CAMetalDrawable> drawable) {
     const FrameStamp stamp = h->stamp;
     const double waited = held_now() - h->since;
     pthread_mutex_unlock(&g_held.mu);
-    // frame generation does not see held frames: the next slot frame starts a new history (else it would be
-    // interpolated against the frame before this one, shown after this one)
-    if (fg_active()) g_fg.last_render_ns = 0;
     id<MTLCommandBuffer> cb = [g_pr.queue commandBuffer];
     [cb encodeWaitForEvent:g_held.ev value:ready]; // the renderer has written the frame
-    const double min_duration = pace_frame(&stamp, g_held.ev, ready, drawable);
+    double min_duration = pace_frame(&stamp, g_held.ev, ready, drawable);
+    if (fg_active()) min_duration = fg_held_frame(cb, tex, &stamp, min_duration);
     present_encode(cb, tex, shot, min_duration, drawable);
     [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
         (void)c;

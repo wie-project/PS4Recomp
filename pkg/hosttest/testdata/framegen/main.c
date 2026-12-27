@@ -298,6 +298,7 @@ static void line(void) {
     iv.generated = 190;
     iv.warmup = 3;
     iv.fast = 7;
+    iv.held = 12;
     iv.gpu_ms[0] = 4.0;
     iv.gpu_ms[1] = 2.0;
     iv.gpu_ms[2] = 3.0;
@@ -305,6 +306,7 @@ static void line(void) {
     char buf[384];
     ps4_fg_format_line(&iv, 10.0, 55.2, buf, sizeof buf);
     CHECK(strstr(buf, "200 real, 190 generated (39.0 shown/s)") != NULL);
+    CHECK(strstr(buf, "refused 0, held 12; GPU") != NULL);
     CHECK(strstr(buf, "GPU 3.00 ms median, 4.00 max (3 samples); 55.2 MiB") != NULL);
     memset(&iv, 0, sizeof iv);
     ps4_fg_format_line(&iv, 0, 0, buf, sizeof buf); // empty, no division by zero

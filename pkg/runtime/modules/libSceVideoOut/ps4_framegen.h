@@ -293,7 +293,7 @@ static inline int ps4_fg_history_showable(const ps4_fg_history *h) {
 
 // The 10 s line's counters.
 typedef struct ps4_fg_interval {
-    uint64_t real, generated, warmup, fast, cut, refused;
+    uint64_t real, generated, warmup, fast, cut, refused, held; // held: real frames shown from the held queue
     double gpu_ms[40];
     int gpu_n;
 } ps4_fg_interval;
@@ -303,7 +303,7 @@ static inline int ps4_fg_cmp_double(const void *a, const void *b) {
     return x < y ? -1 : x > y;
 }
 
-// "[framegen] 10.0 s: 200 real, 190 generated (39.0 shown/s), warm-up 3, fast 7, cuts 1, refused 0;
+// "[framegen] 10.0 s: 200 real, 190 generated (39.0 shown/s), warm-up 3, fast 7, cuts 1, refused 0, held 0;
 // GPU 3.10 ms median, 4.20 max (12 samples); 61.2 MiB"
 static inline int ps4_fg_format_line(ps4_fg_interval *iv, double secs, double mib, char *out, size_t n) {
     double med = 0, mx = 0;
@@ -315,10 +315,10 @@ static inline int ps4_fg_format_line(ps4_fg_interval *iv, double secs, double mi
     const double shown = secs > 0 ? (double)(iv->real + iv->generated) / secs : 0;
     return snprintf(out, n,
                     "[framegen] %.1f s: %llu real, %llu generated (%.1f shown/s), warm-up %llu, fast %llu, cuts %llu, "
-                    "refused %llu; GPU %.2f ms median, %.2f max (%d samples); %.1f MiB",
+                    "refused %llu, held %llu; GPU %.2f ms median, %.2f max (%d samples); %.1f MiB",
                     secs, (unsigned long long)iv->real, (unsigned long long)iv->generated, shown,
                     (unsigned long long)iv->warmup, (unsigned long long)iv->fast, (unsigned long long)iv->cut,
-                    (unsigned long long)iv->refused, med, mx, iv->gpu_n, mib);
+                    (unsigned long long)iv->refused, (unsigned long long)iv->held, med, mx, iv->gpu_n, mib);
 }
 
 // PS4_FRAMEGEN_DUMP=<dir>:<skip s>:<count>. Returns 1 with the parts.
