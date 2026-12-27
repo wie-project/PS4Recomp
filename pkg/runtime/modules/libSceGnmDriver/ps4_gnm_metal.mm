@@ -1351,7 +1351,7 @@ static void ComputeDispatch(GuestContext *ctx, uint32_t slot, uint32_t x, uint32
 // the copy ran first and copied stale depth (later passes then tested against a depth buffer
 // without the characters, and the water was drawn over Drake). A suspended queue continues when
 // graphics work produces labels, on its next submission, or from the watchdog (after
-// kGfxWaitLimitMs it continues without the wait, as before).
+// g_wait_limit_ms it continues without the wait, as before).
 struct ComputeSubmit {
     GuestContext *ctx = nullptr;
     uint32_t pipe_id = 0, slot = 0;
@@ -1364,7 +1364,8 @@ using ComputeQueueState = ps4gnm_wq::WaitQueue<ComputeSubmit>;
 static ComputeQueueState g_cq[kMaxComputeQueues];
 static uint64_t g_cq_suspends = 0, g_cq_timeouts = 0;
 static uint64_t g_queue_progress = 0; // bumped whenever a suspended queue runs again
-static constexpr uint64_t kComputeWaitLimitMs = 50;
+// PS4_GNM_WAIT_LIMIT_MS: the compute queues' waits and the graphics queue's (not those for a flip).
+static const uint64_t g_wait_limit_ms = ps4gnm_wq::WaitLimitMs(getenv("PS4_GNM_WAIT_LIMIT_MS"));
 
 // Runs the submission until it finishes (true) or a WAIT_REG_MEM suspends it (false).
 // skip_wait: the first WAIT_REG_MEM reached continues without waiting (watchdog timeout).
@@ -1537,7 +1538,7 @@ static void ResumeComputeQueues() {
         const ps4gnm_ib::Frame &f = sub.frames.back();
         const uint32_t payload_dw = ((f.words[f.pc] >> 16) & 0x3FFF) + 1;
         const bool ready = WaitRegMemReady(sub.ctx, &f.words[f.pc + 1], payload_dw);
-        if (!ready && !q.TimedOut(now, kComputeWaitLimitMs * 1000000ull)) continue;
+        if (!ready && !q.TimedOut(now, g_wait_limit_ms * 1000000ull)) continue;
         if (ready) q.suspended_at = 0;
         RunComputeQueue(slot, !ready);
         g_queue_progress++;
@@ -1553,7 +1554,7 @@ static bool AnyComputeSuspended() {
 // ---- Graphics queue: command buffers run in order; a WAIT_REG_MEM that is not satisfied yet
 // suspends the queue (later submissions wait behind it). The queue continues after compute
 // submissions, on the next graphics submission, or from a watchdog thread, which also gives
-// up after kGfxWaitLimitMs (kFlipWaitLimitMs for a flip label) so a wait for something that never
+// up after g_wait_limit_ms (kFlipWaitLimitMs for a flip label) so a wait for something that never
 // comes cannot stall the game.
 struct GfxSubmit {
     GuestContext *ctx = nullptr;
@@ -1587,7 +1588,6 @@ static bool g_wake_pending = false;
 // ("recursive_mutex lock failed", an abort after the process's last line). Under g_wake_mu.
 static bool g_watchdog_exit = false, g_watchdog_stopped = false;
 static pthread_cond_t g_watchdog_stopped_cv = PTHREAD_COND_INITIALIZER;
-static constexpr uint64_t kGfxWaitLimitMs = 50;
 // A wait for a VideoOut flip label (sceGnmInsertWaitFlipDone) lasts until the display takes the
 // next frame, as on the PS4: every flip completes within the held-frame timeout of the Metal
 // screen (1 s) or when the GPU watchdog gives the renderer up. Only a wait that outlasts both (no
@@ -1671,7 +1671,7 @@ static void ResumeGfxQueue() {
     const GfxStream::Frame &f = g_gfx.cur.frames.back();
     const uint32_t payload_dw = ((f.words[f.pc] >> 16) & 0x3FFF) + 1;
     const bool ready = WaitRegMemReady(g_gfx.cur_sub.ctx, &f.words[f.pc + 1], payload_dw);
-    const uint64_t limit_ms = g_gfx.flip_wait ? kFlipWaitLimitMs : kGfxWaitLimitMs;
+    const uint64_t limit_ms = g_gfx.flip_wait ? kFlipWaitLimitMs : g_wait_limit_ms;
     const uint64_t waited_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - g_gfx.suspended_at;
     const bool timed_out = waited_ns > limit_ms * 1000000ull;
     if (!ready && !timed_out) return;

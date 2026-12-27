@@ -15,6 +15,7 @@ enum {
   PS4_HITCH_TEX_HASH,  // their guest memory hashed
   PS4_HITCH_TEX_COPY,  // their copies on the GPU encoded (with the detile maps)
   PS4_HITCH_COMMIT,    // command buffers committed
+  PS4_HITCH_EXPAND,    // capture and expansion vertex shaders made (the command processor)
   PS4_HITCH_KINDS
 };
 

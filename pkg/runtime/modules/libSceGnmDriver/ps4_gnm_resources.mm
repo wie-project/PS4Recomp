@@ -23,9 +23,11 @@
 #include "ps4_hitch.h"
 
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <algorithm>
+#include <memory>
 
 namespace ps4gnm {
 
@@ -1694,11 +1696,27 @@ static bool DecodeImageUncached(const uint32_t* dwords, uint32_t num_dwords, Ima
             out->valid = false;
         }
     }
+    out->first_level = LevelsLeftOut(*out);
     return out->valid && IsValidTileMode((uint32_t)out->tile_mode);
 }
 
 uint64_t UncreatableImageCount() {
     return g_uncreatable_images.load(std::memory_order_relaxed);
+}
+
+static uint32_t MaxMips(uint32_t w, uint32_t h, uint32_t d);
+uint32_t LevelsLeftOut(const ImageDesc& img) {
+    static const bool all = [] {
+        const char* v = getenv("PS4_GNM_TEX_ALL_LEVELS");
+        return v && v[0] == '1';
+    }();
+    // Block-compressed: nothing the GPU draws or stores into shares the texture. Levels of one 2D
+    // surface follow each other in memory, the largest first.
+    if (all || !img.valid || !img.base_level || img.type != ImageType::Color2D ||
+        img.mtl_texture_type != MTLTextureType2D || !img.tiled || !img.pixel.compressed || img.num_samples != 1)
+        return 0;
+    const uint32_t levels = std::min(std::min(img.num_levels, (uint32_t)kMaxMips), MaxMips(img.width, img.height, 1));
+    return img.base_level < levels ? img.base_level : 0;
 }
 
 extern "C" int32_t sceKernelIsNeoMode(void);
@@ -3081,6 +3099,7 @@ struct TextureCache::Entry {
     // identity
     uint32_t mtl_format = 0, tex_type = 0, width = 0, height = 0, depth = 0, levels = 0, layers = 0;
     uint32_t samples = 1;
+    uint32_t first_level = 0; // ImageDesc::first_level (width, height, levels, surf, layout: of all levels)
     CompMapping swizzle;
     SurfaceDesc surf;
     SurfaceLayout layout;
@@ -3139,6 +3158,10 @@ struct TextureCache::Entry {
     // Immutable layout-derived footprint, computed only for a viable partial prefix.
     uint64_t visible_prefix_end = 0;
     bool visible_prefix_known = false;
+
+    // Where the guest bytes the texture holds begin, and how many there are.
+    uint64_t FirstByte() const { return first_level < layout.num_mips ? layout.mips[first_level].offset : 0; }
+    uint64_t UploadBytes() const { return layout.total_size - FirstByte(); }
 
     uint64_t VisibleBytes() const {
         if (samples != 1 || surf.is_block || !surf.bpp || (surf.bpp & 7) || !levels ||
@@ -3545,16 +3568,24 @@ static uint64_t HashGuestPage(const uint8_t* p, uint64_t n) {
     return r;
 }
 
+// Entry::readable_bytes. The levels that are left out need not be mapped at all.
+uint64_t TextureCache::ReadableBytesOf(const Entry* e, uint64_t max_avail) const {
+    const uint64_t lo = std::min(e->FirstByte(), max_avail);
+    const uint64_t n = ReadablePrefixBytes(mem_base_ + e->address + lo, max_avail - lo);
+    return n ? lo + n : 0;
+}
+
 void TextureCache::HashPagesLocked(Entry* e) {
     // A linear texture is uploaded again at every lookup (GetTextureImpl), so its hashes are never
     // compared.
     const bool linear = e->surf.tile_mode == TileMode::DisplayLinearAligned ||
                         e->surf.tile_mode == TileMode::DisplayLinearGeneral;
-    const uint64_t n = e->cpu_digest_valid && !linear ? e->readable_bytes : 0;
+    const uint64_t lo = e->FirstByte();
+    const uint64_t n = e->cpu_digest_valid && !linear && e->readable_bytes > lo ? e->readable_bytes - lo : 0;
     const uint64_t t0 = ps4_hitch_now_ns();
     e->page_hashes.resize(n > kDigestPage ? (size_t)((n + kDigestPage - 1) / kDigestPage) : 0); // else fully digested
     for (size_t k = 0; k < e->page_hashes.size(); ++k)
-        e->page_hashes[k] = HashGuestPage(mem_base_ + e->address + k * kDigestPage,
+        e->page_hashes[k] = HashGuestPage(mem_base_ + e->address + lo + k * kDigestPage,
                                           std::min<uint64_t>(kDigestPage, n - k * kDigestPage));
     ps4_hitch_add_ns(PS4_HITCH_TEX_HASH, ps4_hitch_now_ns() - t0);
     e->page_next = 0;
@@ -3566,7 +3597,7 @@ bool TextureCache::PageUnchangedLocked(Entry* e) {
     if (e->page_hashes.empty() || epoch - e->page_epoch < kPageCheckEpochs) return true;
     e->page_epoch = epoch;
     const size_t k = e->page_next++ % e->page_hashes.size();
-    const uint64_t off = k * kDigestPage;
+    const uint64_t off = e->FirstByte() + k * kDigestPage;
     return off < e->readable_bytes &&
            HashGuestPage(mem_base_ + e->address + off, std::min<uint64_t>(kDigestPage, e->readable_bytes - off)) ==
                e->page_hashes[k];
@@ -3576,12 +3607,13 @@ bool TextureCache::ComputeGuestDigestLocked(Entry* e, uint64_t* out) {
     if (!mem_base_ || e->address >= mem_size_ || !e->layout.total_size) return false;
     const uint64_t max_avail = std::min<uint64_t>(mem_size_ - e->address, e->layout.total_size);
     if (!e->readable_known) {
-        e->readable_bytes = ReadablePrefixBytes(mem_base_ + e->address, max_avail);
+        e->readable_bytes = ReadableBytesOf(e, max_avail);
         e->readable_known = (e->readable_bytes == max_avail);
     }
-    const uint64_t n = e->readable_bytes;
-    if (!n) return false;
-    const uint8_t* p = mem_base_ + e->address;
+    const uint64_t lo = e->FirstByte();
+    if (e->readable_bytes <= lo) return false;
+    const uint64_t n = e->readable_bytes - lo;
+    const uint8_t* p = mem_base_ + e->address + lo;
     auto mix64 = [](uint64_t h, uint64_t v) -> uint64_t {
         v ^= v >> 33;
         v *= 0xff51afd7ed558ccdULL;
@@ -3653,11 +3685,11 @@ bool TextureCache::UploadLockedImpl(Entry* e) {
     if (bpe == 0) return false;
     const uint64_t max_avail = std::min<uint64_t>(mem_size_ - e->address, e->layout.total_size);
     if (!e->readable_known) {
-        e->readable_bytes = ReadablePrefixBytes(mem_base_ + e->address, max_avail);
+        e->readable_bytes = ReadableBytesOf(e, max_avail);
         e->readable_known = (e->readable_bytes == max_avail);
     }
     const uint64_t avail = e->readable_bytes;
-    if (e->tex.storageMode == MTLStorageModePrivate && e->generation <= 1) {
+    if (e->tex.storageMode == MTLStorageModePrivate && e->generation <= 1 && !e->first_level) {
         // Newly created Metal private textures are zero-initialized; if the guest range is all
         // zeros, skip CPU detiling and staging blit completely.
         const uint8_t* raw = mem_base_ + e->address;
@@ -3682,14 +3714,24 @@ bool TextureCache::UploadLockedImpl(Entry* e) {
     const size_t upload_size = e->layout.total_size;
     const uint8_t* upload = mem_base_ + e->address;
     std::vector<uint8_t> lin;
+    std::unique_ptr<uint8_t[]> part; // as lin, but the bytes of the levels left out are not written
+    const uint32_t first = e->first_level;
     // Fully readable linear surfaces already have Metal's row/slice layout; replaceRegion copies synchronously.
     const bool linear = e->surf.tile_mode == TileMode::DisplayLinearAligned ||
                         e->surf.tile_mode == TileMode::DisplayLinearGeneral;
     if (!linear || avail < upload_size) {
-        lin.resize(upload_size);
-        if (!DetileSurface(e->surf, e->layout, upload, (size_t)avail, lin.data(),
-                          lin.size(), 0, e->levels, true)) return false;
-        upload = lin.data();
+        uint8_t* to;
+        if (first) {
+            part.reset(new uint8_t[upload_size]);
+            to = part.get();
+            memset(to + e->FirstByte(), 0, (size_t)e->UploadBytes());
+        } else {
+            lin.resize(upload_size);
+            to = lin.data();
+        }
+        if (!DetileSurface(e->surf, e->layout, upload, (size_t)avail, to, upload_size, first, e->levels - first, true))
+            return false;
+        upload = to;
     }
     const bool is3d = e->tex_type == MTLTextureType3D;
     bool complete = true;
@@ -3704,7 +3746,7 @@ bool TextureCache::UploadLockedImpl(Entry* e) {
         priv_bl = [priv_cb blitCommandEncoder];
         if (!priv_bl) return false;
     }
-    for (uint32_t m = 0; m < e->levels; ++m) {
+    for (uint32_t m = first; m < e->levels; ++m) {
         const MipLayout& ml = e->layout.mips[m];
         const uint32_t w = std::max(1u, e->width >> m), h = std::max(1u, e->height >> m);
         const uint32_t row = ml.pitch * bpe;               // elements -> bytes (blocks for BCn)
@@ -3744,7 +3786,7 @@ bool TextureCache::UploadLockedImpl(Entry* e) {
                              sourceSize:MTLSizeMake(w, h, d)
                               toTexture:e->tex
                        destinationSlice:0
-                       destinationLevel:m
+                       destinationLevel:m - first
                       destinationOrigin:MTLOriginMake(0, 0, 0)];
             } else {
                 uint32_t layers = std::min(e->layers, ml.slices);
@@ -3761,14 +3803,14 @@ bool TextureCache::UploadLockedImpl(Entry* e) {
                                  sourceSize:MTLSizeMake(w, copy_h, 1)
                                   toTexture:e->tex
                            destinationSlice:s
-                           destinationLevel:m
+                           destinationLevel:m - first
                           destinationOrigin:MTLOriginMake(0, 0, 0)];
                 }
             }
         } else if (is3d) {
             const uint32_t d = std::max(1u, e->depth >> m);
             [e->tex replaceRegion:MTLRegionMake3D(0, 0, 0, w, h, d)
-                      mipmapLevel:m
+                      mipmapLevel:m - first
                             slice:0
                         withBytes:upload + ml.offset
                       bytesPerRow:row
@@ -3780,7 +3822,7 @@ bool TextureCache::UploadLockedImpl(Entry* e) {
             layers = std::min<uint32_t>(layers, (uint32_t)tex_slices);
             for (uint32_t s = 0; s < layers; ++s) {
                 [e->tex replaceRegion:MTLRegionMake2D(0, 0, w, copy_h)
-                          mipmapLevel:m
+                          mipmapLevel:m - first
                                 slice:s
                             withBytes:upload + ml.offset + (size_t)s * img
                           bytesPerRow:row
@@ -3793,7 +3835,7 @@ bool TextureCache::UploadLockedImpl(Entry* e) {
         [priv_cb commit];
     }
     stats.uploads++;
-    stats.upload_bytes += e->layout.total_size;
+    stats.upload_bytes += e->UploadBytes();
     e->dirty = false;
     if (e->kind == Entry::Sampled && complete) {
         e->cpu_digest_valid = ComputeGuestDigestLocked(e, &e->cpu_digest);
@@ -4421,6 +4463,7 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
         up->height = e->height;
         up->depth = e->depth;
         up->levels = e->levels;
+        up->first_level = e->first_level;
         up->layers = e->layers;
         up->tex_type = e->tex_type;
         up->bytes_per_block = pf.bytes_per_block;
@@ -4439,7 +4482,7 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
         if (e->kind != Entry::Sampled) continue;
         if (e->mtl_format == img.pixel.mtl_format && e->tex_type == img.mtl_texture_type &&
             e->width == width && e->height == height && e->depth == depth && e->levels == levels &&
-            e->layers == layers && e->swizzle == img.view_swizzle && e->surf.pitch == sd.pitch &&
+            e->first_level == img.first_level && e->layers == layers && e->swizzle == img.view_swizzle && e->surf.pitch == sd.pitch &&
             e->surf.tile_mode == sd.tile_mode && e->surf.is_pow2 == sd.is_pow2 &&
             e->surf.bpp == sd.bpp && e->surf.num_samples == sd.num_samples &&
             e->surf.width == sd.width && e->surf.height == sd.height && e->surf.depth == sd.depth &&
@@ -4462,7 +4505,7 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
                         e->dirty = false;
                         e->cpu_check_epoch = sub_epoch;
                         cpu_uploads_skipped_.fetch_add(1, std::memory_order_relaxed);
-                    } else if (e->samples <= 1 && e->layout.total_size >= refresh_min_bytes) {
+                    } else if (e->samples <= 1 && e->UploadBytes() >= refresh_min_bytes) {
                         gpu_upload(e);
                         e->cpu_digest = dig;
                         e->cpu_digest_valid = dig_ok;
@@ -4511,6 +4554,7 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
     e->height = height;
     e->depth = depth;
     e->levels = levels;
+    e->first_level = img.first_level;
     e->layers = layers;
     e->samples = img.num_samples;
     e->swizzle = img.view_swizzle;
@@ -4523,10 +4567,10 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
     MTLTextureDescriptor* td = [MTLTextureDescriptor new];
     td.textureType = (MTLTextureType)img.mtl_texture_type;
     td.pixelFormat = (MTLPixelFormat)img.pixel.mtl_format;
-    td.width = width;
-    td.height = height;
+    td.width = std::max(1u, width >> e->first_level);
+    td.height = std::max(1u, height >> e->first_level);
     td.depth = depth;
-    td.mipmapLevelCount = msaa ? 1 : levels;
+    td.mipmapLevelCount = msaa ? 1 : levels - e->first_level;
     td.sampleCount = msaa ? img.num_samples : 1;
     if (img.mtl_texture_type == MTLTextureTypeCube) td.arrayLength = 1;
     else if (img.mtl_texture_type == MTLTextureTypeCubeArray) td.arrayLength = std::max(1u, layers / 6);
@@ -4540,7 +4584,7 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
         return nil;
     }
     if (!msaa) {
-        if (gpu_epochs && (!refresh_min_bytes || e->layout.total_size >= refresh_min_bytes)) {
+        if (gpu_epochs && (!refresh_min_bytes || e->UploadBytes() >= refresh_min_bytes)) {
             gpu_upload(e);
             if (refresh_min_bytes) {
                 e->cpu_digest_valid = ComputeGuestDigestLocked(e, &e->cpu_digest);
@@ -5478,6 +5522,7 @@ bool TextureCache::TakeGuestNewer(uint64_t address, id<MTLTexture> tex, GpuUploa
         up->height = e->height;
         up->depth = e->depth;
         up->levels = e->levels;
+        up->first_level = e->first_level;
         up->layers = e->layers;
         up->tex_type = e->tex_type;
         up->bytes_per_block = pf.bytes_per_block;

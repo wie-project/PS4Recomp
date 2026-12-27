@@ -3,10 +3,22 @@
 // testable (tests/host/gnm_compute_wait_test.cc).
 #pragma once
 #include <stdint.h>
+#include <stdlib.h>
 #include <deque>
 #include <utility>
 
 namespace ps4gnm_wq {
+
+// How long (ms) a queue stays at a WAIT_REG_MEM that nothing meets before it goes on without it.
+// The console waits for ever: here a wait is given up so that one nothing will ever meet cannot
+// stop the game. A frame longer than the limit loses the order its queues wait for.
+// PS4_GNM_WAIT_LIMIT_MS=<ms> sets it (1 to 10000; default 50).
+inline uint64_t WaitLimitMs(const char* env) {
+    if (!env) return 50;
+    char* end = nullptr;
+    const long long v = strtoll(env, &end, 10);
+    return end != env && *end == 0 && v >= 1 && v <= 10000 ? (uint64_t)v : 50;
+}
 
 template <class Submit>
 struct WaitQueue {

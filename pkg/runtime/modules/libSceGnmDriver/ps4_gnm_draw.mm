@@ -86,6 +86,7 @@
 #include "ps4_gnm_clear_color.h"
 #include "ps4_gnm_resources.h"
 #include "ps4_gnm_shader_cache.h"
+#include "ps4_gnm_expansions.h"
 #include "ps4_gnm_pipeline_archive.h"
 #include "ps4_gnm_pipeline_state.h"
 #include "ps4_gnm_prepare.h"
@@ -575,6 +576,14 @@ struct Shader {
     ps4gnm_guest::Id guest;        // what the game calls it (ps4_gnm_guest_key.h); none: not recorded
     bool live_lib = false;         // its library had to be compiled in this session
     std::string variant_msl;       // RectList variants (no sh) loaded from the store: their MSL
+    // RectList variants whose MSL was not made (ps4_gnm_expansions.h): what it is made from (VariantMsl)
+    struct VariantOf {
+        const Shader* vs = nullptr;
+        uint64_t locations = 0;
+        uint32_t barycentrics = 0;
+        bool triangles = false, expand = false;
+    } variant_of;
+    ps4gnm_lib_store::Key text_key; // VS: its own MSL's key (lib_key may be that of a text that compiles to the same)
     // Translated on the worker thread from the draw's guest memory read later than the draw, so
     // its specialization may describe another draw: never the base of the permutation lookup.
     bool from_worker = false;
@@ -1296,6 +1305,24 @@ void ReportLive(const char* what, uint64_t hash, const std::string& why) {
         fprintf(stderr, "[gnm-live-key] %s %016llx: %s\n", what, (unsigned long long)hash, why.c_str());
 }
 
+// The capture and expansion shaders of earlier sessions (ps4_gnm_expansions.h). PS4_GNM_EXPANSIONS: unset or 0:
+// made from their vertex shader in every session; 1: not where their libraries are in the store; record: made, and
+// noted for later sessions; check: as 1, and each one taken is made in the background too and compared.
+enum class Expansions : uint8_t { Off, Use, Record, Check };
+Expansions ExpansionsMode() {
+    static const Expansions mode = [] {
+        const char* e = getenv("PS4_GNM_EXPANSIONS");
+        if (!e || !*e || !strcmp(e, "0")) return Expansions::Off;
+        if (!strcmp(e, "record")) return Expansions::Record;
+        return strcmp(e, "check") ? Expansions::Use : Expansions::Check;
+    }();
+    return mode;
+}
+ps4gnm_expansions::Table& g_expansions = *new ps4gnm_expansions::Table; // opened by Init
+struct ExpansionStats {
+    std::atomic<uint64_t> taken{0}, made{0}, made_us{0}, checked{0}, different{0};
+} g_expansion_stats;
+
 // How long a frame's draws may wait for pipelines that build in the background, before they are left
 // out of the picture. PS4_GNM_PSO_WAIT_MS (default 6; 0: not at all). Encoder thread but for `frame`.
 struct PsoWait {
@@ -1391,6 +1418,10 @@ void PrintCompileStats() {
             (unsigned long long)(libs + render + compute), (unsigned long long)libs, (unsigned long long)render,
             (unsigned long long)compute, (unsigned long long)SkippedFor(SkipReason::PendingCompile));
     fprintf(stderr, "%s\n", GateLine(nullptr).c_str());
+    const ExpansionStats& x = g_expansion_stats;
+    fprintf(stderr, "[gnm-draw] triangle expansions: %llu pairs known from earlier sessions, %llu made (%.1f ms); checked %llu, different %llu\n",
+            (unsigned long long)x.taken.load(), (unsigned long long)x.made.load(), x.made_us.load() / 1000.0,
+            (unsigned long long)x.checked.load(), (unsigned long long)x.different.load());
 }
 
 bool g_trace_reads = false;
@@ -4166,10 +4197,24 @@ bool UsesStoredFn(const Shader* s) {
     return s && s->from_store && !S.fallback_fns.count(s->msl_hash);
 }
 
+// The MSL of a capture or expansion shader, as it is compiled.
+std::string VariantMsl(const Shader* s) {
+    const Shader::VariantOf& of = s->variant_of;
+    if (!s->variant_msl.empty() || !of.vs) return s->variant_msl;
+    gcn_rectlist_msl m{};
+    char err[256] = {0};
+    const gcn_status st = of.triangles ? gcn_shader_vertex_params_msl(of.vs->sh, &S.msl, of.locations, of.barycentrics, &m, err, sizeof(err))
+                                       : gcn_shader_rectlist_msl(of.vs->sh, &S.msl, &m, err, sizeof(err));
+    if (st != GCN_OK) return {};
+    std::string msl = ps4gnm_rect::PrepareMsl(of.expand ? m.expand_msl : m.capture_msl, of.expand);
+    gcn_rectlist_msl_free(&m);
+    return msl;
+}
+
 // Compiles a shader's MSL for its pipelines (encoder thread); false if it does not compile.
 bool CompileFallbackFn(const Shader* s) {
     ps4gnm_compile::Scope compiling;
-    const std::string msl = s->sh ? FinalMsl(s->sh, s->hw) : s->variant_msl;
+    const std::string msl = s->sh ? FinalMsl(s->sh, s->hw) : VariantMsl(s);
     NSError* e = nil;
     const double t0 = CFAbsoluteTimeGetCurrent();
     id<MTLLibrary> lib = [S.dev newLibraryWithSource:@(msl.c_str()) options:CompileOptions() error:&e];
@@ -4272,7 +4317,9 @@ Shader* FinishShader(gcn_shader* sh, gcn_hw_stage hw, uint64_t code_addr, uint64
     DumpMsl(s, msl);
     s->lib_stage = StoreStage(hw);
     // (the key of a stored text that differs in nothing that is compiled, if there is one)
-    s->lib_key = ps4gnm_lib_store::Resolve(msl, msl_str.size(), s->lib_stage);
+    bool aliased = false;
+    s->lib_key = ps4gnm_lib_store::Resolve(msl, msl_str.size(), s->lib_stage, &aliased);
+    if (hw == GCN_HW_VS) s->text_key = aliased ? ps4gnm_lib_store::MakeKey(msl, msl_str.size()) : s->lib_key;
     const uint64_t mh = s->lib_key.h1;
     s->msl_hash = mh;
     s->fail_key = fail_key;
@@ -4856,22 +4903,15 @@ static id<MTLFunction> StoredVariantFn(const Shader* s) {
     return fn;
 }
 
-// One of the two RectList vertex shaders of the VS at code_addr (capture, or expansion if
-// `expand`), its Metal library from the library store or compiling in the background
-// (ps4gnm_rect::CompileLibrary). The
-// completion runs after RectListShaders has returned: it only reaches the heap objects r and the
-// returned Shader, never this function's or its caller's stack.
-// locations, barycentrics: VertexParamShaders'.
-static Shader* StartRectListShader(Shader::RectList* r, const Shader* vs, const char* src, bool expand,
-                                   uint64_t locations = 0, uint32_t barycentrics = 0) {
-    const uint64_t code_addr = vs->code_addr;
-    const std::string msl = ps4gnm_rect::PrepareMsl(src, expand);
+// A RectList vertex shader of `vs` without its function yet (StartRectListShader, StoredVariant).
+static Shader* NewVariant(const Shader::RectList* r, const Shader* vs, const ps4gnm_lib_store::Key& lib_key, bool expand,
+                          uint64_t locations, uint32_t barycentrics) {
     Shader* s = new Shader();
     s->hw = GCN_HW_VS;
-    s->code_addr = code_addr;
+    s->code_addr = vs->code_addr;
     s->uid = S.next_uid++;
     s->lib_stage = ps4gnm_lib_store::kVertex; // their pipelines put them into the store
-    s->lib_key = ps4gnm_lib_store::Resolve(msl.data(), msl.size(), s->lib_stage);
+    s->lib_key = lib_key;
     s->msl_hash = s->lib_key.h1;
     if (vs->guest && g_guest.Enabled()) {
         ps4gnm_guest::Variant v;
@@ -4885,6 +4925,21 @@ static Shader* StartRectListShader(Shader::RectList* r, const Shader* vs, const 
         g_guest.SetText(v.id, {s->lib_key.h1, s->lib_key.h2, s->lib_key.len, s->lib_stage});
         g_guest.Used('s', v.id);
     }
+    return s;
+}
+
+// One of the two RectList vertex shaders of the VS at code_addr (capture, or expansion if
+// `expand`), its Metal library from the library store or compiling in the background
+// (ps4gnm_rect::CompileLibrary). The
+// completion runs after RectListShaders has returned: it only reaches the heap objects r and the
+// returned Shader, never this function's or its caller's stack.
+// locations, barycentrics: VertexParamShaders'.
+static Shader* StartRectListShader(Shader::RectList* r, const Shader* vs, const char* src, bool expand,
+                                   uint64_t locations = 0, uint32_t barycentrics = 0) {
+    const uint64_t code_addr = vs->code_addr;
+    const std::string msl = ps4gnm_rect::PrepareMsl(src, expand);
+    const ps4gnm_lib_store::Key lib_key = ps4gnm_lib_store::Resolve(msl.data(), msl.size(), ps4gnm_lib_store::kVertex);
+    Shader* s = NewVariant(r, vs, lib_key, expand, locations, barycentrics);
     DumpMsl(s, msl.c_str());
     s->fn = StoredVariantFn(s);
     if (s->fn) {
@@ -4902,6 +4957,105 @@ static Shader* StartRectListShader(Shader::RectList* r, const Shader* vs, const 
     else
         ps4gnm_rect::CompileLibraryNow(S.dev, msl, &s->fn, &s->pending, r, code_addr, expand);
     return s;
+}
+
+// The capture or expansion shader of `vs` whose text's key is known, without the text; nullptr if its library is
+// not in the store.
+static Shader* StoredVariant(Shader::RectList* r, const Shader* vs, const ps4gnm_expansions::Text& text, bool expand,
+                             uint64_t locations, uint32_t barycentrics) {
+    static const bool dumps = getenv("PS4_GNM_MSL_DUMP") != nullptr; // wants the text
+    const ps4gnm_lib_store::Key key{text.h1, text.h2, (uint32_t)text.len};
+    if (dumps || (!S.store_fns.count(key.h1) && !ps4gnm_lib_store::Has(key))) return nullptr;
+    Shader* s = NewVariant(r, vs, key, expand, locations, barycentrics);
+    s->fn = StoredVariantFn(s);
+    if (!s->fn) {
+        delete s;
+        return nullptr;
+    }
+    s->from_store = true;
+    s->variant_of = {vs, locations, barycentrics, r->triangles, expand};
+    return s;
+}
+
+// PS4_GNM_EXPANSIONS=check: makes a pair that was taken as known, in the background, and compares.
+// (by value: a block would keep a reference, not what it refers to)
+static void CheckExpansion(const Shader* vs, const ps4gnm_expansions::Key k, const ps4gnm_expansions::Pair known) {
+    static dispatch_queue_t q = dispatch_queue_create(
+        "ps4.gnm.expansions", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+    dispatch_async(q, ^{
+        gcn_rectlist_msl m{};
+        char err[256] = {0};
+        const gcn_status st = k.triangles ? gcn_shader_vertex_params_msl(vs->sh, &S.msl, k.locations, k.barycentrics, &m, err, sizeof(err))
+                                          : gcn_shader_rectlist_msl(vs->sh, &S.msl, &m, err, sizeof(err));
+        ps4gnm_expansions::Pair p;
+        if (st == GCN_OK) {
+            const auto text = [](const char* src, bool expand) {
+                const std::string msl = ps4gnm_rect::PrepareMsl(src, expand);
+                const ps4gnm_lib_store::Key t = ps4gnm_lib_store::Resolve(msl.data(), msl.size(), ps4gnm_lib_store::kVertex);
+                return ps4gnm_expansions::Text{t.h1, t.h2, t.len};
+            };
+            p = {text(m.capture_msl, false), text(m.expand_msl, true), m.vertex_stride, m.capture_buffer, m.params_buffer};
+            gcn_rectlist_msl_free(&m);
+        }
+        g_expansion_stats.checked++;
+        if (st == GCN_OK && p == known) return;
+        // (a text alone may differ: of two that compile to the same code, the store has had either)
+        if (g_expansion_stats.different++ < 16)
+            fprintf(stderr, "[gnm-draw] VS 0x%llx: the expansion (triangles %u) known from an earlier session is not the one made now: capture "
+                            "%016llx %016llx, expansion %016llx %016llx, stride %u %u, slots %u %u, %u %u %s\n",
+                    (unsigned long long)vs->code_addr, k.triangles, (unsigned long long)known.capture.h1, (unsigned long long)p.capture.h1,
+                    (unsigned long long)known.expand.h1, (unsigned long long)p.expand.h1, known.vertex_stride, p.vertex_stride,
+                    known.capture_slot, p.capture_slot, known.params_slot, p.params_slot, st == GCN_OK ? "" : err);
+    });
+}
+
+// Makes or looks up the pair of `vs` (CP thread); nullptr, and why in err: the shader cannot be expanded.
+static Shader::RectList* MakeRectList(const Shader* vs, bool triangles, uint64_t locations, uint32_t barycentrics, char* err,
+                                      size_t err_size) {
+    namespace x = ps4gnm_expansions;
+    const Expansions mode = ExpansionsMode();
+    const x::Key key{{vs->text_key.h1, vs->text_key.h2, vs->text_key.len}, locations, barycentrics, triangles};
+    auto* r = new Shader::RectList();
+    r->triangles = triangles;
+    if (x::Pair p; (mode == Expansions::Use || mode == Expansions::Check) && vs->text_key.len && g_expansions.Find(key, &p)) {
+        Shader* capture = StoredVariant(r, vs, p.capture, false, locations, barycentrics);
+        Shader* expand = capture ? StoredVariant(r, vs, p.expand, true, locations, barycentrics) : nullptr;
+        if (expand) {
+            r->vertex_stride = p.vertex_stride;
+            r->capture_slot = p.capture_slot;
+            r->params_slot = p.params_slot;
+            r->capture = capture;
+            r->expand = expand;
+            r->compiling.store(0, std::memory_order_release);
+            g_expansion_stats.taken++;
+            if (mode == Expansions::Check) CheckExpansion(vs, key, p);
+            return r;
+        }
+        delete capture; // one of the libraries is gone: from the text, then
+    }
+    const uint64_t t0 = ps4_hitch_now_ns();
+    gcn_rectlist_msl m{};
+    const gcn_status st = triangles ? gcn_shader_vertex_params_msl(vs->sh, &S.msl, locations, barycentrics, &m, err, err_size)
+                                    : gcn_shader_rectlist_msl(vs->sh, &S.msl, &m, err, err_size);
+    if (st != GCN_OK) {
+        delete r;
+        return nullptr;
+    }
+    r->vertex_stride = m.vertex_stride;
+    r->capture_slot = m.capture_buffer;
+    r->params_slot = m.params_buffer;
+    r->capture = StartRectListShader(r, vs, m.capture_msl, false, locations, barycentrics);
+    r->expand = StartRectListShader(r, vs, m.expand_msl, true, locations, barycentrics);
+    gcn_rectlist_msl_free(&m);
+    g_expansion_stats.made++;
+    const uint64_t ns = ps4_hitch_now_ns() - t0;
+    g_expansion_stats.made_us += ns / 1000;
+    ps4_hitch_add_ns(PS4_HITCH_EXPAND, ns);
+    if (mode != Expansions::Off && vs->text_key.len) {
+        const auto text = [](const Shader* s) { return x::Text{s->lib_key.h1, s->lib_key.h2, s->lib_key.len}; };
+        g_expansions.Put(key, {text(r->capture), text(r->expand), r->vertex_stride, r->capture_slot, r->params_slot});
+    }
+    return r;
 }
 
 // GetShader for a draw. A draw without depth is mostly one the game makes once and keeps the result
@@ -4931,21 +5085,13 @@ Shader::RectList* RectListShaders(Shader* vs, bool* pending) {
     if (vs->rect_failed) return nullptr;
     if (!vs->rect) {
         // (VertexParamShaders makes the triangle pairs the same way)
-        gcn_rectlist_msl m{};
         char err[512] = {0};
-        if (gcn_shader_rectlist_msl(vs->sh, &S.msl, &m, err, sizeof(err)) != GCN_OK) {
+        vs->rect = MakeRectList(vs, false, 0, 0, err, sizeof(err));
+        if (!vs->rect) {
             RLog("rect-fail", "VS 0x%llx: no RectList variant: %s", (unsigned long long)vs->code_addr, err);
             vs->rect_failed = true;
             return nullptr;
         }
-        auto* r = new Shader::RectList();
-        r->vertex_stride = m.vertex_stride;
-        r->capture_slot = m.capture_buffer;
-        r->params_slot = m.params_buffer;
-        r->capture = StartRectListShader(r, vs, m.capture_msl, false);
-        r->expand = StartRectListShader(r, vs, m.expand_msl, true);
-        gcn_rectlist_msl_free(&m);
-        vs->rect = r;
     }
     Shader::RectList* r = vs->rect;
     if (r->compiling.load(std::memory_order_acquire) > 0) {
@@ -4971,22 +5117,13 @@ Shader::RectList* VertexParamShaders(Shader* vs, const Shader* ps, bool* pending
     const uint64_t key = Fnv(&bary, sizeof(bary), pv);
     auto [it, made] = vs->tris.try_emplace(key, nullptr);
     if (made) {
-        gcn_rectlist_msl m{};
         char err[512] = {0};
-        if (gcn_shader_vertex_params_msl(vs->sh, &S.msl, pv, bary, &m, err, sizeof(err)) != GCN_OK) {
+        it->second = MakeRectList(vs, true, pv, bary, err, sizeof(err));
+        if (!it->second) {
             RLog("pv-fail", "VS 0x%llx: no triangle expansion for PS 0x%llx: %s", (unsigned long long)vs->code_addr,
                  (unsigned long long)ps->code_addr, err);
             return nullptr;
         }
-        auto* r = new Shader::RectList();
-        r->triangles = true;
-        r->vertex_stride = m.vertex_stride;
-        r->capture_slot = m.capture_buffer;
-        r->params_slot = m.params_buffer;
-        r->capture = StartRectListShader(r, vs, m.capture_msl, false, pv, bary);
-        r->expand = StartRectListShader(r, vs, m.expand_msl, true, pv, bary);
-        gcn_rectlist_msl_free(&m);
-        it->second = r;
     }
     Shader::RectList* r = it->second;
     if (!r) return nullptr;
@@ -7231,12 +7368,13 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
         for (uint32_t k = 0; k < nb; ++k) {
             id<MTLTexture> v = nil;
             if (tex) {
-                uint32_t level = img.base_level, nlevels = img.NumViewLevels();
+                const uint32_t base = img.base_level - img.first_level; // in the Metal texture
+                uint32_t level = base, nlevels = img.NumViewLevels();
                 if (ib.mip_fallback_mode == 1) {
-                    level = img.base_level + k;
+                    level = base + k;
                     nlevels = 1;
                 } else if (ib.mip_fallback_mode == 2) {
-                    level = img.base_level + ib.constant_mip_index;
+                    level = base + ib.constant_mip_index;
                     nlevels = 1;
                 } else if (ib.is_storage) {
                     nlevels = 1;
@@ -8171,7 +8309,7 @@ bool EncodeGpuUploadAt(uint64_t address, const SurfaceDesc& sd, const TextureCac
     const NSUInteger tex_slices = (tex.textureType == MTLTextureTypeCube || tex.textureType == MTLTextureTypeCubeArray)
                                       ? tex.arrayLength * 6 : tex.arrayLength;
     const uint64_t src_size = tiled ? up.layout.total_size : avail; // bytes readable from the copy source
-    for (uint32_t m = 0; m < up.levels; ++m) {
+    for (uint32_t m = up.first_level; m < up.levels; ++m) {
         bool bad = m >= up.layout.num_mips;
         uint64_t row = 0, rows = 0, rowbytes = 0, need = 0;
         if (!bad) {
@@ -8202,10 +8340,10 @@ bool EncodeGpuUploadAt(uint64_t address, const SurfaceDesc& sd, const TextureCac
     uint64_t src_base = goff;
     if (tiled) {
         const SurfaceDesc& u = up.surf;
-        const uint32_t kf[14] = {(uint32_t)u.tile_mode, u.bpp, u.num_samples, u.width, u.height, u.depth, u.pitch,
+        const uint32_t kf[15] = {(uint32_t)u.tile_mode, u.bpp, u.num_samples, u.width, u.height, u.depth, u.pitch,
                                  u.levels, u.layers, (uint32_t)u.is_block | ((uint32_t)u.is_pow2 << 1) |
                                  ((uint32_t)u.alt_tile << 2), u.bank_swizzle, up.levels, (uint32_t)avail,
-                                 (uint32_t)(avail >> 32)};
+                                 (uint32_t)(avail >> 32), up.first_level};
         uint64_t key = Fnv(kf, sizeof(kf));
         id<MTLBuffer> map = nil;
         auto mit = S.detile_maps.find(key);
@@ -8213,7 +8351,8 @@ bool EncodeGpuUploadAt(uint64_t address, const SurfaceDesc& sd, const TextureCac
             map = mit->second;
         } else {
             std::vector<uint32_t> m;
-            if (!BuildDetileMap(up.surf, up.layout, avail, 0, up.levels, &m) || m.empty()) return false;
+            if (!BuildDetileMap(up.surf, up.layout, avail, up.first_level, up.levels - up.first_level, &m) || m.empty())
+                return false;
             if (S.detile_maps.size() >= 64) {
                 for (auto& [k, b] : S.detile_maps) S.be->Evict(b, OpenSeqMax());
                 S.detile_maps.clear();
@@ -8261,7 +8400,7 @@ bool EncodeGpuUploadAt(uint64_t address, const SurfaceDesc& sd, const TextureCac
         EnsureCmd();
     }
     S.be->BeginCopies();
-    for (uint32_t m = 0; m < up.levels; ++m) { // bounds validated above
+    for (uint32_t m = up.first_level; m < up.levels; ++m) { // bounds validated above
         const MipLayout& ml = up.layout.mips[m];
         const uint32_t w = std::max(1u, up.width >> m), h = is1d ? 1u : std::max(1u, up.height >> m);
         const uint64_t row = (uint64_t)ml.pitch * bpe, image = row * ml.height;
@@ -8271,8 +8410,8 @@ bool EncodeGpuUploadAt(uint64_t address, const SurfaceDesc& sd, const TextureCac
         const uint32_t slices = is3d ? 1u : std::min<uint32_t>(std::min(up.layers, ml.slices), (uint32_t)tex_slices);
         for (uint32_t sl = 0; sl < slices; ++sl) {
             const uint64_t off = src_base + ml.offset + (uint64_t)sl * image;
-            S.be->CopyBufferToTexture(src, off, row, is3d ? image : 0, MTLSizeMake(w, h, d), tex, sl, m,
-                                      MTLOriginMake(0, 0, 0));
+            S.be->CopyBufferToTexture(src, off, row, is3d ? image : 0, MTLSizeMake(w, h, d), tex, sl,
+                                      m - up.first_level, MTLOriginMake(0, 0, 0));
         }
     }
     S.be->EndEncoder();
@@ -8307,6 +8446,7 @@ const bool g_verify_gpu_upload = getenv("PS4_GNM_VERIFY_GPU_UPLOAD") != nullptr;
 // the memory between encoding and execution also shows as a difference, so a single report at
 // an address needs a second look.
 void VerifyGpuUpload(const ImageDesc& img, const TextureCache::GpuUpload& up) {
+    if (up.first_level) return; // it compares the levels of a whole surface
     id<MTLTexture> tex = up.tex;
     MTLTextureDescriptor* td = [MTLTextureDescriptor new];
     td.textureType = tex.textureType;
@@ -9426,7 +9566,14 @@ id<MTLRenderPipelineState> GetGfxPipeline(const Shader* vs, const Shader* ps, co
     const uint64_t ps_mh = ps ? ps->msl_hash : 0;
     memcpy(&stable_key[8], &ps_mh, 8);
     const uint64_t stable = Fnv(stable_key.data(), stable_key.size());
-    const bool known = S.known_psos.count(stable) != 0 && !ps4gnm_pso_archive::InClosedFile(stable);
+    const bool known = S.known_psos.count(stable) != 0, archived = ps4gnm_pso_archive::Contains(stable),
+               closed = ps4gnm_pso_archive::InClosedFile(stable);
+    static const bool trust_list = [] {
+        const char* e = getenv("PS4_GNM_PSO_TRUST_LIST");
+        return e && e[0] == '1';
+    }();
+    const bool build_now = ps4gnm_pso_archive::BuiltInFrame(S.async_compile && depth_fmt, // without depth: GetDrawShader
+                                                            ps4gnm_pso_archive::Enabled(), archived, known, closed, trust_list);
 
     MTLRenderPipelineDescriptor* d = [MTLRenderPipelineDescriptor new];
     d.vertexFunction = PipelineFn(vs);
@@ -9472,11 +9619,11 @@ id<MTLRenderPipelineState> GetGfxPipeline(const Shader* vs, const Shader* ps, co
     const ps4gnm_guest::Pipeline guest = GuestPipeline('r', vs, ps, stable_key.data() + 16, stable_key.size() - 16);
     NoteGuestPipeline(guest);
     const ps4gnm_guest::Id guest_id = guest.id;
-    if (!ps4gnm_pso_archive::Contains(stable)) {
+    if (!archived && !closed) {
         g_compile.live_render++;
         ReportLive("render pipeline", stable, NearestPipeline(stable_key));
     }
-    if (S.async_compile && !known && depth_fmt) { // without depth: GetDrawShader
+    if (!build_now) {
         // Build a new pipeline in the background; the draw is skipped until it is ready.
         if (S.psos_pending.insert(key).second) {
             const std::string k = key, sk = stable_key;
@@ -9490,7 +9637,7 @@ id<MTLRenderPipelineState> GetGfxPipeline(const Shader* vs, const Shader* ps, co
             void (^built)(id<MTLRenderPipelineState>, NSError*) = ^(id<MTLRenderPipelineState> ps_, NSError* err) {
                 ps4gnm_compile::End();
                 if (ps_) {
-                    RememberPipeline(stable);
+                    if (!known) RememberPipeline(stable);
                     RecordPipelineState(sk.data(), sk.size());
                     g_guest.SetFailed(guest_id, false);
                     ps4gnm_pso_archive::Add(stable, d);
@@ -11835,6 +11982,10 @@ bool Init(GuestContext* ctx) {
             if (ps4gnm_pso_archive::Open(S.dev, S.msl_cache_dir, budget)) ps4gnm_pso_archive::StartPeriodicSave(300);
         }
         ps4gnm_shader_cache::Start(S.profile, S.msl);
+        // (named as a file of the translation cache: it goes when the cache of this build goes)
+        if (ExpansionsMode() != Expansions::Off && !ps4gnm_shader_cache::Dir().empty())
+            fprintf(stderr, "[gnm-draw] triangle expansions: %zu pairs known from earlier sessions\n",
+                    g_expansions.Open(ps4gnm_shader_cache::Dir() + "/expansions.gsc"));
         PrepareGuestTexts();
         if (!S.msl_cache_dir.empty()) PreparePipelines();
         gcn_set_log_level(4);
@@ -19184,7 +19335,7 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
                                     "texture uploads %u (%.1f ms), gpu uploads %u, gpu waits %.1f ms, draws waiting for shaders %u, "
                                     "kernel waits %u (%.1f ms CP, %.1f ms encoder, longest %.1f ms 0x%llx); io %.1f, vm %.1f, mtlbuf %.1f, texlock %.1f, shader_fs %.1f ms; "
                                     "all CP work %.1f, all encoder work %.1f (%.1f CPU) ms; CP waiting for the encoder %.1f, "
-                                    "textures made %.1f, hashed %.1f, copied %.1f, commits %.1f ms\n",
+                                    "textures made %.1f, hashed %.1f, copied %.1f, commits %.1f, expansions %.1f ms\n",
                             dt, g_hitch.shaders, g_hitch.shader_ms, g_hitch.gcn_ms, g_hitch.mtl_ms, g_hitch.lookup_ms, g_hitch.fn_ms, g_hitch.psos, g_hitch.pso_ms, g_hitch.uploads,
                             g_hitch.upload_ms, g_hitch.gpu_uploads, g_hitch.wait_ms, g_hitch.pending_draws, g_hitch.kernel_waits,
                             g_hitch.kernel_wait_ms, g_hitch.kernel_enc_wait_ms, g_hitch.kernel_enc_max_ms,
@@ -19192,7 +19343,7 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
                             host_ms[PS4_HITCH_MTLBUF], host_ms[PS4_HITCH_TEXLOCK], host_ms[PS4_HITCH_SHADER_FS],
                             since(cp_ns, last_cp_ns), since(enc_ns, last_enc_ns), since(enc_cpu_ns, last_enc_cpu_ns),
                             host_ms[PS4_HITCH_CP_WAIT], host_ms[PS4_HITCH_TEX_NEW], host_ms[PS4_HITCH_TEX_HASH],
-                            host_ms[PS4_HITCH_TEX_COPY], host_ms[PS4_HITCH_COMMIT]);
+                            host_ms[PS4_HITCH_TEX_COPY], host_ms[PS4_HITCH_COMMIT], host_ms[PS4_HITCH_EXPAND]);
             } else {
                 for (int k = 0; k < PS4_HITCH_KINDS; ++k) ps4_hitch_take_ns(k);
             }

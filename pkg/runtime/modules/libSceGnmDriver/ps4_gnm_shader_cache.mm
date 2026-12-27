@@ -428,6 +428,10 @@ bool Enabled() {
     return C.enabled;
 }
 
+std::string Dir() {
+    return C.enabled ? C.dir : std::string();
+}
+
 std::string TitleDir() {
     static const std::string dir = [] {
         std::string r;
