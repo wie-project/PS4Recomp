@@ -126,7 +126,7 @@ static void pan_case(PS4FrameGen *g, float dx, float dy, bool check_quality) {
         gen = step(g, b, false, true, i == 0);
         if (i < 3) step(g, a, false, true, false);
     }
-    CHECK(gen != nil);
+    CHECK(gen != nil && gen.width == W && gen.height == H); // shown at the source size
     double mx, my;
     mean_motion(g, &mx, &my);
     const double s = (double)g.width / W;
@@ -136,13 +136,20 @@ static void pan_case(PS4FrameGen *g, float dx, float dy, bool check_quality) {
     // the truth at the working size through a fresh generator's resize
     PS4FrameGen *tg = [PS4FrameGen frameGenWithDevice:dev lines:720 why:NULL];
     step(tg, t, true, true, false);
-    uint8_t *G = download(gen, 4), *T = download(tg.current, 4), *A = download(g.previous, 4), *B = download(g.current, 4);
+    uint8_t *G = download(g.generated, 4), *T = download(tg.current, 4), *A = download(g.previous, 4), *B = download(g.current, 4);
     const int w = (int)g.width, h = (int)g.height;
     uint8_t *M = malloc((size_t)w * h * 4);
     for (size_t i = 0; i < (size_t)w * h * 4; i++) M[i] = (uint8_t)((A[i] + B[i] + 1) / 2);
     const double pg = psnr(G, T, w, h), pa = psnr(A, T, w, h), pb = psnr(B, T, w, h), pm = psnr(M, T, w, h);
     printf("  PSNR vs the middle frame: generated %.1f, blend %.1f, A %.1f, B %.1f dB\n", pg, pm, pa, pb);
     CHECK(pg > pm + 10.0 && pg > pa + 10.0 && pg > pb + 10.0);
+    // the shown (source-size) picture against the truth at the source size: the resize keeps the quality
+    uint8_t *GF = download(gen, 4), *TF = download(t, 4);
+    const double pf = psnr(GF, TF, W, H);
+    printf("  source size: generated %.1f dB vs the middle frame\n", pf);
+    CHECK(pf > pm + 10.0);
+    free(GF);
+    free(TF);
     free(G);
     free(T);
     free(A);
@@ -166,7 +173,8 @@ static void skip_case(void) {
         id<MTLTexture> gen = step(g, upload(1920, 1080, 12.0f * i, 0), i == 0, ev, reset);
         if (!gen || !ps4_fg_history_showable(&h)) continue;
         step(tg, upload(1920, 1080, 12.0f * i - 6.0f, 0), true, true, false);
-        uint8_t *G = download(gen, 4), *T = download(tg.current, 4);
+        CHECK(gen.width == 1920 && gen.height == 1080);
+        uint8_t *G = download(g.generated, 4), *T = download(tg.current, 4);
         const double p = psnr(G, T, 1280, 720);
         printf("skip pattern frame %d: generated vs middle %.1f dB\n", i, p);
         CHECK(p > 35.0);
@@ -211,6 +219,11 @@ int main(void) {
         PS4FrameGen *g2 = [PS4FrameGen frameGenWithDevice:dev lines:540 why:NULL];
         CHECK(step(g2, a, true, true, true) == nil);
         CHECK(step(g2, a, false, true, true) != nil);
+        PS4FrameGen *g3 = [PS4FrameGen frameGenWithDevice:dev lines:720 why:NULL]; // source = working size: no copy
+        id<MTLTexture> s720 = upload(1280, 720, 0, 0);
+        step(g3, s720, true, true, true);
+        id<MTLTexture> r3 = step(g3, s720, false, true, true);
+        CHECK(r3 != nil && r3 == g3.generated);
         CHECK(step(g2, small, false, true, false) == nil && g2.width == 720 && g2.height == 540);
         CHECK(g.mib > 1.0 && g.mib < 200.0);
         printf("memory %.1f MiB\n", g.mib);

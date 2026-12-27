@@ -26,6 +26,8 @@
 @property(readonly) double mib;                 // what the textures + interpolator took (device allocated delta)
 @property(readonly) id<MTLTexture> previous;    // working colour of the previous frame (after encode)
 @property(readonly) id<MTLTexture> current;     // working colour of the frame just encoded
+@property(readonly) id<MTLTexture> generated;   // the last generated picture at the working size (encode returns
+                                                // it at the source size)
 @property(readonly) id<MTLTexture> motion;      // the working-size motion (RG16F, prev - cur, working pixels)
 @property(readonly) bool lastWasReset;          // the last evaluation reset the history
 @property bool motionOnly;                      // test word: the motion search only (no interpolation)

@@ -242,7 +242,8 @@ static inline ps4_fg_plan ps4_fg_plan_target(int active, double interval_s, doub
     // and reaches the screen up to a refresh later (the presenter does not know the refresh phase)
     const double first = (L > 0 && L + P > now_s) ? L + P : now_s;
     const double next_shown = now_s + clock->ema + refresh_s;
-    if (p.evaluate && next_shown > first + P + PS4_FG_SLOT_SNAP * P) {
+    // a frame faster than the period never takes a generated one (the expected interval lags a speed-up)
+    if (p.evaluate && interval_s > P && next_shown > first + P + PS4_FG_SLOT_SNAP * P) {
         p.generate = 1;
         p.gen_min_s = P;
         p.real_min_s = P;

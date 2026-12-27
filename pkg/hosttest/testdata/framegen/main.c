@@ -195,6 +195,9 @@ static void target(void) {
     ck.last = 1.0, ck.ema = 0;
     p = ps4_fg_plan_target(1, 0.0167, 1.0167, V60, 30, 0, &ck); // an early real frame: shown, a period after the last
     CHECK(!p.generate && NEAR(p.real_min_s, 2 * V60) && fabs(ck.last - 1.0333) < 1e-3);
+    ck.last = 1.0, ck.ema = 0.080; // a speed-up while the expected interval still says 12.5 fps: no generated frame
+    p = ps4_fg_plan_target(1, 0.0167, 1.0167, V60, 30, 0, &ck);
+    CHECK(!p.generate && p.evaluate && NEAR(p.real_min_s, 2 * V60));
     ck.last = 1.0, ck.ema = 0;
     p = ps4_fg_plan_target(0, 0.050, 1.05, V60, 30, 2 * V60, &ck); // inactive: nothing, clock still kept
     CHECK(!p.generate && !p.evaluate && NEAR(p.real_min_s, 2 * V60) && fabs(ck.last - 1.05) < 1e-3);

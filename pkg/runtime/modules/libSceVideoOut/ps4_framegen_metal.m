@@ -22,6 +22,7 @@ typedef struct {
     id<MTLTexture> _lum[2][PS4_FG_LEVELS + 1]; // [ring][level 1..4]
     id<MTLTexture> _flow[PS4_FG_LEVELS + 1], _tmp[PS4_FG_LEVELS + 1];
     id<MTLTexture> _mv, _depth, _out;
+    id<MTLTexture> _full; // the generated picture at the source size (the presenter shows both at one size)
     id<MTLFence> _fence;
     int _cur;
     int _have;          // frames in the ring since the last reset (0..2)
@@ -88,6 +89,7 @@ static id<MTLComputePipelineState> fg_pso(id<MTLDevice> d, id<MTLLibrary> lib, N
 - (id<MTLTexture>)previous { return _ring[1 - _cur]; }
 - (id<MTLTexture>)current { return _ring[_cur]; }
 - (id<MTLTexture>)motion { return _mv; }
+- (id<MTLTexture>)generated { return _out; }
 - (bool)lastWasReset { return _lastReset; }
 
 static id<MTLTexture> fg_tex(id<MTLDevice> d, MTLPixelFormat f, unsigned w, unsigned h, MTLTextureUsage u) {
@@ -103,7 +105,7 @@ static id<MTLTexture> fg_tex(id<MTLDevice> d, MTLPixelFormat f, unsigned w, unsi
     for (int r = 0; r < 2; r++)
         for (int l = 0; l <= PS4_FG_LEVELS; l++) _lum[r][l] = nil;
     for (int l = 0; l <= PS4_FG_LEVELS; l++) _flow[l] = _tmp[l] = nil;
-    _mv = _depth = _out = nil;
+    _mv = _depth = _out = _full = nil;
     _w = _h = 0;
     _have = _evals = 0;
     _fiPrimed = false;
@@ -263,7 +265,25 @@ static void fg_dispatch(id<MTLComputeCommandEncoder> e, id<MTLComputePipelineSta
         id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
         [b waitForFence:_fence];
         [b endEncoding];
-        return _out;
+        // shown at the real frame's size: a working size below the source would otherwise resize the
+        // drawable (and the upscaler) at every generated/real alternation
+        const NSUInteger sw = src.width, sh = src.height;
+        if (sw == w && sh == h) return _out;
+        if (!_full || _full.width != sw || _full.height != sh) {
+            const uint64_t before = _dev.currentAllocatedSize;
+            _full = fg_tex(_dev, MTLPixelFormatBGRA8Unorm, (unsigned)sw, (unsigned)sh,
+                           MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+            if (!_full) return nil;
+            _mib += (double)(_dev.currentAllocatedSize - before) / 1048576.0; // counted with the rest
+        }
+        id<MTLComputeCommandEncoder> e2 = [cb computeCommandEncoder];
+        e2.label = @"framegen: to source size";
+        [e2 waitForFence:_fence];
+        [e2 setTexture:_out atIndex:0];
+        [e2 setTexture:_full atIndex:1];
+        fg_dispatch(e2, _resize, sw, sh);
+        [e2 endEncoding];
+        return _full;
     }
     return nil;
 }

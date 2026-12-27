@@ -1430,9 +1430,11 @@ static void fg_dump(id<MTLCommandBuffer> cb, id<MTLTexture> gen, double now) {
     if (now - g_fg.t_first < g_fg.dump_skip) return;
     g_fg.dump_left--;
     const long n = g_fg.dump_n++;
-    id<MTLTexture> src[3] = {g_fg.gen.previous, gen, g_fg.gen.current};
+    (void)gen; // shown at the source size; the dump keeps all three at the working size
+    id<MTLTexture> src[3] = {g_fg.gen.previous, g_fg.gen.generated, g_fg.gen.current};
     const char tag[3] = {'a', 'g', 'b'};
-    const NSUInteger w = gen.width, h = gen.height;
+    const NSUInteger w = g_fg.gen.width, h = g_fg.gen.height;
+    if (!src[0] || !src[1] || !src[2] || !w || !h) return;
     id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
     for (int i = 0; i < 3; i++) {
         id<MTLBuffer> buf = [g_device newBufferWithLength:w * h * 4 options:MTLResourceStorageModeShared];
@@ -1471,12 +1473,19 @@ static void present_slot_fg(int s, id<CAMetalDrawable> drawable, id<MTLCommandBu
                                  : ps4_fg_plan_frame(active, interval, refresh, min_duration);
     int reset = 0;
     const int eval = ps4_fg_history_frame(&g_fg.hist, plan.cut, plan.evaluate, &reset);
+    const unsigned pw = g_fg.gen.width, ph = g_fg.gen.height;
     id<MTLTexture> gen = [g_fg.gen encode:cb
                                    source:ps->tex
                                       cut:plan.cut
                               interpolate:eval
                              resetHistory:reset
                                 deltaTime:(float)(interval > 0 ? interval : 0.05)];
+    if (pw && (g_fg.gen.width != pw || g_fg.gen.height != ph)) {
+        // a new working size made a new interpolator: its warm-up is hidden as after a cut
+        g_fg.hist.evals = 0;
+        g_fg.hist.last = 0;
+        gen = nil;
+    }
     const bool show = gen && eval && plan.generate && ps4_fg_history_showable(&g_fg.hist);
     const double now = CACurrentMediaTime();
     pthread_mutex_lock(&g_fg.mu);
@@ -1504,6 +1513,7 @@ static void present_slot_fg(int s, id<CAMetalDrawable> drawable, id<MTLCommandBu
         // the real frame on the next drawable, after the generated one
         drawable = next_drawable_timed();
         cb = [g_pr.queue commandBuffer];
+        [cb encodeWaitForEvent:g_pr.ready value:ps->ready]; // the renderer has written the frame
         min_duration = plan.real_min_s;
     }
     present_encode(cb, ps->tex, ps->shot_idx, min_duration, drawable);
@@ -1912,6 +1922,9 @@ static void present_held(int i, id<CAMetalDrawable> drawable) {
     const FrameStamp stamp = h->stamp;
     const double waited = held_now() - h->since;
     pthread_mutex_unlock(&g_held.mu);
+    // frame generation does not see held frames: the next slot frame starts a new history (else it would be
+    // interpolated against the frame before this one, shown after this one)
+    if (fg_active()) g_fg.last_render_ns = 0;
     id<MTLCommandBuffer> cb = [g_pr.queue commandBuffer];
     [cb encodeWaitForEvent:g_held.ev value:ready]; // the renderer has written the frame
     const double min_duration = pace_frame(&stamp, g_held.ev, ready, drawable);
