@@ -391,6 +391,82 @@ int sceKernelAllocateDirectMemory(off_t searchStart, off_t searchEnd, size_t len
     return 0;
 }
 
+// What [addr, addr + size) of the guest VM holds, for a mapping at a given address:
+enum {
+    VM_RANGE_HOLE = -1,  // some of it lies outside every extent
+    VM_RANGE_ONE = 0,    // one free extent or one reservation covers it (recomp_vm_alloc_fixed takes it)
+    VM_RANGE_PIECES = 1, // only free extents and reservations, but several
+    VM_RANGE_MAPPED = 2, // some of it is mapped memory
+};
+
+static int dm_vm_range_state(GuestContext *ctx, uint64_t addr, size_t size) {
+    if (!ctx || size == 0 || addr + size < addr) return VM_RANGE_HOLE;
+    GuestContext *proc = ctx->process_ctx ? ctx->process_ctx : ctx;
+    const uint64_t end = addr + size;
+    int state = VM_RANGE_ONE, pieces = 0;
+    uint64_t cursor = addr;
+    pthread_mutex_lock(&proc->vm_mutex);
+    for (GuestVMExtent *e = proc->vm_extents; e && cursor < end; e = e->next) {
+        const uint64_t e_end = e->addr + e->size;
+        if (e_end <= cursor) continue;
+        if (e->addr > cursor) break; // a hole at cursor
+        if (!(e->is_free || e->is_reserved || (e->name[0] && strstr(e->name, "reserved")))) state = VM_RANGE_MAPPED;
+        pieces++;
+        cursor = e_end;
+    }
+    pthread_mutex_unlock(&proc->vm_mutex);
+    if (cursor < end) return VM_RANGE_HOLE;
+    return state == VM_RANGE_ONE && pieces > 1 ? VM_RANGE_PIECES : state;
+}
+
+// Diagnostics: the extents overlapping [addr, addr + size), one line each.
+static void dm_vm_dump_range(GuestContext *ctx, uint64_t addr, size_t size) {
+    GuestContext *proc = ctx->process_ctx ? ctx->process_ctx : ctx;
+    const uint64_t end = addr + size;
+    int n = 0;
+    pthread_mutex_lock(&proc->vm_mutex);
+    for (GuestVMExtent *e = proc->vm_extents; e && n < 16; e = e->next) {
+        if (e->addr + e->size <= addr || e->addr >= end) continue;
+        fprintf(stderr, "  [extent] 0x%llx+0x%zx %s%s prot 0x%x flags 0x%x name '%s'\n", (unsigned long long)e->addr,
+                e->size, e->is_free ? "free" : "used", e->is_reserved ? " reserved" : "", e->prot, e->flags, e->name);
+        n++;
+    }
+    pthread_mutex_unlock(&proc->vm_mutex);
+    if (!n)
+        fprintf(stderr, "  [extent] none overlaps 0x%llx+0x%zx (guest memory size 0x%llx)\n", (unsigned long long)addr,
+                size, (unsigned long long)proc->mem_size);
+}
+
+// A mapping at a given address (MAP_FIXED, 0x10, or an address hint) gets the range as
+// FreeBSD's mmap and shadPS4's MemoryManager::MapMemory give it:
+// - a range of several free extents and reservations (a reservation that earlier mappings and
+//   their unmaps split into pieces) is one range: it is made one free extent first;
+// - with MAP_FIXED and without SCE_KERNEL_MAP_NO_OVERWRITE (0x80), mapped memory in the range is
+//   replaced: it is unmapped first.
+// recomp_vm_alloc_fixed alone takes only a range that one free extent or one reservation covers.
+// PS4_MEM_FIXED_REPLACE=0 keeps that alone (the previous behaviour). Caller must not hold
+// g_direct_mutex (recomp_vm_free detaches direct-memory aliases under it).
+static void dm_prepare_fixed(GuestContext *ctx, uint64_t addr, size_t len, int flags, const char *who) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e = getenv("PS4_MEM_FIXED_REPLACE");
+        enabled = !(e && e[0] == '0');
+    }
+    if (!enabled || !ctx || !addr || !len) return;
+    const int st = dm_vm_range_state(ctx, addr, len);
+    if (st == VM_RANGE_ONE || st == VM_RANGE_HOLE) return;
+    if (st == VM_RANGE_MAPPED && (!(flags & 0x10) || (flags & 0x80))) return;
+    static _Atomic unsigned long noted = 0;
+    const unsigned long n = ++noted;
+    if (n <= 16 || n % 256 == 0) {
+        fprintf(stderr, "[ps4-mem] %s: fixed range 0x%llx+0x%zx (flags 0x%x) %s: unmapped first (#%lu)\n", who,
+                (unsigned long long)addr, len, flags,
+                st == VM_RANGE_MAPPED ? "replaces mapped memory" : "spans several free/reserved pieces", n);
+        if (n <= 4) dm_vm_dump_range(ctx, addr, len);
+    }
+    recomp_vm_free(ctx, addr, len);
+}
+
 int sceKernelMapDirectMemory(GuestContext *ctx, void **addrInOut, size_t length, int prot, int flags, off_t physAddr, size_t alignment) {
     if (!ctx || !addrInOut || length == 0) return 0x80020016; // ORBIS_KERNEL_ERROR_EINVAL
 #if defined(__APPLE__)
@@ -404,6 +480,7 @@ int sceKernelMapDirectMemory(GuestContext *ctx, void **addrInOut, size_t length,
     size_t aligned_len = (length + 16383) & ~(size_t)16383;
 
     ps4_direct_mem_init();
+    if (*addrInOut != NULL) dm_prepare_fixed(ctx, (uint64_t)*addrInOut, aligned_len, flags, "sceKernelMapDirectMemory");
 
     pthread_mutex_lock(&g_direct_mutex);
     DirectMemBlock *curr = g_direct_blocks;
@@ -446,7 +523,10 @@ int sceKernelMapDirectMemory(GuestContext *ctx, void **addrInOut, size_t length,
     }
 
     if (vaddr == (uint64_t)-1) {
-        fprintf(stderr, "[ps4-mem] ERROR: sceKernelMapDirectMemory failed to allocate VM extent! len=%zu align=%zu\n", aligned_len, alignment);
+        fprintf(stderr, "[ps4-mem] ERROR: sceKernelMapDirectMemory failed to allocate VM extent! len=%zu align=%zu "
+                        "(in %p, prot 0x%x, flags 0x%x, phys 0x%llx)\n",
+                aligned_len, alignment, *addrInOut, prot, flags, (unsigned long long)physAddr);
+        if (*addrInOut != NULL) dm_vm_dump_range(ctx, (uint64_t)*addrInOut, aligned_len);
         pthread_mutex_unlock(&g_direct_mutex);
         return 0x8002000c; // ORBIS_KERNEL_ERROR_ENOMEM
     }
@@ -588,6 +668,7 @@ int sceKernelMapNamedFlexibleMemory(GuestContext *ctx, void **addrInOut, size_t 
     uint64_t vaddr = (uint64_t)-1;
     if (*addrInOut != NULL) {
         uint64_t req_vaddr = (uint64_t)*addrInOut;
+        dm_prepare_fixed(ctx, req_vaddr, aligned_len, flags, "sceKernelMapNamedFlexibleMemory");
         vaddr = recomp_vm_alloc_fixed(ctx, req_vaddr, aligned_len, prot, flags, tag);
         if (vaddr == (uint64_t)-1 && (flags & 0x10) && !(flags & 0x80) &&
             recomp_vm_free(ctx, req_vaddr, aligned_len) == 0) {
@@ -631,6 +712,7 @@ int sceKernelReserveVirtualRange(GuestContext *ctx, void **addrInOut, size_t len
     uint64_t vaddr = (uint64_t)-1;
     if (*addrInOut != NULL) {
         uint64_t req_vaddr = (uint64_t)*addrInOut;
+        dm_prepare_fixed(ctx, req_vaddr, aligned_len, flags, "sceKernelReserveVirtualRange");
         vaddr = recomp_vm_alloc_fixed(ctx, req_vaddr, aligned_len, PROT_NONE, flags, "reserved");
         // MAP_FIXED (0x10) without MAP_NO_OVERWRITE (0x80) replaces whatever is mapped there, as
         // mmap does on the console: a game may reserve a range again over its own mappings.
@@ -645,8 +727,9 @@ int sceKernelReserveVirtualRange(GuestContext *ctx, void **addrInOut, size_t len
     }
 
     if (vaddr == (uint64_t)-1) {
-        fprintf(stderr, "[ps4-mem] ERROR: sceKernelReserveVirtualRange FAILED! in=%p len=%zu align=%zu\n",
-                addrInOut ? *addrInOut : NULL, length, alignment);
+        fprintf(stderr, "[ps4-mem] ERROR: sceKernelReserveVirtualRange FAILED! in=%p len=%zu align=%zu flags=0x%x\n",
+                addrInOut ? *addrInOut : NULL, length, alignment, flags);
+        if (*addrInOut != NULL) dm_vm_dump_range(ctx, (uint64_t)*addrInOut, aligned_len);
         return 0x8002000c; // ORBIS_KERNEL_ERROR_ENOMEM
     }
 

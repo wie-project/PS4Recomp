@@ -143,6 +143,30 @@ public:
         }
         return any;
     }
+    // Whether OverlapsAfter finds one. Changes nothing (no query stamps), so a thread other than the
+    // one that asks the queries above may call it while nothing is noted, committed or pruned
+    // (GnmSharedPendingWrites).
+    bool AnyAfter(uint64_t addr, uint64_t size, uint64_t snap) const {
+        const auto hit = [&](uint32_t i) {
+            const Entry& r = e_[i];
+            return (r.seq == kOpen || r.seq > snap) && r.addr < addr + size && addr < r.addr + r.size;
+        };
+        const uint64_t p0 = addr >> kBucketShift, p1 = (addr + (size ? size - 1 : 0)) >> kBucketShift;
+        if (p1 - p0 >= kWideBuckets) {
+            for (uint32_t i : live_)
+                if (hit(i)) return true;
+            return false;
+        }
+        for (uint32_t i : wide_)
+            if (hit(i)) return true;
+        for (uint64_t p = p0; p <= p1; ++p) {
+            const auto it = buckets_.find(p);
+            if (it == buckets_.end()) continue;
+            for (uint32_t i : it->second)
+                if (hit(i)) return true;
+        }
+        return false;
+    }
 
 private:
     static constexpr int kBucketShift = 20;      // buckets of 1 MiB of guest address

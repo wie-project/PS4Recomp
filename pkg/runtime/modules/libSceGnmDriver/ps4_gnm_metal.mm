@@ -199,25 +199,59 @@ static void NoteGpuFenceData(GuestContext *ctx, uint64_t addr, uint32_t data_sel
 
 // Make all encoded GPU work complete before the CPU can observe a fence.
 static std::atomic<uint64_t> g_sync_counts[8];
+static std::atomic<uint64_t> g_sync_total{0}; // never reset (the PS4_GNM_FPS_EVERY line)
 static const char *const kSyncNames[8] = {"eop", "release_mem", "eos", "write_data", "dma", "ce_dump", "cond_exec", "other"};
 static void SyncGpu(int reason = 7) {
     if ((reason & 7) <= 3) ps4draw::NoteGpuFence();
     if (ps4draw::HasPendingWork()) {
         g_sync_counts[reason & 7]++;
+        g_sync_total.fetch_add(1, std::memory_order_relaxed);
         ps4draw::Flush(true);
     }
 }
+extern "C" uint64_t ps4_gnm_sync_total(void) { return g_sync_total.load(std::memory_order_relaxed); }
 // Host time spent processing PM4 streams (command processor + Metal encoding), for perf stats.
 static std::atomic<uint64_t> g_cp_ns{0};
 extern "C" uint64_t ps4_gnm_take_cp_ns(void) { return g_cp_ns.exchange(0); }
+extern "C" uint64_t ps4_gnm_peek_cp_ns(void) { return g_cp_ns.load(std::memory_order_relaxed); }
 struct CpTimer {
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     ~CpTimer() { g_cp_ns.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, std::memory_order_relaxed); }
 };
+static const bool g_barrier_census = getenv("PS4_GNM_BARRIER_CENSUS") != nullptr;
+// PS4_GNM_INDIRECT_CPU_FINAL (lane C): an indirect draw the GPU path cannot take is made from the
+// CPU copy of its record; 1: without draining the GPU first when no pending GPU work writes the
+// record (ps4draw::IndirectRecordFinal); census: judge and count, but drain as before.
+static const int g_indirect_cpu_final = [] {
+    const char *v = getenv("PS4_GNM_INDIRECT_CPU_FINAL");
+    if (!v) return 0;
+    return strcmp(v, "census") == 0 ? 2 : (v[0] == '1' ? 1 : 0);
+}();
+// With PS4_GNM_INDIRECT_CPU_FINAL=1, unless PS4_GNM_INDIRECT_CPU_FIRST=0: an indirect draw whose
+// record the CPU may read now (ps4draw::IndirectRecordSettled) is drawn from it at once, without
+// trying the GPU path first; one that draws nothing costs no more than that. The CP looks a draw's
+// shaders up for each try, and the draws whose try fails (a user SGPR with a triangle expansion) twice.
+static const bool g_indirect_cpu_first = [] {
+    const char *v = getenv("PS4_GNM_INDIRECT_CPU_FIRST");
+    return g_indirect_cpu_final == 1 && !(v && v[0] == '0');
+}();
 extern "C" void ps4_gnm_print_sync_stats(void) {
     fprintf(stderr, "[ps4-gnm] GPU syncs by reason:");
     for (int i = 0; i < 8; i++) fprintf(stderr, " %s=%llu", kSyncNames[i], (unsigned long long)g_sync_counts[i].exchange(0));
     fprintf(stderr, "\n");
+    if (g_barrier_census) {
+        static uint64_t drains0, completed0;
+        const ps4draw::ImageTableStats t = ps4draw::GetImageTableStats();
+        fprintf(stderr, "[ps4-gnm] sync packet barriers (packets, with GPU-half work, with CP-half work): %s; "
+                        "flat hazards: %llu drained, %llu completed since\n",
+                ps4draw::TakeBarrierCensus().c_str(), (unsigned long long)(t.hazard_drains - t.hazard_completed - drains0),
+                (unsigned long long)(t.hazard_completed - completed0));
+        drains0 = t.hazard_drains - t.hazard_completed, completed0 = t.hazard_completed;
+    }
+    if (g_indirect_cpu_final)
+        fprintf(stderr, "[ps4-gnm] indirect records of CPU-made draws: %s\n", ps4draw::TakeIndirectFinalCensus().c_str());
+    static const bool fill_hle = getenv("PS4_GNM_FILL_HLE") != nullptr;
+    if (fill_hle) fprintf(stderr, "[ps4-gnm] fill kernel: %s\n", ps4draw::TakeFillCensus().c_str());
 }
 
 static void RaiseInterrupt(uint32_t irq_id, const char *src) {
@@ -560,7 +594,40 @@ static const int kMaxIbDepth = ps4gnm_ib::kMaxDepth;
 // order the dispatches after them, as on GCN; waits, cache/partial flushes and CP DMA do. The
 // guest pairs each dependency with a wait, e.g. skinning dispatches: RELEASE_MEM ... WAIT_REG_MEM.
 // PS4_GNM_STRICT_BARRIERS=1 puts a barrier at every sync packet.
-static const bool g_min_barriers = getenv("PS4_GNM_STRICT_BARRIERS") == nullptr;
+// Lane C split of that switch: the barrier at EOP, RELEASE_MEM, EOS and WRITE_DATA (the sync
+// packets the minimisation skips) is
+//   unset: none; 1: ComputeBarrier (both halves); gpu: its GPU half only (the memory barrier in
+//   an open concurrent compute encoder); cp: its CP half only (GmCpSync: later CP reads of guest
+//   memory wait for the guest memory dispatches issued so far).
+// PS4_GNM_SYNC_BARRIER_PACKETS=<hex mask> limits that to packet kinds (1 EOP, 2 RELEASE_MEM,
+// 4 EOS, 8 WRITE_DATA; gfx queue bits 0-3, compute queue bits 4-7; default ff).
+enum class SyncPacketBarrierMode { None, Full, Gpu, Cp };
+static const SyncPacketBarrierMode g_sync_barrier = [] {
+    const char *v = getenv("PS4_GNM_STRICT_BARRIERS");
+    if (!v) return SyncPacketBarrierMode::None;
+    if (strcmp(v, "gpu") == 0) return SyncPacketBarrierMode::Gpu;
+    if (strcmp(v, "cp") == 0) return SyncPacketBarrierMode::Cp;
+    return SyncPacketBarrierMode::Full;
+}();
+static const uint32_t g_sync_barrier_packets = [] {
+    const char *v = getenv("PS4_GNM_SYNC_BARRIER_PACKETS");
+    return v ? (uint32_t)strtoul(v, nullptr, 16) : 0xFFu;
+}();
+static const bool g_min_barriers = g_sync_barrier == SyncPacketBarrierMode::None;
+
+// kind: 0 EOP, 1 RELEASE_MEM, 2 EOS, 3 WRITE_DATA
+static void SyncPacketBarrier(int queue, int kind) {
+    if (g_barrier_census) ps4draw::BarrierCensus(queue, kind);
+    if (g_min_barriers) return;
+    const uint32_t bit = 1u << ((queue == ps4draw::kQueueCompute ? 4 : 0) + kind);
+    if (!(g_sync_barrier_packets & bit)) return;
+    switch (g_sync_barrier) {
+    case SyncPacketBarrierMode::Full: ps4draw::ComputeBarrier(queue); break;
+    case SyncPacketBarrierMode::Gpu: ps4draw::ComputeBarrierGpuHalf(queue); break;
+    case SyncPacketBarrierMode::Cp: ps4draw::GmCpSync(queue); break;
+    case SyncPacketBarrierMode::None: break;
+    }
+}
 
 // CP DMA (IT_DMA_DATA): memory/GDS copies and fills. Copies can stay on the GPU timeline,
 // except when the CPU parser needs a destination updated before decoding the next compute packet.
@@ -619,6 +686,7 @@ static void HandleDmaData(GuestContext *ctx, const uint32_t *p, uint32_t payload
     }
     // With GPU work pending, run the copy on the GPU timeline behind it instead of draining
     // (games read GDS append counters back this way every frame).
+    if (!dst_gds) ps4draw::MarkGpuPages(dst, n); // it may run on the GPU timeline
     if (!force_sync && ps4draw::HasPendingWork() &&
         ps4draw::GpuDma(src_gds, src_sel == 2, src_sel == 2 ? 0 : (src_gds ? p[1] : src), p[1], dst_gds,
                         dst_gds ? p[3] : dst, n, CpQueue()))
@@ -908,7 +976,16 @@ static void DrawIndirectRecord(GuestContext *ctx, bool indexed, uint64_t args, u
         return reg == 0 ? -1 : (reg >= 0x4C && reg < 0x5C) ? (int)(reg - 0x4C) : -2;
     };
     const int bv_ud = ud_slot(bvl), si_ud = ud_slot(sil);
-    if (bv_ud != -2 && si_ud != -2 && (ps4draw::Enabled() || ps4draw::Init(ctx))) {
+    const uint32_t record_bytes = indexed ? 20 : 16;
+    const bool direct = g_indirect_cpu_first &&
+                        ps4draw::IndirectRecordSettled(args, record_bytes);
+    if (direct) {
+        const uint32_t *r = (const uint32_t *)GuestMemPtr(ctx, args, 20);
+        const bool empty = !r || !r[0] || !r[1];
+        ps4draw::NoteIndirectDirect(empty);
+        if (empty) return;
+    }
+    if (!direct && bv_ud != -2 && si_ud != -2 && (ps4draw::Enabled() || ps4draw::Init(ctx))) {
         DumpShadersForDraw(ctx, name, false);
         ps4draw::DrawArgs a;
         a.indexed = indexed;
@@ -921,9 +998,12 @@ static void DrawIndirectRecord(GuestContext *ctx, bool indexed, uint64_t args, u
         a.start_instance_ud = si_ud;
         if (ps4draw::Draw(ctx, g_liverpool_regs, a)) return;
     }
-    if (!*synced) {
-        SyncGpu(7);
-        *synced = true;
+    if (!*synced && !direct) {
+        const bool final = g_indirect_cpu_final && ps4draw::IndirectRecordFinal(args, record_bytes);
+        if (!(final && g_indirect_cpu_final == 1)) {
+            SyncGpu(7);
+            *synced = true;
+        }
     }
     const uint32_t *ia = (const uint32_t *)GuestMemPtr(ctx, args, 20);
     if (!ia || !ia[0] || !ia[1]) return;
@@ -1047,15 +1127,15 @@ static bool ProcessGfxPackets(GuestContext *ctx, GfxStream &st) {
                 break;
             }
             case PM4_OP_EVENT_WRITE_EOP:
-                if (!g_min_barriers) ps4draw::ComputeBarrier(ps4draw::kQueueGfx);
+                SyncPacketBarrier(ps4draw::kQueueGfx, 0);
                 HandleEventWriteEop(ctx, payload, payload_dw, PS4_GNM_EVENT_GFX_EOP);
                 break;
             case PM4_OP_RELEASE_MEM:
-                if (!g_min_barriers) ps4draw::ComputeBarrier(ps4draw::kQueueGfx);
+                SyncPacketBarrier(ps4draw::kQueueGfx, 1);
                 HandleReleaseMem(ctx, payload, payload_dw, PS4_GNM_EVENT_GFX_EOP);
                 break;
             case PM4_OP_EVENT_WRITE_EOS:
-                if (!g_min_barriers) ps4draw::ComputeBarrier(ps4draw::kQueueGfx);
+                SyncPacketBarrier(ps4draw::kQueueGfx, 2);
                 HandleEventWriteEos(ctx, payload, payload_dw);
                 break;
             case PM4_OP_ACQUIRE_MEM:
@@ -1081,7 +1161,7 @@ static bool ProcessGfxPackets(GuestContext *ctx, GfxStream &st) {
                 }
                 break;
             case PM4_OP_WRITE_DATA:
-                if (!g_min_barriers) ps4draw::ComputeBarrier(ps4draw::kQueueGfx);
+                SyncPacketBarrier(ps4draw::kQueueGfx, 3);
                 HandleWriteData(ctx, payload, payload_dw);
                 break;
             case PM4_OP_DMA_DATA:
@@ -1300,15 +1380,15 @@ static bool ProcessComputePackets(ComputeSubmit &sub, bool skip_wait) {
         pk.step = 1 + payload_dw;
         switch (opcode) {
         case PM4_OP_RELEASE_MEM:
-            if (!g_min_barriers) ps4draw::ComputeBarrier(ps4draw::kQueueCompute);
+            SyncPacketBarrier(ps4draw::kQueueCompute, 1);
             HandleReleaseMem(ctx, payload, payload_dw, pipe_id);
             break;
         case PM4_OP_EVENT_WRITE_EOP: // not expected on MEC, but harmless
-            if (!g_min_barriers) ps4draw::ComputeBarrier(ps4draw::kQueueCompute);
+            SyncPacketBarrier(ps4draw::kQueueCompute, 0);
             HandleEventWriteEop(ctx, payload, payload_dw, pipe_id);
             break;
         case PM4_OP_EVENT_WRITE_EOS:
-            if (!g_min_barriers) ps4draw::ComputeBarrier(ps4draw::kQueueCompute);
+            SyncPacketBarrier(ps4draw::kQueueCompute, 2);
             HandleEventWriteEos(ctx, payload, payload_dw);
             break;
         case PM4_OP_EVENT_WRITE:
@@ -1316,7 +1396,7 @@ static bool ProcessComputePackets(ComputeSubmit &sub, bool skip_wait) {
             ps4draw::ComputeBarrier(ps4draw::kQueueCompute); // CS partial flush / cache flushes
             break;
         case PM4_OP_WRITE_DATA:
-            if (!g_min_barriers) ps4draw::ComputeBarrier(ps4draw::kQueueCompute);
+            SyncPacketBarrier(ps4draw::kQueueCompute, 3);
             HandleWriteData(ctx, payload, payload_dw);
             break;
         case PM4_OP_WAIT_REG_MEM:
