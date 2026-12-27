@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <sys/stat.h>
 #include <mutex>
 #include <thread>
 #include <unistd.h>
@@ -218,9 +219,11 @@ Progress Run(id<MTLDevice> dev, const std::vector<uint8_t>& pack, unsigned jobs,
                 @autoreleasepool {
                     size_t p = at[i];
                     NextText(pack.data(), pack.size(), &p, &t);
-                    const ls::Key key = ls::MakeKey(t.msl.data(), t.msl.size());
+                    const uint32_t stage = t.kind == kPixel ? ls::kFragment : t.kind == kCompute ? ls::kKernel : ls::kVertex;
+                    // (an entry whose text differs in nothing that is compiled serves this one too)
+                    const ls::Key key = ls::Resolve(t.msl.data(), t.msl.size(), stage);
                     if (ls::Has(key)) present++;
-                    else if (Prepare(c, t, key)) stored++;
+                    else if (Prepare(c, t, key)) stored++, ls::NoteText(t.msl.data(), t.msl.size(), key, stage);
                     else failed++;
                 }
                 // the store writes on one queue: do not run away from it
@@ -279,7 +282,8 @@ struct Functions {
 } // namespace
 
 Progress RunPipelines(id<MTLDevice> dev, const std::vector<std::string>& states, unsigned jobs,
-                      const std::function<void(const Progress&)>& tick, std::vector<uint64_t>* built) {
+                      const std::function<void(const Progress&)>& tick, std::vector<uint64_t>* built,
+                      std::vector<uint64_t>* refused) {
     namespace ls = ps4gnm_lib_store;
     namespace ar = ps4gnm_pso_archive;
     namespace st = ps4gnm_pipeline_state;
@@ -294,11 +298,11 @@ Progress RunPipelines(id<MTLDevice> dev, const std::vector<std::string>& states,
         pr.done = pr.present = pr.total;
         return pr;
     }
-    ar::SetSaveBatch(512);
+    // files of 64 (the default): a file of many more costs several times the memory once it is open
     Functions fns;
     const size_t there = states.size() - todo.size();
     std::atomic<size_t> next{0}, done{there}, present{there}, stored{0}, failed{0};
-    std::mutex mu; // *built
+    std::mutex mu; // *built, *refused
     std::vector<std::thread> threads;
     for (unsigned j = 0; j < (jobs ? jobs : 1); ++j)
         threads.emplace_back([&] {
@@ -335,6 +339,10 @@ Progress RunPipelines(id<MTLDevice> dev, const std::vector<std::string>& states,
                         if (built) built->push_back(todo[i].second);
                     } else {
                         failed++;
+                        {
+                            std::lock_guard<std::mutex> lk(mu);
+                            if (refused) refused->push_back(todo[i].second);
+                        }
                         fprintf(stderr, "[gnm-prepare] pipeline %016llx: %s\n", (unsigned long long)todo[i].second,
                                 e ? e.localizedDescription.UTF8String : "not a pipeline key");
                     }
@@ -362,6 +370,12 @@ Progress RunPipelines(id<MTLDevice> dev, const std::vector<std::string>& states,
     return pr;
 }
 
+void PutText(std::vector<uint8_t>* pack, uint32_t kind, const std::string& msl) {
+    const uint32_t h[3] = {kPackMagic, kind, (uint32_t)msl.size()};
+    pack->insert(pack->end(), (const uint8_t*)h, (const uint8_t*)h + sizeof(h));
+    pack->insert(pack->end(), msl.begin(), msl.end());
+}
+
 uint32_t KindOf(const std::string& msl) {
     if (msl.find("\nkernel void main0(") != std::string::npos) return kCompute;
     if (msl.find("\nvertex void main0(") != std::string::npos) return kCapture; // writes a buffer, no position
@@ -385,6 +399,15 @@ std::vector<uint8_t> MissingTexts(const std::string& msl_dir) {
             if (strlen(de->d_name) == 22 && !strcmp(de->d_name + 16, ".metal")) names.push_back(de->d_name);
         closedir(d);
     }
+    // in the order the game met them (the files' birth)
+    std::vector<std::pair<double, std::string>> born;
+    for (const std::string& n : names) {
+        struct stat st;
+        const bool ok = stat((msl_dir + "/" + n).c_str(), &st) == 0;
+        born.push_back({ok ? (double)st.st_birthtimespec.tv_sec + st.st_birthtimespec.tv_nsec / 1e9 : 0, n});
+    }
+    std::sort(born.begin(), born.end());
+    for (size_t i = 0; i < born.size(); ++i) names[i] = born[i].second;
     std::unordered_map<uint64_t, bool> have;
     if (DIR* d = opendir(ls::Dir().c_str())) {
         while (dirent* de = readdir(d))
@@ -395,9 +418,7 @@ std::vector<uint8_t> MissingTexts(const std::string& msl_dir) {
         if (have.count(strtoull(n.substr(0, 16).c_str(), nullptr, 16)) || !ReadFile(msl_dir + "/" + n, &text)) continue;
         const uint32_t kind = KindOf(std::string(text.begin(), text.end()));
         if (!kind) continue;
-        const uint32_t h[3] = {kPackMagic, kind, (uint32_t)text.size()};
-        pack.insert(pack.end(), (const uint8_t*)h, (const uint8_t*)h + sizeof(h));
-        pack.insert(pack.end(), text.begin(), text.end());
+        PutText(&pack, kind, std::string(text.begin(), text.end()));
     }
     return pack;
 }

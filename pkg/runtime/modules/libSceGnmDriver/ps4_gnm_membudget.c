@@ -319,3 +319,67 @@ void ps4_gpumem_format(char *buf, unsigned long size, const ps4_gpumem_sample *s
              (unsigned long long)s->nocopy_count, (unsigned long long)(s->nocopy_distinct >> 20),
              (unsigned long long)(s->wired >> 20), wired_delta, (unsigned long long)(s->footprint >> 20));
 }
+
+uint64_t ps4_gpumem_overlap(uint64_t lo, uint64_t hi, const uint64_t (*ranges)[2], uint64_t n) {
+    uint64_t a = 0, b = n, sum = 0; // the first range that ends above lo
+    while (a < b) {
+        const uint64_t mid = a + (b - a) / 2;
+        if (ranges[mid][1] <= lo) a = mid + 1;
+        else b = mid;
+    }
+    for (; a < n && ranges[a][0] < hi; ++a) {
+        const uint64_t s = ranges[a][0] > lo ? ranges[a][0] : lo, e = ranges[a][1] < hi ? ranges[a][1] : hi;
+        if (e > s) sum += e - s;
+    }
+    return sum;
+}
+
+void ps4_gpumem_map_line(char *buf, unsigned long size, const void *guest, uint64_t guest_size,
+                         const uint64_t (*unmapped)[2], uint64_t n) {
+#if defined(__APPLE__)
+    uint64_t tag[256] = {0}, direct = 0, other = 0, stray = 0, regions = 0;
+    const uint64_t g0 = (uint64_t)(uintptr_t)guest, g1 = g0 + guest_size;
+    mach_vm_address_t addr = 0;
+    natural_t depth = 0;
+    for (;;) {
+        mach_vm_size_t len = 0;
+        vm_region_submap_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        if (mach_vm_region_recurse(mach_task_self(), &addr, &len, &depth, (vm_region_recurse_info_t)&info, &count) != KERN_SUCCESS)
+            break;
+        if (info.is_submap) { // the shared cache: look inside
+            depth++;
+            continue;
+        }
+        regions++;
+        const uint64_t dirty = ((uint64_t)info.pages_dirtied + info.pages_swapped_out) * vm_kernel_page_size;
+        if (addr >= g0 && addr < g1) {
+            if (info.share_mode == SM_SHARED || info.share_mode == SM_TRUESHARED) {
+                direct += dirty;
+            } else {
+                other += dirty;
+                // a region may be partly unmapped for the guest: its dirty pages are split by length
+                if (dirty && len) stray += (uint64_t)((double)dirty * (double)ps4_gpumem_overlap(addr - g0, addr - g0 + len, unmapped, n) / (double)len);
+            }
+        } else {
+            tag[info.user_tag & 255] += dirty;
+        }
+        addr += len;
+    }
+    int at = snprintf(buf, size, "process map: guest direct memory %llu MiB, other guest pages %llu MiB (about %llu MiB where "
+                                 "nothing is mapped); %llu regions; MiB by VM tag:",
+                      (unsigned long long)(direct >> 20), (unsigned long long)(other >> 20),
+                      (unsigned long long)(stray >> 20), (unsigned long long)regions);
+    for (int k = 0; k < 10 && at > 0 && (unsigned long)at < size; ++k) {
+        int best = 0;
+        for (int i = 1; i < 256; ++i)
+            if (tag[i] > tag[best]) best = i;
+        if (tag[best] < (1ull << 20)) break;
+        at += snprintf(buf + at, size - (unsigned long)at, " %d:%llu", best, (unsigned long long)(tag[best] >> 20));
+        tag[best] = 0;
+    }
+#else
+    (void)guest; (void)guest_size; (void)unmapped; (void)n;
+    if (size) buf[0] = 0;
+#endif
+}

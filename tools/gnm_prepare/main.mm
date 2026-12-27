@@ -55,8 +55,10 @@ int main(int argc, char** argv) {
             const std::string msl = dir + "/msl";
             [[NSFileManager defaultManager] createDirectoryAtPath:@(msl.c_str()) withIntermediateDirectories:YES
                                                        attributes:nil error:nil];
+            setenv("PS4_GNM_PSO_BULK", "1", 0); // what earlier preparations wrote counts as present
             if (!ps4gnm_pso_archive::Open(dev, msl, (uint64_t)budget << 20) || ps4gnm_pso_archive::LookupOnly())
                 return fprintf(stderr, "cannot write the pipeline archive in %s\n", msl.c_str()), 1;
+            ps4gnm_pso_archive::WritePrepared(); // predicted, not used: the game leaves them on disk until it asks
             std::vector<uint64_t> built;
             failed += ps4gnm_prepare::RunPipelines(dev, ps4gnm_pipeline_state::Records(rec.data(), rec.size()), jobs,
                                                    [&](const ps4gnm_prepare::Progress& p) { line("pipelines", p); }, &built).failed;

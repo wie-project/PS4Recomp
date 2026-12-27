@@ -44,3 +44,31 @@ static inline int ps4_gnm_guest_tight_range(uint64_t addr, uint64_t size, uint64
     *end = e;
     return 1;
 }
+
+// Cuts the window [*base, *end) around guest [addr, addr + size) back to the memory the guest has
+// mapped next to it: up to the nearest unmapped range on either side. A no-copy buffer makes the GPU
+// driver wire every page it covers, which allocates a zero page for each address the guest never
+// mapped; host guest memory is one anonymous mapping, so those pages stay allocated after the buffer
+// is gone. `unmapped`: `n` ranges [start, end) of guest addresses with nothing mapped, sorted and
+// disjoint (recomp_vm_unmapped_ranges). The window only shrinks, always covers the range and stays
+// 16 KiB aligned. An unmapped range that the bound range itself touches cuts nothing.
+static inline void ps4_gnm_guest_window_trim(uint64_t addr, uint64_t size, const uint64_t (*unmapped)[2],
+                                             uint64_t n, uint64_t *base, uint64_t *end) {
+    const uint64_t last = addr + size;
+    uint64_t lo = 0, hi = n; // the first range that ends above *base
+    while (lo < hi) {
+        const uint64_t mid = lo + (hi - lo) / 2;
+        if (unmapped[mid][1] <= *base) lo = mid + 1;
+        else hi = mid;
+    }
+    for (uint64_t i = lo; i < n && unmapped[i][0] < *end; ++i) {
+        if (unmapped[i][1] <= addr) {
+            const uint64_t b = unmapped[i][1] & ~16383ull; // a page with mapped bytes stays
+            if (b > *base) *base = b;
+        } else if (unmapped[i][0] >= last) {
+            const uint64_t e = (unmapped[i][0] + 16383ull) & ~16383ull;
+            if (e < *end) *end = e;
+            return;
+        }
+    }
+}

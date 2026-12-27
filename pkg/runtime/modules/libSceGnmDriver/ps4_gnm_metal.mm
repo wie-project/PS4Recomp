@@ -21,6 +21,7 @@
 #include "ps4_gnm_draw.h"
 #include "ps4_gnm_resources.h"
 #include "ps4_gnm_ib.h"
+#include "ps4_gnm_lod_stats.h"
 #include "ps4_gnm_wait_queue.h"
 #include "ps4_gnmdriver.h"
 #include "ps4_videoout.h"
@@ -76,6 +77,7 @@ extern "C" int32_t sceKernelIsNeoMode(void);
 #define PM4_OP_SET_SH_REG                  0x76
 #define PM4_OP_SET_UCONFIG_REG             0x79
 #define PM4_OP_LOAD_CONST_RAM              0x80
+#define PM4_OP_GET_LOD_STATS               0x8E
 #define PM4_OP_WRITE_CONST_RAM             0x81
 #define PM4_OP_DUMP_CONST_RAM              0x83
 #define PM4_OP_INCREMENT_CE_COUNTER        0x84
@@ -426,6 +428,22 @@ static void StoreWriteData(GuestContext *ctx, uint64_t dst_addr, const uint32_t 
     for (; w < ndw; w++) {
         __atomic_store_n(dst + w, data[w], __ATOMIC_RELEASE);
     }
+}
+
+// GET_LOD_STATS (0x8E): the texture-detail report (ps4_gnm_lod_stats.h). Written here: it is made from the draws the CP
+// has read, and the title reads it after the label of the EOP that follows.
+static void HandleGetLodStats(GuestContext *ctx, const uint32_t *p, uint32_t payload_dw) {
+    ps4gnm_lod::Stats *lod = ps4gnm_lod::Get();
+    if (!lod || payload_dw < 3) return;
+    const uint64_t addr = ps4gnm_lod::ReportAddress(p);
+    const uint32_t size = ps4gnm_lod::ReportSize(p);
+    const std::vector<uint32_t> w = lod->Report(size);
+    if (!w.empty()) StoreWriteData(ctx, addr + ps4gnm_lod::kHeader, w.data(), (uint32_t)w.size(), false);
+    if (lod->reports() == 1 || lod->reports() % 300 == 0)
+        fprintf(stderr, "[ps4-gnm] texture detail report %llu at 0x%llx+0x%x: %u textures bound, %u asked to grow; %zu streamed "
+                "textures in use, %llu MiB\n",
+                (unsigned long long)lod->reports(), (unsigned long long)addr, size, lod->marked(), lod->asked(),
+                lod->textures(), (unsigned long long)(lod->bytes() >> 20));
 }
 
 // WRITE_DATA (0x37):
@@ -1276,6 +1294,9 @@ static bool ProcessGfxPackets(GuestContext *ctx, GfxStream &st) {
                         DrawIndirectRecord(ctx, indexed, g_draw.indirect_base + payload[0] + (uint64_t)i * stride,
                                            payload[1] & 0xFFFF, payload[2] & 0xFFFF, &synced);
                 }
+                break;
+            case PM4_OP_GET_LOD_STATS:
+                HandleGetLodStats(ctx, payload, payload_dw);
                 break;
             case PM4_OP_DISPATCH_DIRECT:
                 DumpShadersForDraw(ctx, "DISPATCH_DIRECT", true);

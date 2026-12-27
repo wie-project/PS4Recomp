@@ -17,10 +17,17 @@
  * one of the two "main0"), so the function is picked by type, not by name.
  *
  * Files: <title cache>/mlib/<config>/<h1>_<h2>.mlib = Header + archive bytes. <config> hashes
- * the file format, the compile options and the OS build (a new OS may bring a new Metal compiler
- * and AIR version); directories of other configurations are deleted at Open. A changed translator
- * or MSL post-processing changes the MSL and therefore the key; entries nobody uses any more age
- * out through the size budget (least recently used first).
+ * the file format, the compile options and the OS build. A macOS update within one major version
+ * keeps the entries: AIR of an older compiler loads on a newer system, so the directory is renamed
+ * to its new configuration (its file "config" says which it may follow). Directories of other
+ * configurations stay until kMaxOtherConfigs newer ones exist. Entries nobody uses any more age out
+ * through the size budget (least recently used first); those the title's record names
+ * (SetProtected) do not.
+ *
+ * A text that differs from a stored one only in comments, blanks, line marks or the translator's
+ * numbered names ("_123") compiles to the same code: aliases.bin maps the hash of the text without
+ * those (Canonical) to the entry, and Resolve gives its key. A translator change that renumbers its
+ * output therefore compiles nothing again.
  *
  * Environment:
  *   PS4_GNM_NO_LIB_STORE=1   disable the store (libraries come from MSL as before)
@@ -33,6 +40,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace ps4gnm_lib_store {
@@ -49,6 +57,11 @@ struct Key {
 };
 bool operator==(const Key& a, const Key& b);
 Key MakeKey(const char* msl, size_t len);
+
+// The text without comments, line marks and blanks that mean nothing, its numbered names ("_123")
+// renumbered in order of appearance: equal for texts that compile to the same code. And its hash.
+std::string CanonicalText(const char* msl, size_t len);
+Key Canonical(const char* msl, size_t len);
 
 // "<h1>_<h2>.mlib" (16 lowercase hex digits each); ParseFileName fills h1 and h2 only.
 std::string FileName(const Key& k);
@@ -85,6 +98,14 @@ Status Decode(const uint8_t* data, size_t n, const Key& want, uint32_t stage, co
 // Directory name of a configuration: format version, compile options tag, OS build, GPU name.
 std::string ConfigName(const char* options_tag, const char* os_build, const char* device);
 
+// The file "config" of a configuration's directory: what it was made of, one "name=value" a line.
+std::string Manifest(const char* options_tag, const char* os_build, const char* os_version, const char* device);
+// True if the directory with manifest `old` may serve the configuration of manifest `now`: the same but
+// for the OS build and version, with the same OS major version.
+bool MayFollow(const std::string& old, const std::string& now);
+// Other configurations' directories kept (the most recently used ones).
+constexpr size_t kMaxOtherConfigs = 2;
+
 // Describes every MTLCompileOptions field that changes the compiled code (math mode and
 // fast-math, floating-point functions, invariance, language version, library type and install
 // name, optimization level, preprocessor macros): the compile-options part of the configuration,
@@ -97,11 +118,19 @@ std::string OptionsTag(MTLCompileOptions* o);
 constexpr uint32_t kMaxFailuresPerSession = 3;
 
 // ---- Store (Metal) ----
-// Opens <title_dir>/mlib/<config>: deletes the directories of other configurations and leftover
-// temporary files, trims the directory to the budget (least recently used first) and indexes the
+// Opens <title_dir>/mlib/<config>: takes over the directory of an earlier OS build (MayFollow), deletes
+// all but the newest directories of other configurations and leftover temporary files, trims the directory to the budget (least recently used first) and indexes the
 // entries. options are the MTLCompileOptions every library is compiled with (OptionsTag). False
 // when disabled or the directory cannot be created.
 bool Open(id<MTLDevice> dev, const std::string& title_dir, MTLCompileOptions* options, uint64_t budget_bytes);
+// Before Open: the MSL hashes (h1) of entries its budget must not evict (the title's record).
+void SetProtected(std::unordered_set<uint64_t> h1);
+// The key to use for a text: its own, or that of the stored entry whose text differs only in what
+// CanonicalText leaves out. aliased (optional): whether it is another's.
+Key Resolve(const char* msl, size_t len, uint32_t stage, bool* aliased = nullptr);
+// Remembers k as the entry for texts like this one (asynchronous; once per entry). Resolve does it for
+// the texts it finds.
+void NoteText(const char* msl, size_t len, const Key& k, uint32_t stage);
 // False before Open, when disabled, or once the circuit breaker tripped.
 bool Enabled();
 const std::string& Dir();

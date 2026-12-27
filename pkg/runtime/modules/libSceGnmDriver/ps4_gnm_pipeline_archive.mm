@@ -16,6 +16,7 @@
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -49,6 +50,9 @@ struct ArchiveState {
     dispatch_source_t timer = nil;     // periodic save
     std::mutex mu;                     // keys, unsaved, list
     std::unordered_set<uint64_t> keys; // in the archive or queued for it
+    std::unordered_map<uint64_t, int> closed; // in files that stay closed (StaysClosed): the file; set by Open
+    std::map<int, uint64_t> closed_files; // those files, their memory when open (EstimateBytes); set by Open
+    int next_prepared = kPreparedFirst;   // set by Open
     std::vector<uint64_t> unsaved;     // added since the last save (written to the index then)
     bool dirty = false;                // q only
 };
@@ -56,8 +60,8 @@ ArchiveState A;
 
 // Index file: header, then one record per saved file.
 // Header (bytes): magic 0..7, version 8..11, reserved 12..15, kern.osversion 16..79, device name
-// 80..207, registryID 208..215; the archive is valid only for the OS build and GPU it was written
-// on. Record: uint32 file number, uint32 key count, then the keys (8 bytes each).
+// 80..207, registryID 208..215 (not compared); the archive is valid only for the OS build and GPU it was
+// written on. Record: uint32 file number, uint32 key count, then the keys (8 bytes each).
 struct IndexHeader {
     char magic[8];
     uint32_t version;
@@ -87,6 +91,8 @@ std::atomic<size_t> g_save_batch{kSaveBatch};
 constexpr size_t kTimerMin = 16;
 // A record claiming more keys than this means the index is corrupt.
 constexpr uint32_t kMaxRecordKeys = 1u << 20;
+
+std::unordered_set<uint64_t> g_keep; // SetProtected
 
 IndexHeader CurrentHeader(id<MTLDevice> dev) {
     IndexHeader h;
@@ -167,7 +173,9 @@ bool LoadIndex(const IndexHeader& cur, std::map<int, std::vector<uint64_t>>& rec
     FILE* f = fopen(A.index_path.c_str(), "rb");
     if (!f) return false;
     IndexHeader h;
-    if (fread(&h, sizeof(h), 1, f) != 1 || memcmp(&h, &cur, sizeof(h)) != 0) {
+    const bool got = fread(&h, sizeof(h), 1, f) == 1;
+    h.registry_id = cur.registry_id; // the IOKit registry may number the same GPU anew at a start of the Mac
+    if (!got || memcmp(&h, &cur, sizeof(h)) != 0) {
         fclose(f);
         return false;
     }
@@ -383,6 +391,7 @@ bool OpenLookupOnly(id<MTLDevice> dev, const std::string& dir) {
     NSMutableArray<id<MTLBinaryArchive>>* list = [NSMutableArray array];
     size_t files = 0;
     for (int n : ListFiles(dir)) {
+        if (auto it = records.find(n); StaysClosed(n, it == records.end() ? 0 : it->second.size(), getenv("PS4_GNM_PSO_BULK"))) continue;
         NSError* e = nil;
         id<MTLBinaryArchive> a = NewArchive(dev, [NSURL fileURLWithPath:@(FilePath(n).c_str())], &e);
         if (!a) continue;
@@ -434,19 +443,36 @@ bool Open(id<MTLDevice> dev, const std::string& dir, uint64_t budget_bytes) {
     }
     // Over the file cap or the size budget: delete the oldest files down to 3/4 of the limits.
     const int cap = MaxFiles();
+    const char* bulk = getenv("PS4_GNM_PSO_BULK");
+    const auto closed = [&](const std::pair<const int, FileInfo>& f) { return StaysClosed(f.first, f.second.keys.size(), bulk); };
+    // what counts for the cap does not depend on PS4_GNM_PSO_BULK: it must not cost the files of play
+    const auto prepared = [](const std::pair<const int, FileInfo>& f) { return StaysClosed(f.first, f.second.keys.size(), nullptr); };
     uint64_t total = 0;
-    for (const auto& [n, fi] : files) total += fi.bytes;
-    if ((int)files.size() > cap || total > budget_bytes) {
+    size_t opened = 0;
+    for (const auto& f : files) {
+        total += f.second.bytes;
+        opened += !prepared(f);
+    }
+    if ((int)opened > cap || total > budget_bytes) {
         const size_t keep_files = (size_t)std::max(1, cap * 3 / 4);
         const uint64_t keep_bytes = budget_bytes / 4 * 3;
         size_t dropped = 0;
-        while (!files.empty() && (files.size() > keep_files || total > keep_bytes)) {
-            auto it = files.begin();
-            unlink(FilePath(it->first).c_str());
-            total -= it->second.bytes;
-            files.erase(it);
-            ++dropped;
-        }
+        // over the size: prepared files first, they are the cheapest to lose; over the file cap: files of play
+        for (const bool of_play : {false, true})
+            for (auto it = files.begin(); it != files.end() && ((of_play && opened > keep_files) || total > keep_bytes);) {
+                bool in_use = false;
+                for (uint64_t k : it->second.keys) in_use |= g_keep.count(k) != 0;
+                if (in_use || prepared(*it) == of_play) {
+                    ++it;
+                    continue;
+                }
+                opened -= of_play;
+                unlink(FilePath(it->first).c_str());
+                total -= it->second.bytes;
+                it = files.erase(it);
+                ++dropped;
+            }
+        if (total > A.budget) A.budget = total + (64ull << 20); // all of it in use: room for what is new
         fprintf(stderr, "[gnm-pso-archive] over %d files or %llu MB: deleted the %zu oldest files\n", cap,
                 (unsigned long long)(budget_bytes >> 20), dropped);
     }
@@ -454,6 +480,10 @@ bool Open(id<MTLDevice> dev, const std::string& dir, uint64_t budget_bytes) {
     NSError* e = nil;
     NSMutableArray<id<MTLBinaryArchive>>* list = [NSMutableArray array];
     for (auto it = files.begin(); it != files.end();) {
+        if (closed(*it)) {
+            ++it;
+            continue;
+        }
         id<MTLBinaryArchive> a = NewArchive(dev, [NSURL fileURLWithPath:@(FilePath(it->first).c_str())], &e);
         if (!a) {
             fprintf(stderr, "[gnm-pso-archive] cannot open %s (%s): deleted\n", FilePath(it->first).c_str(),
@@ -471,7 +501,17 @@ bool Open(id<MTLDevice> dev, const std::string& dir, uint64_t budget_bytes) {
         return false;
     }
     A.keys.clear();
-    for (const auto& [n, fi] : files) A.keys.insert(fi.keys.begin(), fi.keys.end());
+    for (const auto& f : files) {
+        if (!closed(f)) {
+            A.keys.insert(f.second.keys.begin(), f.second.keys.end());
+            continue;
+        }
+        A.closed_files[f.first] = EstimateBytes(f.second.bytes, f.second.keys.size());
+        for (uint64_t k : f.second.keys) A.closed[k] = f.first;
+    }
+    if (!A.closed.empty())
+        fprintf(stderr, "[gnm-pso-archive] %zu prepared pipelines in %zu files stay on disk until the game asks for them\n",
+                A.closed.size(), A.closed_files.size());
     A.dev = dev;
     A.archive = NewArchive(dev, nil, &e);
     if (!A.archive) {
@@ -479,14 +519,19 @@ bool Open(id<MTLDevice> dev, const std::string& dir, uint64_t budget_bytes) {
         return false;
     }
     A.file_bytes = total;
-    A.next_file = files.empty() ? 0 : files.rbegin()->first + 1;
+    A.next_file = 0;
+    for (const auto& [n, fi] : files) (n < kPreparedFirst ? A.next_file : A.next_prepared) = n + 1; // ascending
     A.path = FilePath(A.next_file++);
     [list addObject:A.archive];
     A.list = list;
     A.enabled = true;
     A.adding = true;
-    fprintf(stderr, "[gnm-pso-archive] %s: %zu pipelines in %zu files\n", dir.c_str(), A.keys.size(), files.size());
+    fprintf(stderr, "[gnm-pso-archive] %s: %zu pipelines in %zu files\n", dir.c_str(), A.keys.size(), (size_t)list.count - 1);
     return true;
+}
+
+void SetProtected(std::unordered_set<uint64_t> keys) {
+    g_keep = std::move(keys);
 }
 
 bool Enabled() {
@@ -508,6 +553,127 @@ void Attach(MTLComputePipelineDescriptor* d) {
 bool Contains(uint64_t key) {
     std::lock_guard<std::mutex> lk(A.mu);
     return A.keys.count(key) != 0;
+}
+
+bool InClosedFile(uint64_t key) {
+    if (A.closed.empty()) return false;
+    std::lock_guard<std::mutex> lk(A.mu);
+    return A.closed.count(key) != 0 && A.keys.count(key) == 0;
+}
+
+namespace {
+// Closed files opened for single pipelines (BuildClosed). Everything but the counters: on q only.
+struct Demand {
+    dispatch_queue_t q = dispatch_queue_create(
+        "ps4.gnm.pso_demand", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+    std::vector<DemandFile> open;
+    std::unordered_map<int, id<MTLBinaryArchive>> archives;
+    bool timer = false;
+    uint64_t cap = [] {
+        const char* v = getenv("PS4_GNM_PSO_DEMAND_MB");
+        return (v ? strtoull(v, nullptr, 10) : 256ull) << 20;
+    }();
+    std::atomic<uint64_t> asked{0}, from_file{0}, open_files{0}, open_bytes{0};
+};
+Demand& D() {
+    static Demand& d = *new Demand; // never destroyed: the queue may still run at exit
+    return d;
+}
+constexpr uint64_t kDemandIdleNs = 60000000000ull;
+
+void DemandClose() {
+    Demand& d = D();
+    for (int n : DemandToClose(d.open, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), d.cap, kDemandIdleNs)) {
+        d.archives.erase(n);
+        d.open.erase(std::remove_if(d.open.begin(), d.open.end(), [&](const DemandFile& f) { return f.file_no == n; }), d.open.end());
+    }
+    uint64_t bytes = 0;
+    for (const DemandFile& f : d.open) bytes += f.bytes;
+    d.open_files = d.open.size();
+    d.open_bytes = bytes;
+    if (d.open.empty() || d.timer) return;
+    d.timer = true;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kDemandIdleNs / 4)), d.q, ^{
+        D().timer = false;
+        @autoreleasepool {
+            DemandClose();
+        }
+    });
+}
+
+id<MTLBinaryArchive> DemandOpen(int file_no, uint64_t bytes) {
+    Demand& d = D();
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    for (DemandFile& f : d.open)
+        if (f.file_no == file_no) {
+            f.last_ns = now;
+            return d.archives[file_no];
+        }
+    NSError* e = nil;
+    id<MTLBinaryArchive> a = NewArchive(A.dev, [NSURL fileURLWithPath:@(FilePath(file_no).c_str())], &e);
+    if (!a) return nil;
+    d.open.push_back({file_no, bytes, now});
+    d.archives[file_no] = a;
+    return a;
+}
+} // namespace
+
+void BuildClosed(uint64_t key, MTLRenderPipelineDescriptor* d, void (^done)(id<MTLRenderPipelineState>, NSError*)) {
+    int file_no = -1;
+    uint64_t bytes = 0;
+    {
+        std::lock_guard<std::mutex> lk(A.mu);
+        if (auto it = A.closed.find(key); it != A.closed.end()) file_no = it->second;
+    }
+    if (file_no >= 0) bytes = A.closed_files[file_no]; // not written after Open
+    D().asked++;
+    if (file_no < 0 || bytes > D().cap / 4) {
+        [A.dev newRenderPipelineStateWithDescriptor:d completionHandler:done];
+        return;
+    }
+    MTLRenderPipelineDescriptor* c = [d copy];
+    dispatch_async(D().q, ^{
+        @autoreleasepool {
+            id<MTLRenderPipelineState> p = nil;
+            NSError* e = nil;
+            if (id<MTLBinaryArchive> a = DemandOpen(file_no, bytes)) {
+                c.binaryArchives = @[ a ];
+                p = [A.dev newRenderPipelineStateWithDescriptor:c options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                     reflection:nil error:&e];
+                if (p) D().from_file++;
+            }
+            if (!p) {
+                e = nil;
+                p = [A.dev newRenderPipelineStateWithDescriptor:c error:&e];
+            }
+            done(p, e);
+            DemandClose();
+        }
+    });
+}
+
+void WritePrepared() {
+    if (!A.q) return;
+    dispatch_sync(A.q, ^{
+        A.next_file = A.next_prepared;
+        A.path = FilePath(A.next_file++);
+    });
+}
+
+Stats GetStats() {
+    Stats s;
+    {
+        std::lock_guard<std::mutex> lk(A.mu);
+        s.known = A.keys.size();
+    }
+    s.closed = A.closed.size();
+    s.closed_files = A.closed_files.size();
+    Demand& d = D();
+    s.asked = d.asked;
+    s.from_file = d.from_file;
+    s.open_files = d.open_files;
+    s.open_bytes = d.open_bytes;
+    return s;
 }
 
 void Add(uint64_t key, MTLRenderPipelineDescriptor* d) {

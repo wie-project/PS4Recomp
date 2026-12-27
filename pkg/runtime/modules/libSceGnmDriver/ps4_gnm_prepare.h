@@ -42,6 +42,8 @@ struct Text {
 // ---- Pack: {u32 'PMSL', u32 kind, u32 bytes, text}*, little-endian (no Metal) ----
 // Reads the next text at *at; false at the end or at damaged data (*at stays there then).
 bool NextText(const uint8_t* data, size_t n, size_t* at, Text* out);
+// Appends a text to a pack.
+void PutText(std::vector<uint8_t>* pack, uint32_t kind, const std::string& msl);
 
 // ---- Stage interface of a pixel shader's text as SPIRV-Cross writes it (no Metal) ----
 struct PixelInterface {
@@ -71,9 +73,11 @@ std::vector<uint8_t> MissingTexts(const std::string& msl_dir);
 
 // Builds the pipelines of pipelines.rec records (ps4_gnm_pipeline_state.h) whose shaders the open
 // store holds into the open archive (ps4gnm_pso_archive::Open), skipping those it has. present also
-// counts the records whose shaders have no entry. built gets the stable hash of every one added.
+// counts the records whose shaders have no entry. built gets the stable hash of every one added, refused
+// (optional) of every one Metal did not make.
 Progress RunPipelines(id<MTLDevice> dev, const std::vector<std::string>& states, unsigned jobs,
-                      const std::function<void(const Progress&)>& tick, std::vector<uint64_t>* built);
+                      const std::function<void(const Progress&)>& tick, std::vector<uint64_t>* built,
+                      std::vector<uint64_t>* refused = nullptr);
 
 // The whole file; false (and out empty) if it cannot be read.
 bool ReadFile(const std::string& path, std::vector<uint8_t>* out);

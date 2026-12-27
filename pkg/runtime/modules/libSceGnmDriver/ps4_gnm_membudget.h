@@ -181,6 +181,15 @@ uint64_t ps4_gpumem_mem_total(void);
 void ps4_gpumem_format(char *buf, unsigned long size, const ps4_gpumem_sample *s, uint64_t wired_base,
                        const ps4_gpumem_policy *p);
 
+// What this process's memory consists of, as one line: the dirty (and swapped) bytes of its VM regions,
+// those in guest memory [guest, guest + guest_size) first (direct memory, which is shared with its
+// physical backing; other pages; of these the ones at guest addresses with nothing mapped, `unmapped`:
+// n sorted disjoint [start, end) ranges), then the largest VM tags (VM_MEMORY_*, <mach/vm_statistics.h>).
+void ps4_gpumem_map_line(char *buf, unsigned long size, const void *guest, uint64_t guest_size,
+                         const uint64_t (*unmapped)[2], uint64_t n);
+// Bytes of [lo, hi) that lie in the n sorted disjoint ranges.
+uint64_t ps4_gpumem_overlap(uint64_t lo, uint64_t hi, const uint64_t (*ranges)[2], uint64_t n);
+
 #ifdef __cplusplus
 }
 #endif
