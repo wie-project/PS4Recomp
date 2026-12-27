@@ -20,6 +20,7 @@
 #include <mach/mach_vm.h>
 #endif
 #include "ps4_gnm_resources.h"
+#include "ps4_gnm_mipskip.h"
 #include "ps4_hitch.h"
 
 #include <math.h>
@@ -1710,13 +1711,18 @@ uint32_t LevelsLeftOut(const ImageDesc& img) {
         const char* v = getenv("PS4_GNM_TEX_ALL_LEVELS");
         return v && v[0] == '1';
     }();
+    static const ps4gnm_mipskip::Policy skip =
+        ps4gnm_mipskip::ParsePolicy(getenv("PS4_GNM_TEX_MIP_SKIP"), getenv("PS4_GNM_TEX_MIP_SKIP_MIN"));
     // Block-compressed: nothing the GPU draws or stores into shares the texture. Levels of one 2D
     // surface follow each other in memory, the largest first.
-    if (all || !img.valid || !img.base_level || img.type != ImageType::Color2D ||
+    if (all || !img.valid || (!img.base_level && !skip.skip) || img.type != ImageType::Color2D ||
         img.mtl_texture_type != MTLTextureType2D || !img.tiled || !img.pixel.compressed || img.num_samples != 1)
         return 0;
     const uint32_t levels = std::min(std::min(img.num_levels, (uint32_t)kMaxMips), MaxMips(img.width, img.height, 1));
-    return img.base_level < levels ? img.base_level : 0;
+    const uint32_t streamed = img.base_level < levels ? img.base_level : 0;
+    // PS4_GNM_TEX_MIP_SKIP: the largest levels of big textures too (ps4_gnm_mipskip.h)
+    const uint32_t skipped = ps4gnm_mipskip::LevelsToSkip(skip, img.width, img.height, levels);
+    return std::max(streamed, skipped);
 }
 
 extern "C" int32_t sceKernelIsNeoMode(void);
@@ -3412,6 +3418,69 @@ void TextureCache::Clear() {
     }
     entries_.clear();
     guest_newer_n_.store(0, std::memory_order_relaxed);
+    std::vector<Entry*> parked;
+    parked_.TakeAll(&parked);
+    FreeParkedLocked(parked);
+}
+
+// ---- PS4_GNM_TEX_VOLATILE (ps4_gnm_texpark.h) ----
+bool TextureCache::ParkLocked(Entry* e) {
+    // only a plain sampled texture in shared memory: nothing else hangs off it
+    if (!park_cap_ || e->kind != Entry::Sampled || !e->tex || e->samples > 1 || e->alias || e->volume ||
+        e->volume_view || e->color_twin || e->tex.storageMode != MTLStorageModeShared || e->tex.parentTexture)
+        return false;
+    ReleaseTextureLocked(e->tex); // out of the residency set as a dropped one would be; the entry keeps the object
+    [e->tex setPurgeableState:MTLPurgeableStateVolatile];
+    parked_.Park(e->address, e->size, e->alloc_bytes, e);
+    park_stats_.parked++;
+    return true;
+}
+
+template <class Match>
+bool TextureCache::UnparkLocked(uint64_t address, Match match) {
+    Entry* e = nullptr;
+    if (!parked_.Take(address, [&](Entry* p) { return match(p); }, &e)) return false;
+    if ([e->tex setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty) {
+        // the system took its pages: same object, contents uploaded again
+        park_stats_.emptied++;
+        e->dirty = true;
+        e->cpu_digest_valid = false;
+    } else {
+        park_stats_.revived++;
+    }
+    e->readable_known = false; // the guest range may have been unmapped meanwhile
+    if (hooks_.created) hooks_.created(hooks_.ctx, e->tex);
+    TrackLocked(e, +1);
+    entries_.emplace(e->address, e);
+    return true;
+}
+
+void TextureCache::TrimParkedLocked() {
+    std::vector<Entry*> out;
+    parked_.Trim(park_cap_, &out);
+    park_stats_.trimmed += out.size();
+    FreeParkedLocked(out);
+}
+
+void TextureCache::DropParkedOverlappingLocked(uint64_t addr, uint64_t size) {
+    if (!parked_.Count()) return;
+    std::vector<Entry*> out;
+    parked_.TakeOverlapping(addr, size, &out);
+    park_stats_.written += out.size();
+    FreeParkedLocked(out);
+}
+
+void TextureCache::FreeParkedLocked(std::vector<Entry*>& v) {
+    for (Entry* e : v) delete e; // its texture left the residency set when it was parked
+    v.clear();
+}
+
+TextureCache::ParkStats TextureCache::GetParkStats() const {
+    TimedLock lk(mutex_);
+    ParkStats s = park_stats_;
+    s.count = parked_.Count();
+    s.bytes = parked_.Bytes();
+    return s;
 }
 
 void TextureCache::HintAddLocked(uint64_t addr, uint64_t size) const {
@@ -3449,6 +3518,16 @@ void TextureCache::TrackLocked(const Entry* e, int sign) {
         count.fetch_sub(1, std::memory_order_relaxed);
         bytes.fetch_sub(e->alloc_bytes, std::memory_order_relaxed);
     }
+    if (sampled) { // the guest's own bytes of the same levels, and the block-compressed share (MemStats)
+        const uint64_t guest = e->UploadBytes(), bc = e->surf.is_block ? e->alloc_bytes : 0;
+        if (sign > 0) {
+            sampled_guest_bytes_.fetch_add(guest, std::memory_order_relaxed);
+            sampled_bc_bytes_.fetch_add(bc, std::memory_order_relaxed);
+        } else {
+            sampled_guest_bytes_.fetch_sub(guest, std::memory_order_relaxed);
+            sampled_bc_bytes_.fetch_sub(bc, std::memory_order_relaxed);
+        }
+    }
 }
 
 void TextureCache::SetUse(uint64_t seq, uint64_t now_ns) {
@@ -3479,9 +3558,10 @@ TextureCache::EvictResult TextureCache::EvictSampled(const ps4_texcache_policy& 
         TrackLocked(it->second, -1);
         // work still using the texture keeps it alive: on Metal 3 its command buffer; on Metal 4 the
         // residency set until the removal's seq completed, and the part of each encoder that used it
-        DropEntryLocked(it->second);
+        if (!ParkLocked(it->second)) DropEntryLocked(it->second);
         entries_.erase(it);  // other iterators of the multimap stay valid
     }
+    if (park_cap_) TrimParkedLocked();
     r.count = n;
     r.bytes = freed;
     if (n) {
@@ -3498,6 +3578,8 @@ TextureCache::MemStats TextureCache::GetMemStats() const {
     m.gpu_count = gpu_count_.load(std::memory_order_relaxed);
     m.gpu_bytes = gpu_bytes_.load(std::memory_order_relaxed);
     m.cpu_uploads_skipped = cpu_uploads_skipped_.load(std::memory_order_relaxed);
+    m.sampled_guest_bytes = sampled_guest_bytes_.load(std::memory_order_relaxed);
+    m.sampled_bc_bytes = sampled_bc_bytes_.load(std::memory_order_relaxed);
     return m;
 }
 
@@ -3871,6 +3953,15 @@ id<MTLTexture> TextureCache::GetTextureForGpuRefresh(const ImageDesc& img, uint6
 
 void TextureCache::MarkStale(uint64_t address, id<MTLTexture> tex) {
     TimedLock lk(mutex_);
+    if (park_cap_ && parked_.Count()) {
+        Entry* p = nullptr;
+        if (parked_.Take(address, [&](Entry* c) { return c->tex == tex; }, &p)) {
+            park_stats_.written++;
+            std::vector<Entry*> one{p};
+            FreeParkedLocked(one);
+            return;
+        }
+    }
     auto range = entries_.equal_range(address);
     for (auto it = range.first; it != range.second; ++it)
         if (it->second->tex == tex) {
@@ -4477,17 +4568,23 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
 
     // 2) cached sampled texture with identical identity
     const uint64_t sub_epoch = cpu_submit_epoch_.load(std::memory_order_relaxed);
-    for (auto it = range.first; it != range.second; ++it) {
-        Entry* e = it->second;
-        if (e->kind != Entry::Sampled) continue;
-        if (e->mtl_format == img.pixel.mtl_format && e->tex_type == img.mtl_texture_type &&
+    const auto same_image = [&](const Entry* e) {
+        return e->mtl_format == img.pixel.mtl_format && e->tex_type == img.mtl_texture_type &&
             e->width == width && e->height == height && e->depth == depth && e->levels == levels &&
             e->first_level == img.first_level && e->layers == layers && e->swizzle == img.view_swizzle && e->surf.pitch == sd.pitch &&
             e->surf.tile_mode == sd.tile_mode && e->surf.is_pow2 == sd.is_pow2 &&
             e->surf.bpp == sd.bpp && e->surf.num_samples == sd.num_samples &&
             e->surf.width == sd.width && e->surf.height == sd.height && e->surf.depth == sd.depth &&
             e->surf.levels == sd.levels && e->surf.layers == sd.layers && e->surf.is_block == sd.is_block &&
-            e->surf.alt_tile == sd.alt_tile && e->surf.bank_swizzle == sd.bank_swizzle) {
+            e->surf.alt_tile == sd.alt_tile && e->surf.bank_swizzle == sd.bank_swizzle;
+    };
+    // PS4_GNM_TEX_VOLATILE: a parked copy of this image comes back as a cached entry (its contents checked below)
+    if (park_cap_ && parked_.Count() && UnparkLocked(img.address, same_image))
+        range = entries_.equal_range(img.address);
+    for (auto it = range.first; it != range.second; ++it) {
+        Entry* e = it->second;
+        if (e->kind != Entry::Sampled) continue;
+        if (same_image(e)) {
             // CPU-written linear textures (e.g. Scaleform glyph cache) change dynamically without GPU barriers
             if (e->surf.tile_mode == TileMode::DisplayLinearAligned ||
                 e->surf.tile_mode == TileMode::DisplayLinearGeneral) {
@@ -4831,6 +4928,7 @@ void TextureCache::InvalidateRange(uint64_t addr, uint64_t size, bool include_rt
     }
     TimedLock lk(mutex_);
     const uint64_t end = addr + size;
+    if (park_cap_) DropParkedOverlappingLocked(addr, size);
     auto invalidate_sampled = [&](Entry* e) {
         if (e->gpu_upload_epoch > write_epoch) return; // copied on the GPU after that write
         if (!e->dirty) NoteLookupChange(); // (the memo holds no dirty one)
@@ -4898,6 +4996,8 @@ void TextureCache::InvalidateWrites(std::vector<WriteRange>& w) {
     std::vector<uint64_t> max_end(n); // max end of w[0..i]
     for (size_t i = 0; i < n; ++i) max_end[i] = std::max(i ? max_end[i - 1] : 0, w[i].addr + w[i].size);
     TimedLock lk(mutex_);
+    if (park_cap_)
+        for (size_t i = 0; i < n; ++i) DropParkedOverlappingLocked(w[i].addr, w[i].size);
     for (auto& kv : entries_) {
         Entry* e = kv.second;
         if (e->kind != Entry::Sampled) continue;

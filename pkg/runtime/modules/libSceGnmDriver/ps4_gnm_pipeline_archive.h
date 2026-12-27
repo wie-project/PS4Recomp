@@ -40,7 +40,11 @@ void SetProtected(std::unordered_set<uint64_t> keys);
 constexpr size_t kBulkKeys = 128;
 constexpr int kPreparedFirst = 10000;
 // True if file number file_no with `keys` pipelines stays closed (bulk: PS4_GNM_PSO_BULK, or nullptr).
+// PS4_GNM_PSO_BULK=2 (set by PS4_LOW_MEMORY unless the word is set): every file stays closed, those of play too; a
+// pipeline the game asks for is looked up in its file on demand (Metal holds an open file's pipelines in memory:
+// 216 play files of 8 k pipelines took 0.8 GiB of heap).
 inline bool StaysClosed(int file_no, size_t keys, const char* bulk) {
+    if (bulk && bulk[0] == '2' && !bulk[1]) return true;
     return (file_no >= kPreparedFirst || keys > kBulkKeys) && !(bulk && bulk[0] == '1' && !bulk[1]);
 }
 // What an open file takes in memory, from measurements (a 43 MB file of 512 pipelines 240 MiB, a 12 MB one

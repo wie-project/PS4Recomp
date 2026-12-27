@@ -562,6 +562,7 @@ GuestContext *recomp_init_runtime(size_t guest_mem_sz, const uint8_t *elf_image,
 #include <stdatomic.h>
 #include <time.h>
 #include "recomp_vm_release.h"
+#include "recomp_guest_discard.h"
 extern volatile uint64_t g_ps4_videoout_flip_count;
 static uint8_t *g_watch_ptr;
 static size_t g_watch_len;
@@ -1227,6 +1228,42 @@ uint64_t recomp_vm_release_unmapped(GuestContext *ctx, uint64_t *cursor, size_t 
   return recomp_vm_release_step(ctx->process_ctx ? ctx->process_ctx : ctx, cursor, max);
 }
 
+static _Atomic int g_discard_on = -1; // PS4_GUEST_DISCARD, read once
+static _Atomic uint64_t g_discard_calls[RECOMP_DISCARD_SITES], g_discard_bytes[RECOMP_DISCARD_SITES];
+
+int recomp_guest_discard_on(void) {
+  int on = atomic_load_explicit(&g_discard_on, memory_order_relaxed);
+  if (on < 0) {
+    on = recomp_guest_discard_word(getenv("PS4_GUEST_DISCARD"));
+    atomic_store_explicit(&g_discard_on, on, memory_order_relaxed);
+  }
+  return on;
+}
+
+int recomp_guest_discard(GuestContext *ctx, uint64_t addr, uint64_t len, int site) {
+  if (!recomp_guest_discard_on() || !ctx || site < 0 || site >= RECOMP_DISCARD_SITES)
+    return 0;
+  GuestContext *proc = ctx->process_ctx ? ctx->process_ctx : ctx;
+  if (!proc->mem_base || len == 0 || addr >= proc->mem_size || len > proc->mem_size - addr)
+    return 1; // nothing of ours to give back (the old path did nothing either)
+  // from now on new mappings drop the renderer's buffers over them, as after recomp_vm_release_unmapped
+  atomic_store_explicit(&g_vm_releasing, true, memory_order_relaxed);
+  const uint64_t back = recomp_vm_drop_pages(proc->mem_base + addr, len);
+  atomic_fetch_add_explicit(&g_discard_calls[site], 1, memory_order_relaxed);
+  atomic_fetch_add_explicit(&g_discard_bytes[site], back, memory_order_relaxed);
+  // a range that stays mapped (decommit, part of a mapping, madvise): the renderer's buffers over it hold old pages
+  if (back && site != RECOMP_DISCARD_MUNMAP && ps4_gnm_guest_remapped)
+    ps4_gnm_guest_remapped(addr, len);
+  return 1;
+}
+
+void recomp_guest_discard_stats(uint64_t calls[RECOMP_DISCARD_SITES], uint64_t bytes[RECOMP_DISCARD_SITES]) {
+  for (int i = 0; i < RECOMP_DISCARD_SITES; i++) {
+    calls[i] = atomic_load_explicit(&g_discard_calls[i], memory_order_relaxed);
+    bytes[i] = atomic_load_explicit(&g_discard_bytes[i], memory_order_relaxed);
+  }
+}
+
 uint64_t recomp_vm_alloc_named_aligned(GuestContext *ctx, size_t size,
                                        size_t alignment, int prot, int flags,
                                        const char *name) {
@@ -1707,6 +1744,8 @@ int recomp_vm_free(GuestContext *ctx, uint64_t addr, size_t size) {
 
   for (size_t i = 0; i < k; i++) {
     ps4_direct_mem_on_unmap(proc, ranges[i].addr, ranges[i].size);
+    if (recomp_guest_discard(proc, ranges[i].addr, ranges[i].size, RECOMP_DISCARD_MUNMAP))
+      continue;
     if (proc->mem_base && ranges[i].addr + ranges[i].size <= proc->mem_size) {
 #if defined(__APPLE__) || defined(__linux__)
       madvise(proc->mem_base + ranges[i].addr, ranges[i].size, MADV_DONTNEED);

@@ -48,6 +48,8 @@ uint64_t recomp_vm_alloc_named_aligned(GuestContext *ctx, size_t size, size_t al
 uint64_t recomp_vm_alloc_fixed(GuestContext *ctx, uint64_t desired_addr, size_t size, int prot, int flags,
                                const char *name) { abort(); }
 int recomp_vm_free(GuestContext *ctx, uint64_t addr, size_t size) { abort(); }
+// PS4_GUEST_DISCARD (recomp_runtime.c) off, as by default: madvise keeps its own path
+int recomp_guest_discard(GuestContext *ctx, uint64_t addr, uint64_t len, int site) { return 0; }
 GuestVMExtent *recomp_vm_find(GuestContext *ctx, uint64_t addr) { abort(); }
 void shim_clock_gettime(GuestContext *ctx) { abort(); }
 void shim_gettimeofday(GuestContext *ctx) { abort(); }

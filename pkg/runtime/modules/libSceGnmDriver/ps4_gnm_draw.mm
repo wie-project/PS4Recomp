@@ -27,6 +27,7 @@
 #import <ImageIO/ImageIO.h>
 #import <CoreGraphics/CoreGraphics.h>
 
+#include "recomp_guest_discard.h"
 #include <dispatch/dispatch.h>
 #include <dirent.h>
 #include <time.h>
@@ -73,7 +74,9 @@
 #include "ps4_gnm_compute_hazard.h"
 #include "ps4_gnm_flat_hazard.h"
 #include "ps4_gnm_guest_window.h"
+#include <malloc/malloc.h>
 #include "ps4_gnm_membudget.h"
+#include "ps4_gnm_mipskip.h"
 #include "ps4_gnm_frame_gaps.h"
 #include "ps4_gnm_fast_fit.h"
 #include "ps4_gnm_pending_writes.h"
@@ -1754,7 +1757,12 @@ bool GuestAddressMapped(void* c, uint64_t addr) {
 // NULL page area (ps4_gnm_guest_window.h).
 // =====================================================================================
 const uint64_t kWindow = PS4_GNM_WINDOW_SIZE;
-const uint64_t kSubWindow = 16ull << 20;
+// PS4_GNM_WINDOW_MB: size of the shared window a small guest range is bound through (16 MiB; 4 MiB with PS4_LOW_MEMORY)
+static const uint64_t kSubWindow = [] {
+    ps4_lowmem_preset low{};
+    ps4_lowmem_preset_init(&low, ps4_gpumem_mem_total(), getenv("PS4_LOW_MEMORY"));
+    return ps4_gnm_subwindow_bytes(getenv("PS4_GNM_WINDOW_MB"), &low);
+}();
 const uint64_t kCrossWindowAlign = 2ull << 20;
 const uint64_t kAcctWindow = 2ull << 20;
 
@@ -1829,6 +1837,9 @@ struct GpuMem {
     // time Commit spends in SweepGuestWindows + EvictTextures (encoder thread writes, sampler reads)
     std::atomic<uint64_t> sweep_ns{0}, sweep_max_ns{0};
     std::atomic<uint64_t> refused_large{0}, refused_holes{0}, refused_written{0}, copies{0}, copy_bytes{0};
+    // system memory pressure (PS4_GNM_MEMPRESSURE): over-budget behaviour until this time (CLOCK_UPTIME_RAW ns)
+    std::atomic<uint64_t> pressure_until{0}, pressure_events{0};
+    uint64_t park_cap = 0; // PS4_GNM_TEX_VOLATILE (ps4_gnm_texpark.h): parked-bytes cap, 0 = off
 };
 GpuMem g_mem;
 // The texture cache as seen by the sampler thread (set once the cache exists).
@@ -1860,10 +1871,41 @@ void TakeGpuMemSample(ps4_gpumem_sample* s) {
 }
 
 void StartGpuMemSampler(uint64_t mem_size) {
+    // PS4_LOW_MEMORY=1|auto: defaults for 8 GB Macs; the explicit words below still win (ps4_gnm_membudget.h)
+    ps4_lowmem_preset low{};
+    ps4_lowmem_preset_init(&low, ps4_gpumem_mem_total(), getenv("PS4_LOW_MEMORY"));
+    char b_gpu[24], b_tex[24], b_idle[24], b_scrub[24];
+    const char* w_gpu = ps4_lowmem_pick(getenv("PS4_GNM_GPU_BUDGET_MB"), low.on, low.gpu_budget_mb, b_gpu, sizeof(b_gpu));
+    const char* w_tex = ps4_lowmem_pick(getenv("PS4_GNM_TEX_CACHE_MB"), low.on, low.tex_cache_mb, b_tex, sizeof(b_tex));
+    const char* w_idle = ps4_lowmem_pick(getenv("PS4_GNM_GPU_WINDOW_IDLE_S"), low.on, low.window_idle_s, b_idle, sizeof(b_idle));
+    const char* w_scrub = ps4_lowmem_pick(getenv("PS4_GNM_MEM_SCRUB"), low.on, low.scrub_s, b_scrub, sizeof(b_scrub));
     // the policy is needed by GuestBuffer even if the accounting below cannot start
-    ps4_gpumem_policy_init(&g_mem.policy, ps4_gpumem_mem_total(), getenv("PS4_GNM_GPU_BUDGET_PCT"),
-                           getenv("PS4_GNM_GPU_BUDGET_MB"), getenv("PS4_GNM_GPU_WINDOW_IDLE_S"));
-    ps4_texcache_policy_init(&g_mem.texpol, &g_mem.policy, getenv("PS4_GNM_TEX_CACHE_MB"), getenv("PS4_GNM_TEX_KEEP_MS"));
+    ps4_gpumem_policy_init(&g_mem.policy, ps4_gpumem_mem_total(), getenv("PS4_GNM_GPU_BUDGET_PCT"), w_gpu, w_idle);
+    ps4_texcache_policy_init(&g_mem.texpol, &g_mem.policy, w_tex, getenv("PS4_GNM_TEX_KEEP_MS"));
+    if (low.on)
+        fprintf(stderr, "[gnm-mem] low-memory mode: GPU budget %s MiB, texture cache %s MiB, windows idle %s s, scrub %s s\n",
+                w_gpu, w_tex, w_idle, w_scrub);
+    // PS4_GNM_MEMPRESSURE=1 (on with low-memory mode unless =0): system memory pressure acts like an exceeded budget
+    const char* pw = getenv("PS4_GNM_MEMPRESSURE");
+    if (pw ? (pw[0] == '1' && pw[1] == 0) : low.on) {
+        static dispatch_source_t s_press;
+        s_press = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+                                         DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN |
+                                             DISPATCH_MEMORYPRESSURE_CRITICAL,
+                                         dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+        if (s_press) {
+            dispatch_source_set_event_handler(s_press, ^{
+                const unsigned long lv = dispatch_source_get_data(s_press);
+                const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                const uint64_t until = ps4_gpumem_pressure_until(lv, now, g_mem.pressure_until.load());
+                g_mem.pressure_until.store(until);
+                g_mem.pressure_events.fetch_add(1, std::memory_order_relaxed);
+                RLog("gpumem-pressure", "[gnm-mem] system memory pressure level %lu: releasing for %.0f s", lv,
+                     until > now ? (until - now) / 1e9 : 0.0);
+            });
+            dispatch_resume(s_press);
+        }
+    }
     g_mem.tick = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (!ps4_gpumem_windows_init(&g_mem.wins, mem_size, kAcctWindow)) return;
     g_mem.wired_base = ps4_gpumem_wired_bytes();
@@ -1874,11 +1916,14 @@ void StartGpuMemSampler(uint64_t mem_size) {
     // reading it holds up page faults of the game for some milliseconds).
     const char* mv = getenv("PS4_GNM_MEM_MAP");
     const uint64_t map_s = mv ? strtoull(mv, nullptr, 10) : 0;
-    const char* sv = getenv("PS4_GNM_MEM_SCRUB");
+    const char* sv = w_scrub;
     const uint64_t scrub_s = sv ? strtoull(sv, nullptr, 10) : 0;
-    std::thread([period_s, map_s, scrub_s] {
+    const char* rv = getenv("PS4_GNM_HEAP_RELIEF");
+    const uint64_t relief_s = rv ? strtoull(rv, nullptr, 10) : (low.on ? 30 : 0);
+    std::thread([period_s, map_s, scrub_s, relief_s] {
         pthread_setname_np("gnm-mem");
-        uint64_t map_last = 0, scrub_last = 0, scrub_bytes = 0;
+        uint64_t map_last = 0, scrub_last = 0, scrub_bytes = 0, relief_last = 0;
+        bool was_pressed = false;
         ps4_gpumem_log_state log{};
         ps4_gpumem_budget_state budget{};
         uint64_t peak_charged = 0, peak_wired = 0, peak_tex = 0;
@@ -1897,7 +1942,12 @@ void StartGpuMemSampler(uint64_t mem_size) {
             char line[512];
             const int change = ps4_gpumem_budget_update(&budget, &g_mem.policy, charged);
             g_mem.charged.store(charged, std::memory_order_relaxed);
-            g_mem.over.store(budget.over != 0, std::memory_order_release);
+            const bool pressed = ps4_gpumem_effective_over(0, s.t_ns, g_mem.pressure_until.load(std::memory_order_relaxed));
+            g_mem.over.store(ps4_gpumem_effective_over(budget.over != 0, s.t_ns,
+                                                       g_mem.pressure_until.load(std::memory_order_relaxed)) != 0,
+                             std::memory_order_release);
+            if (pressed && !was_pressed && scrub_s) scrub_last = 0; // pressure began: give back unmapped-address pages now
+            was_pressed = pressed;
             if (change) {
                 ps4_gpumem_format(line, sizeof(line), &s, g_mem.wired_base, &g_mem.policy);
                 if (change > 0 && budget.times_over == 1)
@@ -1934,6 +1984,20 @@ void StartGpuMemSampler(uint64_t mem_size) {
                             (unsigned long long)tc->EvictedCount(), (unsigned long long)(tc->EvictedBytes() >> 20),
                             (unsigned long long)tc->EvictedGpuCount(), (unsigned long long)(tc->EvictedGpuBytes() >> 20),
                             (unsigned long long)ts.cpu_uploads_skipped);
+                    fprintf(stderr, "[gnm-mem] sampled formats: %llu MiB allocated for %llu MiB of guest bytes, "
+                                    "%llu MiB block-compressed\n",
+                            (unsigned long long)(ts.sampled_bytes >> 20), (unsigned long long)(ts.sampled_guest_bytes >> 20),
+                            (unsigned long long)(ts.sampled_bc_bytes >> 20));
+                    if (g_mem.park_cap) {
+                        const TextureCache::ParkStats ps = tc->GetParkStats();
+                        fprintf(stderr, "[gnm-mem] volatile textures: %llu parked (%llu MiB, cap %llu MiB); totals: parked %llu, "
+                                        "taken back %llu, purged by the system and re-created %llu, freed by writes %llu, "
+                                        "over the cap %llu\n",
+                                (unsigned long long)ps.count, (unsigned long long)(ps.bytes >> 20),
+                                (unsigned long long)(g_mem.park_cap >> 20), (unsigned long long)ps.parked,
+                                (unsigned long long)ps.revived, (unsigned long long)ps.emptied,
+                                (unsigned long long)ps.written, (unsigned long long)ps.trimmed);
+                    }
                 }
                 if (tc) {
                     const TextureCache::GpuOwnedStats go = tc->GetGpuOwnedStats(10000000000ull);
@@ -1941,6 +2005,15 @@ void StartGpuMemSampler(uint64_t mem_size) {
                                     "unused for 10 s\n",
                             (unsigned long long)go.superseded_count, (unsigned long long)(go.superseded_bytes >> 20),
                             (unsigned long long)go.idle_count, (unsigned long long)(go.idle_bytes >> 20));
+                }
+                if (recomp_guest_discard_on()) {
+                    uint64_t dc[RECOMP_DISCARD_SITES], db[RECOMP_DISCARD_SITES];
+                    recomp_guest_discard_stats(dc, db);
+                    fprintf(stderr, "[gnm-mem] guest discard: munmap %llu (%llu MiB), decommit %llu (%llu MiB), flexible %llu "
+                                    "(%llu MiB), madvise free %llu (%llu MiB)\n",
+                            (unsigned long long)dc[0], (unsigned long long)(db[0] >> 20), (unsigned long long)dc[1],
+                            (unsigned long long)(db[1] >> 20), (unsigned long long)dc[2], (unsigned long long)(db[2] >> 20),
+                            (unsigned long long)dc[3], (unsigned long long)(db[3] >> 20));
                 }
                 fprintf(stderr, "[gnm-mem] sweeps: %.1f ms total, longest %.2f ms since the last line\n",
                         g_mem.sweep_ns.exchange(0, std::memory_order_relaxed) / 1e6,
@@ -1968,6 +2041,13 @@ void StartGpuMemSampler(uint64_t mem_size) {
                     fprintf(stderr, "[gnm-mem] gave back %llu MiB of pages at unmapped guest addresses (%llu MiB in all; "
                                     "longest step %.2f ms)\n",
                             (unsigned long long)(bytes >> 20), (unsigned long long)(scrub_bytes >> 20), most / 1e6);
+            }
+            // PS4_GNM_HEAP_RELIEF=<seconds> (30 s with PS4_LOW_MEMORY): hand the malloc zones' freed pages back to the system
+            if (relief_s && s.t_ns - relief_last >= relief_s * 1000000000ull) {
+                relief_last = s.t_ns;
+                const size_t back = malloc_zone_pressure_relief(nullptr, 0);
+                if (back >= (32ull << 20))
+                    fprintf(stderr, "[gnm-mem] malloc gave back %llu MiB of freed pages\n", (unsigned long long)(back >> 20));
             }
             if (map_s && s.t_ns - map_last >= map_s * 1000000000ull) {
                 map_last = s.t_ns;
@@ -7735,7 +7815,7 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
         for (uint32_t k = 0; k < nb; ++k) {
             id<MTLTexture> v = nil;
             if (tex) {
-                const uint32_t base = img.base_level - img.first_level; // in the Metal texture
+                const uint32_t base = ps4gnm_mipskip::ViewBaseLevel(img.base_level, img.first_level); // in the Metal texture
                 uint32_t level = base, nlevels = img.NumViewLevels();
                 if (ib.mip_fallback_mode == 1) {
                     level = base + k;
@@ -12399,6 +12479,11 @@ bool Init(GuestContext* ctx) {
                                                                                   QOS_CLASS_USER_INTERACTIVE, 0))];
         S.tex = new TextureCache(S.dev, S.be->SideQueue(), proc->mem_base, proc->mem_size);
         S.tex->SetHooks(TextureCache::TextureHooks{nullptr, ResidentTexture, ReleasedTexture});
+        g_mem.park_cap = ps4gnm_texpark::CapBytes(getenv("PS4_GNM_TEX_VOLATILE"));
+        S.tex->SetParkCap(g_mem.park_cap);
+        if (g_mem.park_cap)
+            fprintf(stderr, "[gnm-mem] volatile textures: evicted sampled textures are kept purgeable (cap %llu MiB)\n",
+                    (unsigned long long)(g_mem.park_cap >> 20));
         S.tex->SetGpuCopyHook(TextureCache::GpuCopyHook{nullptr, AliasCopy, PreserveTexture, LayersToVolume, VolumeToLayers});
         if (ps4_metal_screen_get_device()) { // not under the replay: it never presents
             ps4_metal_screen_set_texture_hooks(ScreenTextureCreated, ScreenTextureReleased, nullptr);
@@ -12462,6 +12547,11 @@ bool Init(GuestContext* ctx) {
             long long mb_v = mb ? strtoll(mb, &mb_end, 10) : 0;
             if (!mb || mb_end == mb || *mb_end || mb_v <= 0 || mb_v > (1ll << 20)) mb_v = 384;
             const uint64_t budget = (uint64_t)mb_v << 20;
+            {   // PS4_LOW_MEMORY: no archive file opened at the start (ps4_gnm_pipeline_archive.h, PS4_GNM_PSO_BULK=2)
+                ps4_lowmem_preset lm{};
+                ps4_lowmem_preset_init(&lm, ps4_gpumem_mem_total(), getenv("PS4_LOW_MEMORY"));
+                if (lm.on) setenv("PS4_GNM_PSO_BULK", "2", 0);
+            }
             if (ps4gnm_pso_archive::Open(S.dev, S.msl_cache_dir, budget)) ps4gnm_pso_archive::StartPeriodicSave(300);
         }
         ps4gnm_shader_cache::Start(S.profile, S.msl);

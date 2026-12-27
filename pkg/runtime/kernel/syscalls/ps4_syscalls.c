@@ -5,6 +5,7 @@
 #include "ps4_net_core.h"
 #include "ps4_vfs.h"
 #include "recomp_runtime.h"
+#include "recomp_guest_discard.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -321,6 +322,12 @@ void shim_madvise(GuestContext *ctx) {
   size_t len = (size_t)ctx->rsi;
   int behav = (int)ctx->rdx;
 
+  // PS4_GUEST_DISCARD: the guest's MADV_FREE (5) lets the pages go (their contents may be lost); only the whole
+  // host pages inside the range (recomp_vm_drop_pages rounds inwards)
+  if (behav == 5 && recomp_guest_discard(ctx, addr, len, RECOMP_DISCARD_MADV_FREE)) {
+    ctx->rax = 0;
+    SHIM_RETURN();
+  }
   if (addr + len <= ctx->mem_size) {
 #if defined(MADV_DONTNEED)
     int host_behav = MADV_DONTNEED;
