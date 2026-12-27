@@ -65,6 +65,7 @@
 #include <mach-o/loader.h>
 
 #include "gcn_recompiler.h"
+#include "ps4_gnm_indirect_mode.h"
 #include "ps4_gnm_draw.h"
 #include "ps4_gnm_lod_stats.h"
 #include "ps4_gnm_completion_fence.h"
@@ -125,15 +126,12 @@ volatile int g_ps4_gnm_dump_request;
 extern "C" void ps4_host_quit(int code) __attribute__((noreturn));
 extern "C" int32_t sceKernelIsNeoMode(void);
 
-// gcn-recompiler's fit/gcn_fit.cpp. The definitions here are for a library without it: -2, and
-// PS4_GNM_FAST_FIT and PS4_GNM_FLAT_FAST=2 stay off.
-extern "C" __attribute__((weak, visibility("default"))) int gcn_shader_sharps_fit(const gcn_shader*, const uint32_t*, size_t) {
-    return -2;
-}
-extern "C" __attribute__((weak, visibility("default"))) int gcn_shader_build_flatbuf_simple(
-    const gcn_shader*, const uint32_t*, const uint8_t*, uint64_t, uint32_t*, size_t, gcn_observe_read_fn, void*) {
-    return -2;
-}
+// gcn-recompiler's fit/gcn_fit.cpp (always in libgcn_recompiler.a). Declarations only: a weak
+// definition here satisfied the reference, so the linker never took gcn_fit.o out of the archive
+// and PS4_GNM_FAST_FIT / PS4_GNM_FLAT_FAST=2 ran the -2 stand-ins.
+extern "C" int gcn_shader_sharps_fit(const gcn_shader*, const uint32_t*, size_t);
+extern "C" int gcn_shader_build_flatbuf_simple(const gcn_shader*, const uint32_t*, const uint8_t*, uint64_t, uint32_t*, size_t,
+                                               gcn_observe_read_fn, void*);
 
 namespace ps4draw {
 using namespace ps4gnm;
@@ -12444,7 +12442,7 @@ std::atomic<std::atomic<uint64_t>*> g_gpu_pages[2] = {};
 std::atomic<uint64_t> g_gpu_page_words{0}; // 64 pages each; the same value from every thread that sets it
 
 // The writes of queued work (MarkGpuPages), for IndirectRecordSettled. CP thread.
-static const bool g_indirect_final_on = getenv("PS4_GNM_INDIRECT_CPU_FINAL") != nullptr;
+static const bool g_indirect_final_on = ps4gnm_indirect_cpu_final_mode(getenv("PS4_GNM_INDIRECT_CPU_FINAL")) != 0;
 static GnmQueuedWrites& g_queued_writes = *new GnmQueuedWrites;
 
 static std::atomic<uint64_t>* GpuPages(GpuPageMap map) {
@@ -16218,6 +16216,14 @@ void DrawEncode(DrawRec& r) {
     }
     if (r.check) CheckFill(*r.check, table_stages, 2, r.table_snap, refreshed, args.name, args.index_base, args.count);
     if (refreshed && !RefreshVertexInputs(r, vs, vs_ud)) return;
+    // Indices the CPU reads (a RectList or triangle expansion, an emulated primitive, an unaligned
+    // index buffer) wait here for GPU work that writes them. Here, not with the hazards below: the
+    // drain ends the open pass, and the choice to join that pass (can_subsume_open) and the formats
+    // taken from it come after this point.
+    if (!indirect && args.indexed &&
+        (r.tri || (rs.raster.prim == PrimitiveType::RectList && vs->rect) || rs.raster.needs_emulation ||
+         ((args.index_base + (uint64_t)args.index_offset * (args.index_type == 1 ? 4 : 2)) & 3)))
+        SettleCpuIndices(args);
     {
 
         PassKey key;
@@ -16611,10 +16617,6 @@ void DrawEncode(DrawRec& r) {
             PrepareDepthCompanions(vs, vs_flat);
             if (ps) PrepareDepthCompanions(ps, ps_flat);
         }
-        if (!indirect && args.indexed &&
-            (rect || rs.raster.needs_emulation ||
-             ((args.index_base + (uint64_t)args.index_offset * (args.index_type == 1 ? 4 : 2)) & 3)))
-            SettleCpuIndices(args);
         const uint64_t arena_taken = S.arena.taken; // of the argument, index and capture memory below
         // ---- index data / primitive emulation
         MTLPrimitiveType prim = (MTLPrimitiveType)rs.raster.mtl_primitive;
@@ -18464,7 +18466,7 @@ void Dispatch(GuestContext* ctx, const uint32_t* regs, uint32_t dim_x, uint32_t 
         r.known_only_checked = g_fill_check && r.known;
         // PS4_GNM_INDIRECT_CPU_FINAL: the buffers this dispatch writes, before the encoder notes
         // them (IndirectRecordFinal's page check runs on this thread meanwhile)
-        static const bool mark_pages = getenv("PS4_GNM_INDIRECT_CPU_FINAL") != nullptr;
+        static const bool mark_pages = g_indirect_final_on;
         if (mark_pages && r.known && !r.known_only_checked)
             MarkGpuPages(r.known->addr, r.known->Bytes());
         else if (mark_pages)
@@ -19449,7 +19451,7 @@ template <class Describe> void PresentStats(Describe&& describe) {
             g_attachments = {};
         }
         g_pass_splits = {};
-        S.n_passes =S.n_depth_loads = S.n_cencs = S.n_cbarriers = S.n_cdisp = S.n_occl_splits = 0;
+        S.n_passes = S.n_depth_loads = S.n_cencs = S.n_cbarriers = S.n_cdisp = S.n_occl_splits = 0;
         S.n_occl_events = S.n_occl_draws = S.n_occl_missed = 0;
         {
             static GnmBackendStats last{};

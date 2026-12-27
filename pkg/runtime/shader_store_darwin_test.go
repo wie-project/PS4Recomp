@@ -29,7 +29,7 @@ func TestMetalShaderStore(t *testing.T) {
 	args := append([]string{"-std=c++17", "-fobjc-arc", "-O2", "-I" + filepath.Join(gcn, "include"),
 		"-Imodules/libSceGnmDriver", "-Icore", source,
 		"modules/libSceGnmDriver/ps4_gnm_library_store.mm", "modules/libSceGnmDriver/ps4_gnm_shader_cache.mm"}, libs...)
-	cmd := exec.Command(clang, append(args, "-framework", "Metal", "-framework", "Foundation", "-o", bin)...)
+	cmd := exec.Command(clang, append(args, "-framework", "Metal", "-framework", "Foundation", "-lz", "-o", bin)...)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build native Metal regression: %v\n%s", err, out)
 	}

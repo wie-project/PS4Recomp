@@ -197,6 +197,20 @@ public:
         if (direct_) return inner_->Barrier(after, before, scope);
         ring_.Reserve(kBarrier, scope, 0, 1)[0] = (uint64_t)after << 32 | before;
     }
+    // What the open pass's shaders store and its draws write (Metal 4 decides store actions and the
+    // next pass's waits from them): in order with the draws, so through the ring.
+    void NoteFragmentStores() override {
+        if (direct_) return inner_->NoteFragmentStores();
+        ring_.Reserve(kNoteFragmentStores, 0, 0, 0);
+    }
+    void NoteVertexStores() override {
+        if (direct_) return inner_->NoteVertexStores();
+        ring_.Reserve(kNoteVertexStores, 0, 0, 0);
+    }
+    void NotePassWrites(uint32_t bits) override {
+        if (direct_) return inner_->NotePassWrites(bits);
+        ring_.Reserve(kNotePassWrites, 0, 0, 1)[0] = bits;
+    }
     // Metal 4 orders guest windows that alias by its encoder-start barriers: no fence (Metal4Backend).
     uint64_t AccessFence() override { return 0; }
     void WaitAccessFence(uint64_t) override {}
@@ -353,6 +367,7 @@ private:
         kCopyRegion, kCopyToBuffer, kCopyFromBuffer,
         kMakeResident, kEvict, kFrameEnd,
         kBindBuffer, kBindBufferOffset, kBindBytes, kBindTexture, kBindSampler, kUseResource,
+        kNoteFragmentStores, kNoteVertexStores, kNotePassWrites,
     };
     struct Copy {
         MTLOrigin src_origin{}, dst_origin{};
@@ -566,6 +581,9 @@ private:
         case kDispatchThreads: be.DispatchThreads(Read<MTLSize>(p), Read<MTLSize>(p + Words(sizeof(MTLSize)))); break;
         case kDispatchIndirect: be.DispatchIndirect(Obj(p[0]), p[1], Read<MTLSize>(p + 2)); break;
         case kBarrier: be.Barrier((uint32_t)(p[0] >> 32), (uint32_t)p[0], c.a); break;
+        case kNoteFragmentStores: be.NoteFragmentStores(); break;
+        case kNoteVertexStores: be.NoteVertexStores(); break;
+        case kNotePassWrites: be.NotePassWrites((uint32_t)p[0]); break;
         case kBeginCmd:
             be.BeginCmd((GnmCmdTarget)c.a, Obj(p[0]), c.b != 0);
             Release(p[0]);
