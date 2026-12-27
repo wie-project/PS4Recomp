@@ -21,6 +21,7 @@
 #include <string>
 #include <vector>
 
+#include "archive_probe.h"
 #include "ps4_gnm_compile_options.h"
 #include "ps4_gnm_guest_record.h"
 #include "ps4_gnm_library_store.h"
@@ -1095,7 +1096,7 @@ int main(int argc, char** argv) {
     if (argc < 2) return 2;
     g_dir = argv[1];
     @autoreleasepool {
-        if (!Dev()) return 77;
+        if (!Dev() || !DeviceKeepsBinaryArchives(Dev())) return 77;
         if (argc > 2) ArchiveChild(g_dir, argv[2]);
         const struct {
             const char* name;

@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "archive_probe.h"
 #include "ps4_gnm_compile_options.h"
 #include "ps4_gnm_library_store.h"
 #include "ps4_gnm_pipeline_archive.h"
@@ -268,7 +269,7 @@ int main(int argc, char** argv) {
     if (argc == 3) {
         @autoreleasepool {
             id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-            if (!dev) return 77;
+            if (!dev || !DeviceKeepsBinaryArchives(dev)) return 77;
             if (!strcmp(argv[2], "killed")) TestKilled(dev, argv[1]);
             else if (!strcmp(argv[2], "next")) TestNextStart(dev, argv[1]);
             else if (!strcmp(argv[2], "quit")) TestQuit(dev, argv[1]);
@@ -278,6 +279,7 @@ int main(int argc, char** argv) {
     }
     if (argc != 2) return 2;
     @autoreleasepool {
+        if (!DeviceKeepsBinaryArchives(MTLCreateSystemDefaultDevice())) return 77;
         TestKinds();
         TestPack();
         TestInterface();
