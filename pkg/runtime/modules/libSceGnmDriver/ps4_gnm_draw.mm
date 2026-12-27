@@ -27,6 +27,7 @@
 #import <ImageIO/ImageIO.h>
 #import <CoreGraphics/CoreGraphics.h>
 
+#include "recomp_guest_discard.h"
 #include <dispatch/dispatch.h>
 #include <dirent.h>
 #include <time.h>
@@ -1838,6 +1839,7 @@ struct GpuMem {
     std::atomic<uint64_t> refused_large{0}, refused_holes{0}, refused_written{0}, copies{0}, copy_bytes{0};
     // system memory pressure (PS4_GNM_MEMPRESSURE): over-budget behaviour until this time (CLOCK_UPTIME_RAW ns)
     std::atomic<uint64_t> pressure_until{0}, pressure_events{0};
+    uint64_t park_cap = 0; // PS4_GNM_TEX_VOLATILE (ps4_gnm_texpark.h): parked-bytes cap, 0 = off
 };
 GpuMem g_mem;
 // The texture cache as seen by the sampler thread (set once the cache exists).
@@ -1982,6 +1984,20 @@ void StartGpuMemSampler(uint64_t mem_size) {
                             (unsigned long long)tc->EvictedCount(), (unsigned long long)(tc->EvictedBytes() >> 20),
                             (unsigned long long)tc->EvictedGpuCount(), (unsigned long long)(tc->EvictedGpuBytes() >> 20),
                             (unsigned long long)ts.cpu_uploads_skipped);
+                    fprintf(stderr, "[gnm-mem] sampled formats: %llu MiB allocated for %llu MiB of guest bytes, "
+                                    "%llu MiB block-compressed\n",
+                            (unsigned long long)(ts.sampled_bytes >> 20), (unsigned long long)(ts.sampled_guest_bytes >> 20),
+                            (unsigned long long)(ts.sampled_bc_bytes >> 20));
+                    if (g_mem.park_cap) {
+                        const TextureCache::ParkStats ps = tc->GetParkStats();
+                        fprintf(stderr, "[gnm-mem] volatile textures: %llu parked (%llu MiB, cap %llu MiB); totals: parked %llu, "
+                                        "taken back %llu, purged by the system and re-created %llu, freed by writes %llu, "
+                                        "over the cap %llu\n",
+                                (unsigned long long)ps.count, (unsigned long long)(ps.bytes >> 20),
+                                (unsigned long long)(g_mem.park_cap >> 20), (unsigned long long)ps.parked,
+                                (unsigned long long)ps.revived, (unsigned long long)ps.emptied,
+                                (unsigned long long)ps.written, (unsigned long long)ps.trimmed);
+                    }
                 }
                 if (tc) {
                     const TextureCache::GpuOwnedStats go = tc->GetGpuOwnedStats(10000000000ull);
@@ -1989,6 +2005,15 @@ void StartGpuMemSampler(uint64_t mem_size) {
                                     "unused for 10 s\n",
                             (unsigned long long)go.superseded_count, (unsigned long long)(go.superseded_bytes >> 20),
                             (unsigned long long)go.idle_count, (unsigned long long)(go.idle_bytes >> 20));
+                }
+                if (recomp_guest_discard_on()) {
+                    uint64_t dc[RECOMP_DISCARD_SITES], db[RECOMP_DISCARD_SITES];
+                    recomp_guest_discard_stats(dc, db);
+                    fprintf(stderr, "[gnm-mem] guest discard: munmap %llu (%llu MiB), decommit %llu (%llu MiB), flexible %llu "
+                                    "(%llu MiB), madvise free %llu (%llu MiB)\n",
+                            (unsigned long long)dc[0], (unsigned long long)(db[0] >> 20), (unsigned long long)dc[1],
+                            (unsigned long long)(db[1] >> 20), (unsigned long long)dc[2], (unsigned long long)(db[2] >> 20),
+                            (unsigned long long)dc[3], (unsigned long long)(db[3] >> 20));
                 }
                 fprintf(stderr, "[gnm-mem] sweeps: %.1f ms total, longest %.2f ms since the last line\n",
                         g_mem.sweep_ns.exchange(0, std::memory_order_relaxed) / 1e6,
@@ -12286,6 +12311,11 @@ bool Init(GuestContext* ctx) {
                                                                                   QOS_CLASS_USER_INTERACTIVE, 0))];
         S.tex = new TextureCache(S.dev, S.be->SideQueue(), proc->mem_base, proc->mem_size);
         S.tex->SetHooks(TextureCache::TextureHooks{nullptr, ResidentTexture, ReleasedTexture});
+        g_mem.park_cap = ps4gnm_texpark::CapBytes(getenv("PS4_GNM_TEX_VOLATILE"));
+        S.tex->SetParkCap(g_mem.park_cap);
+        if (g_mem.park_cap)
+            fprintf(stderr, "[gnm-mem] volatile textures: evicted sampled textures are kept purgeable (cap %llu MiB)\n",
+                    (unsigned long long)(g_mem.park_cap >> 20));
         S.tex->SetGpuCopyHook(TextureCache::GpuCopyHook{nullptr, AliasCopy, PreserveTexture, LayersToVolume, VolumeToLayers});
         if (ps4_metal_screen_get_device()) { // not under the replay: it never presents
             ps4_metal_screen_set_texture_hooks(ScreenTextureCreated, ScreenTextureReleased, nullptr);

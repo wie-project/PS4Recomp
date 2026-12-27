@@ -84,6 +84,8 @@ bool recomp_vm_split_extent_at(GuestContext *proc, uint64_t at) { return true; }
 GuestVMExtent *recomp_vm_find(GuestContext *ctx, uint64_t addr) { return NULL; }
 void recomp_vm_note_change(void) {}
 int recomp_vm_pool_set_committed(GuestContext *ctx, uint64_t addr, size_t size, bool committed) { return 0; }
+// PS4_GUEST_DISCARD (recomp_runtime.c) off, as by default: the callers keep their own path
+int recomp_guest_discard(GuestContext *ctx, uint64_t addr, uint64_t len, int site) { return 0; }
 
 static GuestContext *g_ctx;
 

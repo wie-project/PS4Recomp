@@ -1,4 +1,5 @@
 #include "ps4_direct_mem.h"
+#include "recomp_guest_discard.h"
 #include "ps4_hitch.h"
 #include "ps4_kernel_sys.h"
 #include <stdio.h>
@@ -946,7 +947,7 @@ int sceKernelMemoryPoolDecommit(GuestContext *ctx, void *addr, size_t len, int f
     if (!ctx || !addr || len == 0) return -EINVAL;
     GuestContext *proc = ctx->process_ctx ? ctx->process_ctx : ctx;
     uint64_t vaddr = (uint64_t)addr;
-    if (proc->mem_base && vaddr + len <= proc->mem_size) {
+    if (!recomp_guest_discard(proc, vaddr, len, RECOMP_DISCARD_DECOMMIT) && proc->mem_base && vaddr + len <= proc->mem_size) {
 #if defined(__APPLE__) || defined(__linux__)
         madvise(proc->mem_base + vaddr, len, MADV_DONTNEED);
 #endif

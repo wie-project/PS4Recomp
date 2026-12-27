@@ -40,6 +40,7 @@
 #endif
 
 #include "ps4_gnm_membudget.h"
+#include "ps4_gnm_texpark.h"
 #include "ps4_gnm_capture.h"
 #include "ps4_gnm_gpu_opt.h"
 
@@ -1071,6 +1072,9 @@ public:
         uint64_t sampled_count = 0, sampled_bytes = 0; // detiled from guest memory (re-creatable)
         uint64_t gpu_count = 0, gpu_bytes = 0;         // render targets, depth, storage (GPU-owned)
         uint64_t cpu_uploads_skipped = 0;              // unchanged sampled binds skipped after submission invalidation
+        // sampled: the guest bytes of the levels held (same levels as sampled_bytes; > sampled_bytes by far would
+        // mean a wider format than the guest's), and the allocated bytes of block-compressed ones
+        uint64_t sampled_guest_bytes = 0, sampled_bc_bytes = 0;
     };
     MemStats GetMemStats() const;
 
@@ -1118,6 +1122,16 @@ public:
         uint64_t count = 0, bytes = 0;
     };
     EvictResult EvictSampled(const ps4_texcache_policy& p, bool gpu_over, uint64_t now_ns, uint64_t completed_seq);
+    // PS4_GNM_TEX_VOLATILE (ps4_gnm_texpark.h): evicted sampled textures are parked volatile instead of freed, up to
+    // cap bytes (0: off, the default). Set once, before the first lookup.
+    void SetParkCap(uint64_t cap_bytes) { park_cap_ = cap_bytes; }
+    struct ParkStats {
+        uint64_t count = 0, bytes = 0;     // parked now
+        uint64_t parked = 0, revived = 0;  // totals: parked, taken back with their contents
+        uint64_t emptied = 0;              // taken back after the system purged them (uploaded again)
+        uint64_t written = 0, trimmed = 0; // freed: a known write over them, over the cap
+    };
+    ParkStats GetParkStats() const;
     // GPU-owned surfaces: how many are superseded (see EvictSuperseded) and how many were not
     // looked up for idle_ns. Takes the lock and walks the GPU-owned entries.
     struct GpuOwnedStats {
@@ -1210,6 +1224,16 @@ private:
     static id<MTLTexture> AliasCopy(const Entry* e);
     // deletes e after reporting its texture and its alias copy released
     void DropEntryLocked(Entry* e);
+    // PS4_GNM_TEX_VOLATILE
+    bool ParkLocked(Entry* e); // false: not parkable (or off), the caller drops it
+    template <class Match>
+    bool UnparkLocked(uint64_t address, Match match);
+    void TrimParkedLocked();
+    void DropParkedOverlappingLocked(uint64_t addr, uint64_t size);
+    void FreeParkedLocked(std::vector<Entry*>& v);
+    uint64_t park_cap_ = 0;
+    ps4gnm_texpark::ParkList<Entry*> parked_;
+    ParkStats park_stats_;
     std::vector<id<MTLTexture>> retired_;
     std::atomic<bool> retired_pending_{false};
 
@@ -1242,6 +1266,7 @@ private:
     uint64_t gpu_version_ = 0;
     mutable uint64_t gpu_index_version_ = ~0ull;
     std::atomic<uint64_t> sampled_count_{0}, sampled_bytes_{0}, gpu_count_{0}, gpu_bytes_{0};
+    std::atomic<uint64_t> sampled_guest_bytes_{0}, sampled_bc_bytes_{0};
     std::atomic<uint64_t> cpu_submit_epoch_{1}, cpu_uploads_skipped_{0};
     std::atomic<uint64_t> lookup_version_{1};
     const void* last_sampled_ = nullptr; // an Entry

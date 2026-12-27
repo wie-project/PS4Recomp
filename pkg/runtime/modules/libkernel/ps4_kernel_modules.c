@@ -2,6 +2,7 @@
 // sceKernelReleaseFlexibleMemory.
 #include "ps4_sysmodule.h"
 #include "recomp_runtime.h"
+#include "recomp_guest_discard.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -106,7 +107,7 @@ void shim_sceKernelReleaseFlexibleMemory(GuestContext *ctx) {
         uint64_t page = (uint64_t)getpagesize();
         uint64_t start = (addr + page - 1) & ~(page - 1);
         uint64_t end = (addr + len) & ~(page - 1);
-        if (end > start) {
+        if (end > start && !recomp_guest_discard(ctx, start, end - start, RECOMP_DISCARD_FLEXIBLE)) {
             madvise(ctx->mem_base + start, (size_t)(end - start), MADV_FREE);
         }
     }
