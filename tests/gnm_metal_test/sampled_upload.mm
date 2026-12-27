@@ -149,6 +149,101 @@ static void CheckSubmissionRefresh(id<MTLDevice> device, id<MTLCommandQueue> que
     Check(found, "a CPU write between the digest's samples was never found");
 }
 
+// A memo of sampled lookups (the renderer's TexMemo) keeps a texture while LookupVersion stays: it
+// must change with everything that makes the next lookup return another texture or read guest memory
+// again, and not with plain lookups, or the memo never answers.
+static void CheckLookupVersion(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+    using namespace ps4gnm;
+    std::vector<uint8_t> memory(1 << 20, 3);
+    TextureCache cache(device, queue, memory.data(), memory.size());
+    ImageDesc image;
+    image.valid = true; image.address = 65536;
+    image.width = image.height = image.pitch = 64;
+    image.tile_mode = TileMode::Thin1DThin;
+    image.type = ImageType::Color2D; image.mtl_texture_type = MTLTextureType2D;
+    image.dfmt = DataFormat::Format8_8_8_8; image.nfmt = NumberFormat::Unorm;
+    image.pixel = GetPixelFormat(image.dfmt, image.nfmt);
+    SurfaceLayout layout;
+    Check(ComputeSurfaceLayout(image.ToSurfaceDesc(), &layout), "lookup layout unavailable");
+    const uint64_t end = image.address + layout.total_size;
+    id<MTLTexture> tex = cache.GetTexture(image);
+    Check(tex && cache.GetTexture(image) == tex && cache.LastSampled(), "a CPU texture found again can be kept");
+    const void* entry = cache.LastSampled();
+    uint64_t v = cache.LookupVersion();
+    for (int i = 0; i < 3; ++i) Check(cache.GetTexture(image) == tex && cache.LastSampled() == entry, "same entry");
+    cache.TouchSampled(entry);
+    cache.InvalidateRange(end, 16);
+    cache.InvalidateRange(image.address - 16, 16);
+    Check(cache.LookupVersion() == v, "lookups and writes beside the texture change nothing");
+    const auto changes = [&](const char* what, auto&& f) {
+        const uint64_t before = cache.LookupVersion();
+        f();
+        Check(cache.LookupVersion() != before, what);
+        Check(cache.GetTexture(image) != nil, "sampled texture missing");
+        const uint64_t settled = cache.LookupVersion();
+        cache.GetTexture(image);
+        Check(cache.LookupVersion() == settled, "a lookup after the change changed it again");
+    };
+    changes("CPU write into the texture", [&] { cache.InvalidateRange(image.address + 100, 4); });
+    changes("GPU write into the texture", [&] {
+        std::vector<TextureCache::WriteRange> w = {{end - 4, 64, 1}};
+        cache.InvalidateWrites(w);
+    });
+    changes("a new submission", [&] { cache.InvalidateRange(0, memory.size(), false, ~0ull); });
+    changes("marked stale", [&] { cache.MarkStale(image.address, tex); });
+    ImageDesc linear = image;
+    linear.address = 262144;
+    linear.tile_mode = TileMode::DisplayLinearAligned;
+    changes("another texture made", [&] { cache.GetTexture(linear); });
+    Check(cache.GetTexture(linear) && !cache.LastSampled(), "a linear texture is looked at at every lookup");
+    Check(cache.GetTexture(image) && cache.LastSampled(), "the tiled one can still be kept");
+    changes("a GPU-owned surface made over the texture", [&] { cache.GetStorageTexture(image); });
+    Check(cache.GetTexture(image) && !cache.LastSampled() && cache.OverlapsGpuTexture(image.address, 16),
+          "a GPU-owned surface is not kept");
+    v = cache.LookupVersion();
+    cache.Clear();
+    Check(cache.LookupVersion() != v, "dropped textures");
+}
+
+// The render state memo decodes again when any register DecodeRenderState reads changed, and gives
+// what a decode gives.
+static void CheckRenderStateMemo() {
+    using namespace ps4gnm;
+    std::vector<uint32_t> regs(0x10000);
+    for (uint32_t i = 0; i < regs.size(); ++i) regs[i] = i * 2654435761u >> 7;
+    regs[reg::VGT_PRIMITIVE_TYPE] = 4;
+    RenderStateMemo memo;
+    RenderState a, b;
+    memo.Decode(regs.data(), &a);
+    memo.Decode(regs.data(), &a);
+    Check(memo.Decodes() == 1, "unchanged registers are decoded once");
+    regs[0xA102] ^= 5; // VGT_INDX_OFFSET
+    regs[0x2C4C] ^= 5; // a user SGPR
+    memo.Decode(regs.data(), &a);
+    Check(memo.Decodes() == 1, "registers the render state does not read do not count");
+    uint64_t decodes = 1;
+    const auto changed = [&](uint32_t r) {
+        regs[r] ^= 1;
+        memo.Decode(regs.data(), &a);
+        Check(memo.Decodes() == ++decodes, "a changed register is decoded");
+        DecodeRenderState(regs.data(), &b);
+        Check(a.color_mode == b.color_mode && a.depth.z_read_address == b.depth.z_read_address &&
+                  a.raster.prim == b.raster.prim && a.num_viewports == b.num_viewports &&
+                  a.render_width == b.render_width && a.render_height == b.render_height &&
+                  a.ds.depth_test == b.ds.depth_test && a.ds.depth_compare == b.ds.depth_compare &&
+                  memcmp(a.blend_constants, b.blend_constants, sizeof(a.blend_constants)) == 0,
+              "the memo's render state is a decode's");
+        for (uint32_t i = 0; i < kNumColorBuffers; ++i)
+            Check(memcmp(a.color[i].regs, b.color[i].regs, sizeof(a.color[i].regs)) == 0 &&
+                      a.color[i].address == b.color[i].address && a.color[i].target_mask == b.color[i].target_mask &&
+                      a.color[i].shader_mask == b.color[i].shader_mask && a.blend[i].raw == b.blend[i].raw,
+                  "its color targets too");
+    };
+    for (uint32_t r = 0xA000; r < reg::CB_COLOR0_BASE + reg::CB_COLOR_STRIDE * kNumColorBuffers; ++r)
+        if (r != 0xA102) changed(r);
+    changed(reg::VGT_PRIMITIVE_TYPE);
+}
+
 int main() {
     @autoreleasepool {
         using namespace ps4gnm;
@@ -211,6 +306,8 @@ int main() {
         CheckMipsAndSlices(device, queue);
         CheckRangeInvalidation(device, queue);
         CheckSubmissionRefresh(device, queue);
+        CheckLookupVersion(device, queue);
+        CheckRenderStateMemo();
         printf("sampled texture CPU updates reached GPU readers (%.3f ms uploading)\n", upload_ms);
     }
 }

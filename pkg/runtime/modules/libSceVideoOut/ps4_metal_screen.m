@@ -27,6 +27,9 @@
 
 static void metal_screen_open_settings(void);
 
+// ps4_host_quit: the window goes at once, the caches are saved behind it.
+void ps4_metal_screen_hide_for_quit(void);
+
 @interface PS4ScreenDelegate : NSObject <NSWindowDelegate, NSApplicationDelegate>
 @end
 
@@ -90,6 +93,15 @@ static void window_place_check(void) {
     fprintf(stderr, "[metal-screen] window was at %.0f,%.0f (%.0fx%.0f): moved back to %.0f,%.0f\n", f.origin.x, f.origin.y,
             f.size.width, f.size.height, g_window_want.origin.x, g_window_want.origin.y);
     [g_window setFrame:g_window_want display:YES];
+}
+
+void ps4_metal_screen_hide_for_quit(void) {
+    if ([NSThread isMainThread]) {
+        [g_window orderOut:nil];
+        [CATransaction flush];
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{ [g_window orderOut:nil]; });
+    }
 }
 static PS4MetalView *g_view = nil;
 static CAMetalLayer *g_metalLayer = nil;

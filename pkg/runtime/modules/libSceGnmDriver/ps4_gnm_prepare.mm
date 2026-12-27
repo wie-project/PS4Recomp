@@ -196,7 +196,7 @@ bool Prepare(Context& c, const Text& t, const ps4gnm_lib_store::Key& key) {
 } // namespace
 
 Progress Run(id<MTLDevice> dev, const std::vector<uint8_t>& pack, unsigned jobs, size_t limit,
-             const std::function<void(const Progress&)>& tick) {
+             const std::function<void(const Progress&)>& tick, bool seen) {
     namespace ls = ps4gnm_lib_store;
     // where each text starts: the texts themselves are read one per thread
     std::vector<size_t> at;
@@ -204,7 +204,7 @@ Progress Run(id<MTLDevice> dev, const std::vector<uint8_t>& pack, unsigned jobs,
         Text t;
         for (size_t p = 0, q = 0; NextText(pack.data(), pack.size(), &p, &t) && (!limit || at.size() < limit); q = p) at.push_back(q);
     }
-    ls::SetPreparing(true);
+    ls::SetPreparing(!seen);
     Progress pr;
     pr.total = at.size();
     Context c;
@@ -356,6 +356,46 @@ Progress RunPipelines(id<MTLDevice> dev, const std::vector<std::string>& states,
     read();
     if (tick) tick(pr);
     return pr;
+}
+
+uint32_t KindOf(const std::string& msl) {
+    if (msl.find("\nkernel void main0(") != std::string::npos) return kCompute;
+    if (msl.find("\nvertex void main0(") != std::string::npos) return kCapture; // writes a buffer, no position
+    // a function attribute may precede the stage ("[[early_fragment_tests]] fragment ...")
+    for (size_t at = 0; (at = msl.find(" main0(", at)) != std::string::npos; ++at) {
+        const size_t nl = msl.rfind('\n', at);
+        const std::string line = msl.substr(nl == std::string::npos ? 0 : nl + 1, at - (nl == std::string::npos ? 0 : nl + 1));
+        if (line.find("fragment ") != std::string::npos) return kPixel;
+        if (line.find("vertex ") != std::string::npos) return kVertex;
+        if (line.find("kernel ") != std::string::npos) return kCompute;
+    }
+    return 0;
+}
+
+std::vector<uint8_t> MissingTexts(const std::string& msl_dir) {
+    namespace ls = ps4gnm_lib_store;
+    std::vector<uint8_t> pack, text;
+    std::vector<std::string> names;
+    if (DIR* d = opendir(msl_dir.c_str())) {
+        while (dirent* de = readdir(d))
+            if (strlen(de->d_name) == 22 && !strcmp(de->d_name + 16, ".metal")) names.push_back(de->d_name);
+        closedir(d);
+    }
+    std::unordered_map<uint64_t, bool> have;
+    if (DIR* d = opendir(ls::Dir().c_str())) {
+        while (dirent* de = readdir(d))
+            if (ls::Key k; ls::ParseFileName(de->d_name, &k)) have[k.h1] = true;
+        closedir(d);
+    }
+    for (const std::string& n : names) {
+        if (have.count(strtoull(n.substr(0, 16).c_str(), nullptr, 16)) || !ReadFile(msl_dir + "/" + n, &text)) continue;
+        const uint32_t kind = KindOf(std::string(text.begin(), text.end()));
+        if (!kind) continue;
+        const uint32_t h[3] = {kPackMagic, kind, (uint32_t)text.size()};
+        pack.insert(pack.end(), (const uint8_t*)h, (const uint8_t*)h + sizeof(h));
+        pack.insert(pack.end(), text.begin(), text.end());
+    }
+    return pack;
 }
 
 bool ReadFile(const std::string& path, std::vector<uint8_t>* out) {

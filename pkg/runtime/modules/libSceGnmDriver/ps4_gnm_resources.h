@@ -758,6 +758,24 @@ uint64_t HtileSliceBytes(uint32_t pitch, uint32_t height, uint32_t pipes, bool l
 // the metadata layout is not known for.
 uint64_t DepthHtileSliceBytes(const DepthTarget& d, bool neo_mode);
 void DecodeRenderState(const uint32_t* regs, RenderState* out);
+// DecodeRenderState with the last result kept: most draws change none of the registers it reads, and
+// comparing those costs less than decoding them again. One thread at a time.
+class RenderStateMemo {
+public:
+    void Decode(const uint32_t* regs, RenderState* out);
+    uint64_t Decodes() const { return decodes_; }
+
+private:
+    // DecodeRenderState reads the context registers up to the last color target's and the primitive
+    // type. VGT_INDX_OFFSET, between them, is not read and changes with many draws.
+    static constexpr uint32_t kFirst = 0xA000, kEnd = reg::CB_COLOR0_BASE + reg::CB_COLOR_STRIDE * kNumColorBuffers,
+                              kIndxOffset = 0xA102;
+    bool valid_ = false;
+    uint32_t prim_ = 0;
+    uint32_t ctx_[kEnd - kFirst];
+    RenderState rs_;
+    uint64_t decodes_ = 0;
+};
 void PrintRenderState(const RenderState& rs, FILE* f, bool verbose = false);
 
 #ifdef __OBJC__
@@ -1003,6 +1021,16 @@ public:
 
     // True if [addr, addr+size) overlaps a GPU-owned (render target / storage) texture.
     bool OverlapsGpuTexture(uint64_t addr, uint64_t size) const;
+    // For a memo of sampled texture lookups (ps4_gnm_draw.mm, TexMemo). Changes whenever a lookup of
+    // a CPU texture might return another texture or have to look at guest memory again: an entry
+    // made, replaced or dropped, one found stale, a new submission.
+    uint64_t LookupVersion() const { return lookup_version_.load(std::memory_order_acquire); }
+    void NoteLookupChange() { lookup_version_.fetch_add(1, std::memory_order_release); }
+    // The entry of the CPU texture the last GetTexture* call returned; nullptr: none, or a
+    // GPU-owned surface. The thread that calls GetTexture* (the encoder).
+    const void* LastSampled() const { return last_sampled_; }
+    // That entry is used again without a lookup (LookupVersion unchanged since: it still exists).
+    void TouchSampled(const void* entry) const;
 
     struct Stats {
         uint64_t uploads = 0, upload_bytes = 0, hits = 0, misses = 0, invalidations = 0,
@@ -1178,6 +1206,8 @@ private:
     mutable uint64_t gpu_index_version_ = ~0ull;
     std::atomic<uint64_t> sampled_count_{0}, sampled_bytes_{0}, gpu_count_{0}, gpu_bytes_{0};
     std::atomic<uint64_t> cpu_submit_epoch_{1}, cpu_uploads_skipped_{0};
+    std::atomic<uint64_t> lookup_version_{1};
+    const void* last_sampled_ = nullptr; // an Entry
     std::atomic<uint64_t> evicted_count_{0}, evicted_bytes_{0}, evicted_gpu_count_{0}, evicted_gpu_bytes_{0};
     // GPU-owned entries sorted by address, with their superseded flags (SupersededLocked)
     void SupersededLocked(std::vector<Entry*>* v, std::vector<char>* sup) const;

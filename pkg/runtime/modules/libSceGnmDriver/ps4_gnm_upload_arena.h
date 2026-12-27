@@ -5,6 +5,7 @@
 #import <Metal/Metal.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <vector>
@@ -23,6 +24,11 @@ struct UploadArena {
     uint64_t taken = 0;
     std::mutex free_mu;
     std::vector<id<MTLBuffer>> free_list;
+    // Free chunks kept for reuse. A game whose frames in flight upload more than this makes new
+    // buffers all the time, and every first write or read of one costs the page faults of fresh memory.
+    static constexpr size_t kKeep = 16;
+    std::atomic<size_t> keep{kKeep};
+    uint64_t made = 0, made_bytes = 0, used_bytes = 0; // buffers made, memory handed out (the encoder's)
     // residency (Metal 4, set by Init): a chunk made (on_new), dropped by the encoder while no
     // uncommitted work uses it (on_drop), or dropped by CommitDoneFn after the seq that used it
     // completed (on_retired)
@@ -33,6 +39,7 @@ struct UploadArena {
     bool Alloc(id<MTLDevice> dev, size_t size, size_t align, __strong id<MTLBuffer>* out, size_t* off,
                void** ptr) {
         if (size == 0) size = 4;
+        used_bytes += size;
         if (!cur.empty()) {
             Chunk& c = cur.back();
             size_t o = (c.used + align - 1) & ~(align - 1);
@@ -54,6 +61,7 @@ struct UploadArena {
         }
         if (!b) {
             b = [dev newBufferWithLength:std::max(size, kChunk) options:MTLResourceStorageModeShared];
+            if (b) ++made, made_bytes += b.length;
             if (b && on_new) on_new(b);
         }
         if (!b) return false;
@@ -73,7 +81,7 @@ struct UploadArena {
     }
     // The end of a command buffer that had this chunk. False: not kept.
     bool Recycle(id<MTLBuffer> b) { // free_mu held
-        if (b.length != kChunk || free_list.size() >= 16) return false;
+        if (b.length != kChunk || free_list.size() >= keep.load(std::memory_order_relaxed)) return false;
         free_list.push_back(b);
         return true;
     }

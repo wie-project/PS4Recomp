@@ -2083,6 +2083,9 @@ __attribute__((weak)) void ps4_gnm_capture_save_for_quit(double timeout_s) { (vo
 // Whether the guest is writing a save, and how long ago it wrote the newest one (libSceSaveData).
 __attribute__((weak)) bool ps4_savedata_writing(void) { return false; }
 __attribute__((weak)) double ps4_savedata_write_age(void) { return -1.0; }
+// Stops the guest's GPU work for good, so that the saves get the CPU; and takes the window away.
+__attribute__((weak)) void ps4_gnm_hold_for_quit(void) {}
+__attribute__((weak)) void ps4_metal_screen_hide_for_quit(void) {}
 
 // ---- Guest spin-wait throttle -------------------------------------------------------------
 // x86 PAUSE carries no architectural effect: the guest thread is telling the CPU that it is
@@ -2128,15 +2131,27 @@ void recomp_spin_pause_sleep(void) {
   nanosleep(&ts, NULL);
 }
 
-static void host_save_for_quit(void) {
-  ps4_gnm_pso_archive_save_for_quit(2.0);
-  ps4_gnm_capture_save_for_quit(2.0);
+// PS4_QUIT_SAVE_S: the most seconds a quit waits for the shader caches (default 20). A new area just
+// entered leaves dozens of libraries to write.
+static double quit_save_seconds(void) {
+  const char *e = getenv("PS4_QUIT_SAVE_S");
+  const double s = e ? atof(e) : 0.0;
+  return s > 0.0 && s <= 300.0 ? s : 20.0;
+}
+
+static void host_save_for_quit(bool ends) {
+  ps4_gnm_capture_save_for_quit(2.0); // needs the command processor: before it is held
+  if (ends) {
+    ps4_metal_screen_hide_for_quit();
+    ps4_gnm_hold_for_quit();
+  }
+  ps4_gnm_pso_archive_save_for_quit(quit_save_seconds());
   fflush(NULL);
   ps4_log_drain_sync(1.0);
 }
 
 void ps4_host_quit(int code) {
-  host_save_for_quit();
+  host_save_for_quit(true);
   _exit(code);
 }
 
@@ -2190,7 +2205,7 @@ int ps4_host_restart(void) {
     if (fcntl(fd, F_GETFD) >= 0) err = posix_spawn_file_actions_addinherit_np(&files, fd);
   }
   if (!err) {
-    host_save_for_quit();
+    host_save_for_quit(false); // the game goes on if the start fails
     err = posix_spawn(NULL, path, &files, &attr, *_NSGetArgv(), *_NSGetEnviron()); // only returns on failure
   }
   posix_spawn_file_actions_destroy(&files);

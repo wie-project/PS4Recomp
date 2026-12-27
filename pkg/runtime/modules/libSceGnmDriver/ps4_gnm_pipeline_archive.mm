@@ -556,12 +556,17 @@ void StartPeriodicSave(double period_s) {
 } // namespace ps4gnm_pso_archive
 
 extern "C" void ps4_gnm_pso_archive_save_for_quit(double timeout_s) {
-    // The pipeline archive first (the harder cache to rebuild), then the library store's queued
-    // entries in the time that is left (a missing entry is written again in a later session).
+    // Both write on their own queues; what is not written in time is built again by the next start
+    // (PrepareBeforePlay in ps4_gnm_draw.mm), so the quit does not wait for more than timeout_s.
     const double t0 = CFAbsoluteTimeGetCurrent();
-    if (ps4gnm_pso_archive::Enabled() && !ps4gnm_pso_archive::SaveNow(timeout_s))
-        fprintf(stderr, "[gnm-pso-archive] quit: save failed or did not finish in %.1f s\n", timeout_s);
+    const size_t queued = ps4gnm_lib_store::Queued();
+    ps4gnm_lib_store::Hurry();
+    if (ps4gnm_pso_archive::Enabled() && !ps4gnm_pso_archive::SaveNow(timeout_s * 0.5))
+        fprintf(stderr, "[gnm-pso-archive] quit: save failed or did not finish in %.1f s\n", timeout_s * 0.5);
     const double left = timeout_s - (CFAbsoluteTimeGetCurrent() - t0);
     if (!ps4gnm_lib_store::Flush(left > 0.05 ? left : 0.05))
-        fprintf(stderr, "[gnm-lib-store] quit: queued entries not written in time\n");
+        fprintf(stderr, "[gnm-lib-store] quit: %zu of %zu queued entries not written in time (the next start compiles them)\n",
+                ps4gnm_lib_store::Queued(), queued);
+    else if (queued)
+        fprintf(stderr, "[gnm-lib-store] quit: %zu queued entries written, %.1f s\n", queued, CFAbsoluteTimeGetCurrent() - t0);
 }

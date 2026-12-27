@@ -69,12 +69,18 @@ bool EndsWith(const char* s, const char* suffix) {
     return a >= b && strcmp(s + a - b, suffix) == 0;
 }
 
+constexpr unsigned kWriters = 4;
+
 struct StoreState {
     id<MTLDevice> dev = nil;
     std::atomic<bool> enabled{false};
     std::string dir;
     uint64_t budget = 0;
-    dispatch_queue_t q = nil;       // writes and use marks, in order
+    dispatch_queue_t q = nil;       // use marks, in order
+    // Writes: each takes 60 ms on an idle CPU and ten times that beside a busy game, and a new area
+    // brings more than one a second.
+    dispatch_queue_t writers[kWriters] = {};
+    std::atomic<unsigned> next_writer{0};
     std::mutex mu;                  // present, pending, touched, bytes
     std::set<std::pair<uint64_t, uint64_t>> present, pending, touched;
     // entries that already counted toward the circuit breaker (each counts once per session)
@@ -246,7 +252,11 @@ bool Claim(std::vector<Item>& items) {
     return !items.empty();
 }
 
-// Runs on G.q: archives the pipeline (add), serializes it and writes one entry per item.
+dispatch_queue_t Writer() {
+    return G.writers[G.next_writer.fetch_add(1, std::memory_order_relaxed) % kWriters];
+}
+
+// Runs on a writer queue: archives the pipeline (add), serializes it and writes one entry per item.
 void WriteEntries(const std::vector<Item>& items, BOOL (^add)(id<MTLBinaryArchive>, NSError**)) {
     const double t0 = CFAbsoluteTimeGetCurrent();
     NSError* e = nil;
@@ -494,6 +504,9 @@ bool Open(id<MTLDevice> dev, const std::string& title_dir, MTLCompileOptions* op
     G.dev = dev;
     G.q = dispatch_queue_create("ps4.gnm.lib_store",
                                 dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+    for (unsigned i = 0; i < kWriters; ++i)
+        G.writers[i] = dispatch_queue_create("ps4.gnm.lib_store.write",
+                                             dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
     G.opened = G.present.size();
     G.failures = 0;
     G.counted.clear();
@@ -638,7 +651,7 @@ void StoreRender(const Key* vs, const Key* ps, MTLRenderPipelineDescriptor* d) {
     // The copy keeps the descriptor's binary archives: they are only searched (Metal can take
     // the pipeline's GPU code from them instead of compiling it again), never copied whole.
     MTLRenderPipelineDescriptor* c = [d copy];
-    dispatch_async(G.q, ^{
+    dispatch_async(Writer(), ^{
         WriteEntries(items, ^BOOL(id<MTLBinaryArchive> a, NSError** e) {
             return [a addRenderPipelineFunctionsWithDescriptor:c error:e];
         });
@@ -650,22 +663,41 @@ void StoreCompute(const Key& cs, MTLComputePipelineDescriptor* d) {
     std::vector<Item> items{{cs, kKernel}};
     if (!Claim(items)) return;
     MTLComputePipelineDescriptor* c = [d copy];
-    dispatch_async(G.q, ^{
+    dispatch_async(Writer(), ^{
         WriteEntries(items, ^BOOL(id<MTLBinaryArchive> a, NSError** e) {
             return [a addComputePipelineFunctionsWithDescriptor:c error:e];
         });
     });
 }
 
+// Every write queued so far raised to user-initiated QoS (the writers run at utility QoS, below the
+// game); the group is empty when they are done.
+static dispatch_group_t Hurried() {
+    dispatch_group_t g = dispatch_group_create();
+    const auto mark = [g](dispatch_queue_t q) { // by value: the block runs after this function returned
+        dispatch_group_enter(g);
+        dispatch_async(q, dispatch_block_create_with_qos_class(DISPATCH_BLOCK_ENFORCE_QOS_CLASS,
+                                                               QOS_CLASS_USER_INITIATED, 0, ^{
+                                                                   dispatch_group_leave(g);
+                                                               }));
+    };
+    for (dispatch_queue_t w : G.writers) mark(w);
+    mark(G.q); // use marks
+    return g;
+}
+
+void Hurry() {
+    if (G.q) Hurried();
+}
+
+size_t Queued() {
+    std::lock_guard<std::mutex> lk(G.mu);
+    return G.pending.size();
+}
+
 bool Flush(double timeout_s) {
     if (!G.q) return true;
-    dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    dispatch_block_t b = dispatch_block_create_with_qos_class(DISPATCH_BLOCK_ENFORCE_QOS_CLASS, QOS_CLASS_USER_INITIATED,
-                                                              0, ^{
-                                                                  dispatch_semaphore_signal(done);
-                                                              });
-    dispatch_async(G.q, b);
-    return dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout_s * NSEC_PER_SEC))) == 0;
+    return dispatch_group_wait(Hurried(), dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout_s * NSEC_PER_SEC))) == 0;
 }
 
 void PrintStats() {
