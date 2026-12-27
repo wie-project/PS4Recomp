@@ -1906,6 +1906,10 @@ static MTLTextureSwizzle ToMTLSwz(CompSwizzle c) {
     }
 }
 
+static inline bool SameMTLSwizzle(MTLTextureSwizzleChannels a, MTLTextureSwizzleChannels b) {
+    return a.red == b.red && a.green == b.green && a.blue == b.blue && a.alpha == b.alpha;
+}
+
 MTLTextureSwizzleChannels ToMTLSwizzle(CompMapping m) {
     return MTLTextureSwizzleChannelsMake(ToMTLSwz(m.r), ToMTLSwz(m.g), ToMTLSwz(m.b), ToMTLSwz(m.a));
 }
@@ -4278,6 +4282,22 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
                                                    swizzle:swz];
             e->alias_generation = e->generation;
             e->alias_key = 0;
+        } else if (!SameMTLSwizzle(e->alias.swizzle, swz)) {
+            // The copy is current, but this T# has another dst_sel (same size and format): a view
+            // of the same copy with its own swizzle. Reusing the last view read R and B swapped.
+            id<MTLTexture> copy = e->alias.parentTexture;
+            id<MTLTexture> v = copy ? [copy newTextureViewWithPixelFormat:(MTLPixelFormat)img.pixel.mtl_format
+                                                              textureType:MTLTextureType2D
+                                                                   levels:NSMakeRange(0, 1)
+                                                                   slices:NSMakeRange(0, 1)
+                                                                  swizzle:swz]
+                                    : nil;
+            if (!v) return nil;
+            static std::atomic<uint32_t> logged{0};
+            if (logged.fetch_add(1, std::memory_order_relaxed) < 4)
+                fprintf(stderr, "[gnm-tex] 0x%llx: %ux%u T# of a %ux%u target with another dst_sel: own swizzle view\n",
+                        (unsigned long long)img.address, width, height, e->width, e->height);
+            e->alias = v;
         }
         return TouchLocked(e), e->alias;
     }
