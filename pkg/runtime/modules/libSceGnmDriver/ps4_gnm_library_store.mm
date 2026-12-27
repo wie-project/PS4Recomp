@@ -81,6 +81,7 @@ struct StoreState {
     std::set<std::pair<uint64_t, uint64_t>> counted;
     uint64_t bytes = 0;             // size of the entries on disk
     bool full = false;              // over the budget: no more writes this session
+    std::atomic<bool> preparing{false}; // SetPreparing
     // statistics (session)
     std::atomic<uint64_t> loads{0}, load_us{0}, load_fail{0}, writes{0}, write_us{0}, write_fail{0};
     std::atomic<uint32_t> failures{0}; // circuit breaker (refused loads + reported pipelines)
@@ -181,13 +182,23 @@ void RemoveOtherConfigs(const std::string& root, const std::string& keep) {
     }
 }
 
-void MarkUsed(const Key& k) {
+// was_unused: the entry's header says kUnused; it is cleared (in place: the mapped payload does not
+// change).
+void MarkUsed(const Key& k, bool was_unused) {
     {
         std::lock_guard<std::mutex> lk(G.mu);
-        if (!G.touched.insert(Id(k)).second) return;
+        if (!G.touched.insert(Id(k)).second && !was_unused) return;
     }
     const std::string path = PathOf(k);
     dispatch_async(G.q, ^{
+        if (was_unused) {
+            const int fd = open(path.c_str(), O_WRONLY | O_CLOEXEC);
+            const uint32_t flags = 0;
+            if (fd >= 0) {
+                (void)!pwrite(fd, &flags, sizeof(flags), offsetof(Header, flags));
+                close(fd);
+            }
+        }
         utimes(path.c_str(), nullptr);
     });
 }
@@ -260,7 +271,7 @@ void WriteEntries(const std::vector<Item>& items, BOOL (^add)(id<MTLBinaryArchiv
     if (why.empty()) {
         std::vector<uint8_t> file;
         for (const Item& it : items) {
-            Encode(it.key, it.stage, payload.data(), payload.size(), &file);
+            Encode(it.key, it.stage, payload.data(), payload.size(), &file, G.preparing ? kUnused : 0);
             const std::string final_path = PathOf(it.key);
             const std::string tmp = final_path + ".tmp" + std::to_string((int)getpid());
             if (!WriteAll(tmp, file) || rename(tmp.c_str(), final_path.c_str()) != 0) {
@@ -346,7 +357,7 @@ uint64_t PayloadHash(const uint8_t* p, size_t n) {
     return WordHash(p, n);
 }
 
-void Encode(const Key& k, uint32_t stage, const uint8_t* payload, size_t n, std::vector<uint8_t>* out) {
+void Encode(const Key& k, uint32_t stage, const uint8_t* payload, size_t n, std::vector<uint8_t>* out, uint32_t flags) {
     Header h;
     memset(&h, 0, sizeof(h));
     memcpy(h.magic, kMagic, sizeof(kMagic));
@@ -355,6 +366,7 @@ void Encode(const Key& k, uint32_t stage, const uint8_t* payload, size_t n, std:
     h.h1 = k.h1;
     h.h2 = k.h2;
     h.msl_len = k.len;
+    h.flags = flags;
     h.payload_size = n;
     h.payload_hash = PayloadHash(payload, n);
     out->resize(sizeof(h) + n);
@@ -504,7 +516,7 @@ bool Has(const Key& k) {
     return G.present.count(Id(k)) || G.pending.count(Id(k));
 }
 
-bool Peek(const Key& k, Key* full, uint32_t* stage) {
+bool Peek(const Key& k, Key* full, uint32_t* stage, bool* unused) {
     if (!G.enabled) return false;
     const int fd = open(PathOf(k).c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
@@ -518,6 +530,7 @@ bool Peek(const Key& k, Key* full, uint32_t* stage) {
     full->h2 = h.h2;
     full->len = h.msl_len;
     *stage = h.stage;
+    if (unused) *unused = (h.flags & kUnused) != 0;
     return true;
 }
 
@@ -539,6 +552,7 @@ id<MTLFunction> Load(const Key& k, uint32_t stage, std::string* why) {
     dispatch_data_t dd = MapFile(PathOf(k), kMaxFileBytes);
     const uint8_t* bytes = nullptr;
     size_t bytes_n = 0;
+    bool was_unused = false;
     dispatch_data_t whole = dd ? dispatch_data_create_map(dd, (const void**)&bytes, &bytes_n) : nullptr;
     id<MTLFunction> fn = nil;
     if (!whole) {
@@ -546,6 +560,9 @@ id<MTLFunction> Load(const Key& k, uint32_t stage, std::string* why) {
     } else if (Status s = Decode(bytes, bytes_n, k, stage, &payload, &payload_n); s != Status::kOk) {
         fail = StatusName(s);
     } else {
+        Header h;
+        memcpy(&h, bytes, sizeof(h));
+        was_unused = (h.flags & kUnused) != 0;
         @autoreleasepool {
             NSError* e = nil;
             id<MTLLibrary> lib =
@@ -588,8 +605,12 @@ id<MTLFunction> Load(const Key& k, uint32_t stage, std::string* why) {
         return nil;
     }
     G.loads++;
-    MarkUsed(k);
+    MarkUsed(k, was_unused);
     return fn;
+}
+
+void SetPreparing(bool on) {
+    G.preparing = on;
 }
 
 bool ReportPipelineFailure(const Key* a, const Key* b) {

@@ -75,10 +75,14 @@
 #include "ps4_gnm_resources.h"
 #include "ps4_gnm_shader_cache.h"
 #include "ps4_gnm_pipeline_archive.h"
+#include "ps4_gnm_pipeline_state.h"
+#include "ps4_gnm_prepare.h"
+#include "ps4_gnm_compile_options.h"
 #include "ps4_gnm_library_store.h"
 #include "ps4_gnm_loop_budget.h"
 #include "ps4_gnm_capture.h"
 #include "ps4_gnm_kernel_compile.h"
+#include "ps4_gnm_compile_status.h"
 #include "ps4_gnm_backend.h"
 #include "ps4_gnm_backend_metal3.h"
 #include "ps4_gnm_tessellator.h"
@@ -540,6 +544,7 @@ struct Shader {
     ps4gnm_lib_store::Key lib_key; // the MSL's key in the library store (lib_key.h1 == msl_hash)
     uint32_t lib_stage = 0;        // ps4gnm_lib_store::Stage of the function, 0: not stored
     bool from_store = false;       // fn was loaded from the library store
+    std::string variant_msl;       // RectList variants (no sh) loaded from the store: their MSL
     // Translated on the worker thread from the draw's guest memory read later than the draw, so
     // its specialization may describe another draw: never the base of the permutation lookup.
     bool from_worker = false;
@@ -1205,6 +1210,8 @@ struct CompileStats {
     CompileCounter kernel_cp_wait;
     std::atomic<uint64_t> kernel_ready{0}; // first dispatches whose kernel was compiled in time
     std::atomic<uint64_t> lib_async{0}, lib_prewarmed{0}, pso_async{0}, store_fallbacks{0};
+    // pipelines built in play that the archive did not hold (their GPU code was compiled)
+    std::atomic<uint64_t> live_render{0}, live_compute{0};
 };
 CompileStats g_compile;
 
@@ -1238,6 +1245,14 @@ void PrintCompileStats() {
                 (unsigned long long)S.kernels->Failed(KC::kDraw), (unsigned long long)S.kernels->PeakRunning());
     }
     ps4gnm_lib_store::PrintStats();
+    // What play had to compile: 0 after a complete preparation (gnm-prepare).
+    const uint64_t libs = g_compile.lib_sync.n.load() + g_compile.lib_async.load() +
+                          (S.kernels ? S.kernels->Started(ps4gnm_kernels::Compiler::kDispatch) : 0);
+    const uint64_t render = g_compile.live_render.load(), compute = g_compile.live_compute.load();
+    fprintf(stderr, "[gnm-live] session: %llu live compiles: %llu libraries, %llu render pipelines, %llu compute pipelines; "
+                    "%llu draws skipped for them\n",
+            (unsigned long long)(libs + render + compute), (unsigned long long)libs, (unsigned long long)render,
+            (unsigned long long)compute, (unsigned long long)SkippedFor(SkipReason::PendingCompile));
 }
 
 bool g_trace_reads = false;
@@ -3254,16 +3269,7 @@ bool StoreMslInDiskCache(uint64_t mh, const char* msl) {
 }
 
 MTLCompileOptions* CompileOptions() {
-    MTLCompileOptions* opt = [MTLCompileOptions new];
-    // Kept as before (not mathMode): the options are part of the system Metal cache's key, so a
-    // different spelling of the same options could make the player's cache miss once.
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    opt.fastMathEnabled = NO;
-#pragma clang diagnostic pop
-    opt.preserveInvariance = YES;
-    if (@available(macOS 15.0, *)) opt.enableLogging = YES; // the loop budget's message
-    return opt;
+    return ps4gnm::ShaderCompileOptions();
 }
 
 uint32_t StoreStage(uint32_t hw) {
@@ -3356,6 +3362,7 @@ void StartShaderWarmup() {
     if (items->empty()) return;
     fprintf(stderr, "[gnm-draw] warming up %zu cached shaders in the background (%zu from the library store, %zu from MSL)\n",
             items->size(), n_stored, items->size() - n_stored);
+    ps4gnm_compile::g_status.warm_total.store((uint32_t)items->size(), std::memory_order_relaxed);
     id<MTLDevice> dev = S.dev;
     const NSUInteger workers = std::max<NSUInteger>(1, [[NSProcessInfo processInfo] activeProcessorCount] / 2);
     auto next = std::make_shared<std::atomic<size_t>>(0);
@@ -3377,7 +3384,9 @@ void StartShaderWarmup() {
                         ps4gnm_lib_store::Key full;
                         uint32_t stage = 0;
                         id<MTLFunction> fn = nil;
-                        if (ps4gnm_lib_store::Peek(it.key, &full, &stage)) fn = ps4gnm_lib_store::Load(full, stage, nullptr);
+                        bool unused = false; // prepared before play, not used so far: loaded when the game asks for it
+                        if (ps4gnm_lib_store::Peek(it.key, &full, &stage, &unused) && !unused)
+                            fn = ps4gnm_lib_store::Load(full, stage, nullptr);
                         if (fn) {
                             std::lock_guard<std::mutex> lk(S.async_mu);
                             if (!S.prewarm_taken.count(full.h1)) S.prewarmed[full.h1] = {full.h2, nil, fn};
@@ -3397,12 +3406,60 @@ void StartShaderWarmup() {
                 if (i < n_stored && store_done->fetch_add(1) + 1 == n_stored)
                     fprintf(stderr, "[gnm-draw] shader warm-up: %zu libraries from the store ready in %.2f s\n", n_stored,
                             CFAbsoluteTimeGetCurrent() - t0);
+                ps4gnm_compile::g_status.warm_done.fetch_add(1, std::memory_order_relaxed);
                 if (done->fetch_add(1) + 1 == items->size())
                     fprintf(stderr, "[gnm-draw] shader warm-up finished: %zu shaders in %.1f s\n", items->size(),
                             CFAbsoluteTimeGetCurrent() - t0);
             }
         });
     }
+}
+
+// Compiles what earlier sessions, or a list that came with the title, say the game will ask for and
+// this machine has not compiled yet (ps4_gnm_prepare.h), before the game draws: the pack of shader
+// texts <title cache>/prepare.pack and the pipelines of <msl cache>/pipelines.rec. The calling
+// thread waits (the window's card counts); nothing to do costs reading the two files.
+// PS4_GNM_NO_PREPARE=1: not at all.
+void PrepareBeforePlay() {
+    if (const char* e = getenv("PS4_GNM_NO_PREPARE"); e && strcmp(e, "1") == 0) return;
+    if (!ps4gnm_lib_store::Enabled()) return;
+    const double t0 = CFAbsoluteTimeGetCurrent();
+    const unsigned jobs = (unsigned)std::max<NSUInteger>(1, [[NSProcessInfo processInfo] activeProcessorCount] / 2);
+    auto& st = ps4gnm_compile::g_status;
+    ps4gnm_prepare::Progress sum;
+    const auto phase = [&](auto run) {
+        const uint32_t total0 = st.warm_total.load();
+        uint32_t counted = 0;
+        const ps4gnm_prepare::Progress p = run([&](const ps4gnm_prepare::Progress& q) {
+            st.warm_total.store(total0 + (uint32_t)(q.total - q.present), std::memory_order_relaxed);
+            const uint32_t now = (uint32_t)(q.stored + q.failed);
+            st.warm_done.fetch_add(now - counted, std::memory_order_relaxed);
+            counted = now;
+        });
+        sum.stored += p.stored;
+        sum.failed += p.failed;
+    };
+    std::vector<uint8_t> pack, rec;
+    ps4gnm_prepare::ReadFile(ps4gnm_shader_cache::TitleDir() + "/prepare.pack", &pack);
+    ps4gnm_prepare::ReadFile(S.msl_cache_dir + "/pipelines.rec", &rec);
+    if (!pack.empty())
+        phase([&](auto tick) { return ps4gnm_prepare::Run(S.dev, pack, jobs, 0, tick); });
+    if (!rec.empty() && ps4gnm_pso_archive::Enabled() && !ps4gnm_pso_archive::LookupOnly())
+        phase([&](auto tick) {
+            std::vector<uint64_t> built;
+            const auto p = ps4gnm_prepare::RunPipelines(S.dev, ps4gnm_pipeline_state::Records(rec.data(), rec.size()), jobs,
+                                                        tick, &built);
+            for (uint64_t k : built)
+                if (S.known_psos.insert(k).second)
+                    if (FILE* f = fopen(S.pso_list_path.c_str(), "ab")) {
+                        fwrite(&k, sizeof(k), 1, f);
+                        fclose(f);
+                    }
+            return p;
+        });
+    if (sum.stored || sum.failed)
+        fprintf(stderr, "[gnm-draw] prepared before play: %zu shaders and pipelines (%zu failed) in %.1f s\n", sum.stored,
+                sum.failed, CFAbsoluteTimeGetCurrent() - t0);
 }
 
 static id<MTLFunction> NewSpecializedFunction(id<MTLLibrary> lib, NSString* name) {
@@ -3540,7 +3597,8 @@ bool UsesStoredFn(const Shader* s) {
 
 // Compiles a shader's MSL for its pipelines (encoder thread); false if it does not compile.
 bool CompileFallbackFn(const Shader* s) {
-    const std::string msl = FinalMsl(s->sh, s->hw);
+    ps4gnm_compile::Scope compiling;
+    const std::string msl = s->sh ? FinalMsl(s->sh, s->hw) : s->variant_msl;
     NSError* e = nil;
     const double t0 = CFAbsoluteTimeGetCurrent();
     id<MTLLibrary> lib = [S.dev newLibraryWithSource:@(msl.c_str()) options:CompileOptions() error:&e];
@@ -3731,9 +3789,11 @@ Shader* FinishShader(gcn_shader* sh, gcn_hw_stage hw, uint64_t code_addr, uint64
                          (unsigned long long)mh);
                 }
             } else {
+                ps4gnm_compile::Begin();
                 [S.dev newLibraryWithSource:[NSString stringWithUTF8String:msl]
                                     options:CompileOptions()
                           completionHandler:^(id<MTLLibrary> l, NSError* e) {
+                              ps4gnm_compile::End();
                               done(l, l ? nil : e.localizedDescription);
                           }];
             }
@@ -3755,6 +3815,7 @@ Shader* FinishShader(gcn_shader* sh, gcn_hw_stage hw, uint64_t code_addr, uint64
         }
     } else if (!lib && !stored_fn) {
         NSError* e = nil;
+        ps4gnm_compile::Scope in_frame;
         const double mtl_t0 = CFAbsoluteTimeGetCurrent();
         lib = [S.dev newLibraryWithSource:[NSString stringWithUTF8String:msl] options:CompileOptions() error:&e];
         g_hitch.mtl_ms += (CFAbsoluteTimeGetCurrent() - mtl_t0) * 1000.0;
@@ -4036,8 +4097,38 @@ Shader* GetShader(gcn_hw_stage hw, gcn_sw_stage sw, const gcn_runtime_info& rt, 
 }
 
 
+// The function of a RectList variant (lib_key and lib_stage set) from the library store, as
+// FinishShader gets a translated shader's: loaded earlier in the session (many vertex shaders share
+// one expansion), made ready by the warm-up, or loaded now. nil: it has no entry. CP thread.
+static id<MTLFunction> StoredVariantFn(const Shader* s) {
+    if (!ps4gnm_lib_store::Enabled()) return nil;
+    if (auto it = S.store_fns.find(s->msl_hash); it != S.store_fns.end()) return it->second;
+    id<MTLFunction> fn = nil;
+    {
+        std::lock_guard<std::mutex> lk(S.async_mu);
+        S.prewarm_taken.insert(s->msl_hash);
+        if (auto it = S.prewarmed.find(s->msl_hash); it != S.prewarmed.end()) {
+            if (it->second.fn && it->second.h2 == s->lib_key.h2) {
+                fn = it->second.fn;
+                g_compile.lib_prewarmed++;
+            }
+            S.prewarmed.erase(it);
+        }
+    }
+    if (!fn && ps4gnm_lib_store::Has(s->lib_key)) {
+        const double t0 = CFAbsoluteTimeGetCurrent();
+        fn = ps4gnm_lib_store::Load(s->lib_key, s->lib_stage, nullptr);
+        const double ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
+        g_hitch.mtl_ms += ms;
+        g_compile.lib_store.Add(ms);
+    }
+    if (fn) S.store_fns[s->msl_hash] = fn;
+    return fn;
+}
+
 // One of the two RectList vertex shaders of the VS at code_addr (capture, or expansion if
-// `expand`), its Metal library compiling in the background (ps4gnm_rect::CompileLibrary). The
+// `expand`), its Metal library from the library store or compiling in the background
+// (ps4gnm_rect::CompileLibrary). The
 // completion runs after RectListShaders has returned: it only reaches the heap objects r and the
 // returned Shader, never this function's or its caller's stack.
 static Shader* StartRectListShader(Shader::RectList* r, uint64_t code_addr, const char* src, bool expand) {
@@ -4047,8 +4138,18 @@ static Shader* StartRectListShader(Shader::RectList* r, uint64_t code_addr, cons
     s->code_addr = code_addr;
     s->uid = S.next_uid++;
     s->msl_hash = Fnv(msl.data(), msl.size());
-    s->pending = true;
+    s->lib_key = ps4gnm_lib_store::MakeKey(msl.data(), msl.size());
+    s->lib_stage = ps4gnm_lib_store::kVertex; // their pipelines put them into the store
     DumpMsl(s, msl.c_str());
+    s->fn = StoredVariantFn(s);
+    if (s->fn) {
+        s->from_store = true;
+        s->variant_msl = msl;
+        r->compiling.fetch_sub(1, std::memory_order_release);
+        return s;
+    }
+    s->pending = true;
+    g_compile.lib_async++;
     if (S.async_compile)
         ps4gnm_rect::CompileLibrary(S.dev, msl, &s->fn, &s->pending, r, code_addr, expand);
     else
@@ -8024,6 +8125,34 @@ void RememberPipeline(uint64_t stable) {
     }
 }
 
+// Appends the state of a pipeline that was built to <msl cache>/pipelines.rec, once per state
+// (ps4_gnm_pipeline_state.h): the list gnm-prepare builds pipelines from before play. Any thread.
+void RecordPipelineState(const void* key, size_t n) {
+    static std::mutex& mu = *new std::mutex;
+    std::lock_guard<std::mutex> lk(mu);
+    if (S.msl_cache_dir.empty()) return;
+    const std::string path = S.msl_cache_dir + "/pipelines.rec";
+    static std::unordered_set<uint64_t>& seen = *new std::unordered_set<uint64_t>; // of earlier sessions too
+    static bool read = false;
+    if (!read) {
+        read = true;
+        std::vector<uint8_t> b;
+        ps4gnm_prepare::ReadFile(path, &b);
+        for (const std::string& r : ps4gnm_pipeline_state::Records(b.data(), b.size()))
+            seen.insert(ps4gnm_pipeline_state::StableHash(r.data(), r.size()));
+    }
+    if (!seen.insert(ps4gnm_pipeline_state::StableHash(key, n)).second) return;
+    if (FILE* f = fopen(path.c_str(), "ab")) {
+        // one write: a process that is killed here leaves no half record in front of later ones
+        std::string r(4 + n, 0);
+        const uint32_t k = (uint32_t)n;
+        memcpy(&r[0], &k, 4);
+        memcpy(&r[4], key, n);
+        fwrite(r.data(), 1, r.size(), f);
+        fclose(f);
+    }
+}
+
 // True if the last GetGfxPipeline call returned nil because the pipeline builds in the
 // background (a nil for a pipeline whose build failed is a lost draw). Encoder thread.
 bool g_gfx_pipe_building = false;
@@ -8127,18 +8256,22 @@ id<MTLRenderPipelineState> GetGfxPipeline(const Shader* vs, const Shader* ps, co
         d.vertexDescriptor = vd;
     }
     ps4gnm_pso_archive::Attach(d);
+    if (!ps4gnm_pso_archive::Contains(stable) && !S.psos_pending.count(key)) g_compile.live_render++;
     if (S.async_compile && !known && depth_fmt) { // without depth: GetDrawShader
         // Build a new pipeline in the background; the draw is skipped until it is ready.
         if (S.psos_pending.insert(key).second) {
-            const std::string k = key;
+            const std::string k = key, sk = stable_key;
             const ps4gnm_lib_store::Key vk = vs->lib_key, pk = ps ? ps->lib_key : ps4gnm_lib_store::Key{};
             const bool vstore = vs->lib_stage != 0, pstore = ps && ps->lib_stage != 0;
             const Shader* rvs = UsesStoredFn(vs) ? vs : nullptr;
             const Shader* rps = UsesStoredFn(ps) ? ps : nullptr;
+            ps4gnm_compile::Begin();
             [S.dev newRenderPipelineStateWithDescriptor:d
                                       completionHandler:^(id<MTLRenderPipelineState> ps_, NSError* err) {
+                                          ps4gnm_compile::End();
                                           if (ps_) {
                                               RememberPipeline(stable);
+                                              RecordPipelineState(sk.data(), sk.size());
                                               ps4gnm_pso_archive::Add(stable, d);
                                               StoreLibraries(vstore ? &vk : nullptr, pstore ? &pk : nullptr, d);
                                           }
@@ -8154,6 +8287,7 @@ id<MTLRenderPipelineState> GetGfxPipeline(const Shader* vs, const Shader* ps, co
         return nil;
     }
     NSError* e = nil;
+    ps4gnm_compile::Scope in_frame;
     const double pso_t0 = CFAbsoluteTimeGetCurrent();
     id<MTLRenderPipelineState> p = [S.dev newRenderPipelineStateWithDescriptor:d error:&e];
     if (!p) {
@@ -8169,6 +8303,7 @@ id<MTLRenderPipelineState> GetGfxPipeline(const Shader* vs, const Shader* ps, co
     g_hitch.psos++;
     g_compile.pso_sync.Add((CFAbsoluteTimeGetCurrent() - pso_t0) * 1000.0);
     if (p && !known) RememberPipeline(stable);
+    if (p) RecordPipelineState(stable_key.data(), stable_key.size());
     // known pipelines missing from the archive are added once (the next session loads them fast)
     if (p && !ps4gnm_pso_archive::Contains(stable)) ps4gnm_pso_archive::Add(stable, d);
     if (p) StoreLibraries(vs->lib_stage ? &vs->lib_key : nullptr, ps && ps->lib_stage ? &ps->lib_key : nullptr, d);
@@ -8208,6 +8343,7 @@ id<MTLFunction> CompileStageFn(const char* raw_msl, bool invariant_pos, const ch
     } else {
         StoreMslInDiskCache(mh, msl_str.c_str());
         NSError* e = nil;
+        ps4gnm_compile::Scope in_frame;
         const double t0 = CFAbsoluteTimeGetCurrent();
         lib = [S.dev newLibraryWithSource:[NSString stringWithUTF8String:msl_str.c_str()]
                                   options:CompileOptions()
@@ -8360,6 +8496,7 @@ const TessPipelineState* GetTessPipelines(Shader* ls, Shader* hs, Shader* vs, Sh
     }
 
     NSError* err = nil;
+    ps4gnm_compile::Scope in_frame;
     MTLComputePipelineDescriptor* ls_desc = [[MTLComputePipelineDescriptor alloc] init];
     ls_desc.computeFunction = ls_fn;
     id<MTLComputePipelineState> ls_pso =
@@ -8658,6 +8795,7 @@ const GsPipelineState* GetGsPipelines(Shader* es, Shader* gs, Shader* ps,
     id<MTLFunction> es_fn = stages[0]->fn;
 
     NSError* err = nil;
+    ps4gnm_compile::Scope in_frame;
     MTLComputePipelineDescriptor* es_desc = [[MTLComputePipelineDescriptor alloc] init];
     es_desc.computeFunction = es_fn;
     id<MTLComputePipelineState> es_pso =
@@ -10349,6 +10487,14 @@ bool Init(GuestContext* ctx) {
             ps4_metal_screen_set_texture_hooks(ScreenTextureCreated, ScreenTextureReleased, nullptr);
             // the performance overlay names the backend
             ps4_metal_screen_set_backend_label(S.be->Kind() == GnmBackendKind::Metal4 ? "Metal 4" : "Metal 3");
+            // the notice of shader compiles in the window's corner
+            ps4_metal_screen_set_compile_source([](ps4_compile_counts* out) {
+                const auto& st = ps4gnm_compile::g_status;
+                out->in_flight = st.in_flight.load(std::memory_order_relaxed);
+                out->warm_total = st.warm_total.load(std::memory_order_relaxed);
+                out->warm_done = st.warm_done.load(std::memory_order_relaxed);
+                out->draws_waiting = st.draws_waiting.load(std::memory_order_relaxed);
+            });
         }
         g_mem_tex.store(S.tex, std::memory_order_release);
         S.dummy = [S.dev newBufferWithLength:65536 options:MTLResourceStorageModeShared];
@@ -10399,6 +10545,7 @@ bool Init(GuestContext* ctx) {
             if (!mb || mb_end == mb || *mb_end || mb_v <= 0 || mb_v > (1ll << 20)) mb_v = 384;
             const uint64_t budget = (uint64_t)mb_v << 20;
             if (ps4gnm_pso_archive::Open(S.dev, S.msl_cache_dir, budget)) ps4gnm_pso_archive::StartPeriodicSave(300);
+            PrepareBeforePlay();
         }
         if (getenv("PS4_GNM_NO_BOUNDS_EMIT")) S.profile.needs_buffer_bounds_checks = false; // debug A/B
         gcn_msl_options_default(&S.msl);
@@ -15686,15 +15833,20 @@ void StartComputePsoAsync(Shader* cs, uint64_t wg) {
         const uint64_t ck[2] = {msl_hash, wg};
         const uint64_t cstable = Fnv(ck, sizeof(ck), 0x5ca1ab1e5ca1ab1eull);
         ps4gnm_pso_archive::Attach(cpd);
+        if (!ps4gnm_pso_archive::Contains(cstable)) g_compile.live_compute++;
+        ps4gnm_compile::Begin();
         [S.dev newComputePipelineStateWithDescriptor:cpd
                                              options:MTLPipelineOptionNone
                                    completionHandler:^(id<MTLComputePipelineState> pso,
                                                        MTLComputePipelineReflection*, NSError*) {
+                                       ps4gnm_compile::End();
                                        if (!pso) {
                                            cs->bg_pso_failed.store(true, std::memory_order_release);
                                            return;
                                        }
                                        if (!ps4gnm_pso_archive::Contains(cstable)) ps4gnm_pso_archive::Add(cstable, cpd);
+                                       const uint64_t rk[2] = {msl_hash, wg};
+                                       RecordPipelineState(rk, sizeof(rk));
                                        if (store && !ps4gnm_lib_store::Has(lib_key))
                                            ps4gnm_lib_store::StoreCompute(lib_key, cpd);
                                        {
@@ -15764,7 +15916,7 @@ constexpr uint64_t kFillHash = 0x50784801;
 constexpr uint32_t kFillMaxBytes = 64 * 1024, kFillChecks = 128;
 std::atomic<int> g_fill_state{0};   // 0 checking, 1 the CPU fills, -1 left to the GPU
 std::atomic<uint32_t> g_fill_checked{0}, g_fill_mod_ok{0}, g_fill_mask_ok{0};
-std::atomic<uint64_t> g_fill_cpu{0}, g_fill_gpu{0}, g_fill_refused{0}; // per stats window
+std::atomic<uint64_t> g_fill_cpu{0}, g_fill_gpu{0}, g_fill_refused{0}, g_fill_drains{0}; // per stats window
 thread_local std::function<void()> t_fill_check; // the check of the dispatch just handed to the encoder
 } // namespace
 
@@ -15777,10 +15929,12 @@ static int FillHleMode() {
 }
 
 std::string TakeFillCensus() {
-    char out[200];
-    snprintf(out, sizeof(out), "on the CPU %llu, on the GPU %llu, refused %llu (checks %u: %u match i %% m, %u match i & m)",
+    char out[240];
+    snprintf(out, sizeof(out),
+             "on the CPU %llu, on the GPU %llu, refused %llu, encoder drains %llu (checks %u: %u match i %% m, %u match i & m)",
              (unsigned long long)g_fill_cpu.exchange(0), (unsigned long long)g_fill_gpu.exchange(0),
-             (unsigned long long)g_fill_refused.exchange(0), g_fill_checked.load(), g_fill_mod_ok.load(), g_fill_mask_ok.load());
+             (unsigned long long)g_fill_refused.exchange(0), (unsigned long long)g_fill_drains.exchange(0),
+             g_fill_checked.load(), g_fill_mod_ok.load(), g_fill_mask_ok.load());
     return out;
 }
 
@@ -15809,9 +15963,18 @@ static bool TryFillOnCpu(GuestContext* ctx, const Shader* cs, const std::vector<
         gcn_buffer_desc d{};
         if (!gcn_shader_fetch_buffer_sharp(cs->sh, i, flat.data(), cs->code_addr, v)) return refuse("null buffer");
         gcn_decode_buffer(v, &d);
-        if (!d.valid || d.swizzle_enable || d.add_tid_enable || (d.stride != 0 && d.stride != 4) || (d.base_address & 3) ||
-            !d.size_bytes || !GuestRangeOk(d.base_address, d.size_bytes))
-            return refuse("a buffer that is not plain mapped dwords");
+        // (the ranges the fill touches are checked below; a V# may describe a whole heap)
+        // (the stride of the control buffer, the first one read, does not matter: only dwords 0 and 1 are read)
+        const bool stride_ok = d.stride == 0 || d.stride == 4 || (!b.is_written && b.buffer_slot == 0);
+        if (!d.valid || d.swizzle_enable || d.add_tid_enable || !stride_ok || (d.base_address & 3) || !d.size_bytes) {
+            static std::atomic<uint32_t> vlogged{0};
+            if (vlogged.fetch_add(1, std::memory_order_relaxed) < 8)
+                fprintf(stderr, "[gnm-draw] fill kernel: buffer %u (%s) base 0x%llx size 0x%x stride %u records %u valid %d "
+                                "swizzle %d tid %d (V# %08x %08x %08x %08x)\n",
+                        i, b.is_written ? "written" : "read", (unsigned long long)d.base_address, d.size_bytes, d.stride,
+                        d.num_records, (int)d.valid, (int)d.swizzle_enable, (int)d.add_tid_enable, v[0], v[1], v[2], v[3]);
+            return refuse("a buffer that is not plain dwords");
+        }
         if (b.is_written) {
             if (n_out++) return refuse("two written buffers");
             dst = d;
@@ -15825,6 +15988,7 @@ static bool TryFillOnCpu(GuestContext* ctx, const Shader* cs, const std::vector<
     if (in_slot[0] > in_slot[1]) std::swap(in[0], in[1]);
     const gcn_buffer_desc& ctl = in[0];
     const gcn_buffer_desc& src = in[1];
+    if (!GuestRangeOk(ctl.base_address, std::min<uint64_t>(ctl.size_bytes, 8))) return refuse("control not mapped");
     const auto* mem = (const uint8_t*)ctx->mem_base;
     const auto rd = [&](uint64_t a) { return __atomic_load_n((const uint32_t*)(mem + a), __ATOMIC_RELAXED); };
     const uint32_t c0 = ctl.size_bytes >= 4 ? rd(ctl.base_address) : 0;
@@ -15838,14 +16002,31 @@ static bool TryFillOnCpu(GuestContext* ctx, const Shader* cs, const std::vector<
     if (overlap(ctl.base_address, 8, dst.base_address, dst_bytes) ||
         overlap(src.base_address, src_used, dst.base_address, dst_bytes))
         return refuse("a source overlaps the destination");
-    bool pending = false;
-    encq::Run([&] {
-        PruneCompletedWrites();
-        pending = OverlapsPendingWrite(ctl.base_address, 8) || OverlapsPendingWrite(src.base_address, src_used) ||
-                  OverlapsPendingWrite(dst.base_address, dst_bytes);
-    });
-    GmCpPrune();
-    if (pending || !g_gm_cp.pending.empty()) return refuse("pending GPU writes");
+    if (!GuestRangeOk(src.base_address, src_used) || !GuestRangeOk(dst.base_address, dst_bytes))
+        return refuse("source or destination not mapped");
+    // No GPU work that is queued, encoded or in flight may write the control, the source or the
+    // destination: where the CP knows that without the encoder (IndirectRecordSettled), nothing waits.
+    bool drained = false;
+    if (!(IndirectRecordSettled(ctl.base_address, 8) && IndirectRecordSettled(src.base_address, (uint32_t)src_used) &&
+          IndirectRecordSettled(dst.base_address, (uint32_t)dst_bytes))) {
+        bool pending = false;
+        encq::Run([&] {
+            PruneCompletedWrites();
+            pending = OverlapsPendingWrite(ctl.base_address, 8) || OverlapsPendingWrite(src.base_address, src_used) ||
+                      OverlapsPendingWrite(dst.base_address, dst_bytes);
+        });
+        GmCpPrune();
+        drained = true;
+        g_fill_drains.fetch_add(1, std::memory_order_relaxed);
+        if (pending || !g_gm_cp.pending.empty()) return refuse("pending GPU writes");
+    }
+    // A draw or dispatch prepared before this one and not encoded yet may read the table again
+    // when it is encoded (ResolveFlatHazards, after a GPU write it did not see): it must not see
+    // this fill, so the encoder encodes it first. g_table_reads_open counts this dispatch too.
+    if (!drained && g_table_reads_open.load() > 1) {
+        encq::Sync();
+        g_fill_drains.fetch_add(1, std::memory_order_relaxed);
+    }
     std::vector<uint32_t> words(n), masked;
     for (uint64_t i = 0; i < n; ++i) {
         const uint64_t k = i % c1;
@@ -15924,6 +16105,9 @@ void Dispatch(GuestContext* ctx, const uint32_t* regs, uint32_t dim_x, uint32_t 
         r.reads = S.flat_reads[2];
         DecodeStageImages(cs, r.flat, &r.img);
         r.cs = cs;
+        // before its own writes are noted as queued below (a fill done on the CPU queues none)
+        t_fill_check = nullptr;
+        if (TryFillOnCpu(ctx, cs, r.flat, regs, dim_x, dim_y, dim_z, indirect_addr)) return;
         // PS4_GNM_INDIRECT_CPU_FINAL: the buffers this dispatch writes, before the encoder notes
         // them (IndirectRecordFinal's page check runs on this thread meanwhile)
         static const bool mark_pages = getenv("PS4_GNM_INDIRECT_CPU_FINAL") != nullptr;
@@ -15936,8 +16120,6 @@ void Dispatch(GuestContext* ctx, const uint32_t* regs, uint32_t dim_x, uint32_t 
                 gcn_decode_buffer(v, &d);
                 if (d.base_address && d.size_bytes) MarkGpuPages(d.base_address, d.size_bytes);
             }
-        t_fill_check = nullptr;
-        if (TryFillOnCpu(ctx, cs, r.flat, regs, dim_x, dim_y, dim_z, indirect_addr)) return;
         r.dim_x = dim_x;
         r.dim_y = dim_y;
         r.dim_z = dim_z;
@@ -16354,6 +16536,8 @@ void DispatchEncode(DispatchRec*& rp) {
             const uint64_t ck[2] = {cs->msl_hash, wg};
             const uint64_t cstable = Fnv(ck, sizeof(ck), 0x5ca1ab1e5ca1ab1eull);
             ps4gnm_pso_archive::Attach(cpd);
+            if (!ps4gnm_pso_archive::Contains(cstable)) g_compile.live_compute++;
+            ps4gnm_compile::Scope in_frame;
             const double cpso_t0 = CFAbsoluteTimeGetCurrent();
             pso = [S.dev newComputePipelineStateWithDescriptor:cpd options:MTLPipelineOptionNone reflection:nil error:&e];
             if (!pso && ReplaceStoredFns(cs, nullptr)) {
@@ -16372,6 +16556,7 @@ void DispatchEncode(DispatchRec*& rp) {
             if (!pso)
                 RLog("cpso-fail", "compute pipeline 0x%llx failed: %s", (unsigned long long)addr,
                      e.localizedDescription.UTF8String);
+            if (pso) RecordPipelineState(ck, sizeof(ck));
             S.cs_pipes[cs->uid] = pso;
             if (pso) cs->pso_ready.store(true, std::memory_order_release);
         }
@@ -16724,6 +16909,7 @@ FlipWaitCounters& FlipWaits() {
 
 template <class Describe> void PresentStats(Describe&& describe) {
     static uint64_t presents = 0;
+    ps4gnm_compile::NoteFrame(SkippedFor(SkipReason::PendingCompile));
     S.be->NoteFrameEnd(); // the allocator trim's frame (Metal 4)
     static double last_t = CFAbsoluteTimeGetCurrent();
     // PS4_GNM_FPS_EVERY=<n> (debug, a divisor of 300): a short fps line every n presents, for runs

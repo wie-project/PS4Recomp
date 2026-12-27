@@ -3,6 +3,7 @@
  * PS4Recomp - background compilation of compute kernels (see ps4_gnm_kernel_compile.h).
  */
 #include "ps4_gnm_kernel_compile.h"
+#include "ps4_gnm_compile_status.h"
 
 #import <Foundation/Foundation.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -57,6 +58,7 @@ Compiler::~Compiler() {
     for (auto& q : queued_) {
         for (Queued& item : q) {
             in_flight_.fetch_sub(1, std::memory_order_relaxed);
+            ps4gnm_compile::End();
             item.job->Finish(nil, nil, "compile queue shut down", 0);
         }
         q.clear();
@@ -93,6 +95,7 @@ std::shared_ptr<Job> Compiler::Start(uint64_t mh, const std::string& msl, bool* 
     const Priority p = pri == kDraw ? kDraw : kDispatch;
     started_[p].fetch_add(1, std::memory_order_relaxed);
     in_flight_.fetch_add(1, std::memory_order_relaxed);
+    ps4gnm_compile::Begin();
     queued_[p].push_back({slot, std::make_shared<std::string>(msl), std::move(on_done), p});
     StartQueued();
     return slot;
@@ -150,6 +153,7 @@ void Compiler::Run(Queued q) {
         }
         compile_us_[q.pri].fetch_add((uint64_t)(ms * 1000.0), std::memory_order_relaxed);
         in_flight_.fetch_sub(1, std::memory_order_relaxed);
+        ps4gnm_compile::End();
         q.job->Finish(lib, fn, err, ms);
         if (q.on_done) q.on_done(*q.job);
     }

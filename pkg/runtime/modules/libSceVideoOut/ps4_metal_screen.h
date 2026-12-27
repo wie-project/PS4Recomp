@@ -100,6 +100,15 @@ void ps4_metal_screen_set_gamma(float gamma);
 // string with static storage; the renderer sets it once its backend has started. NULL = not shown.
 void ps4_metal_screen_set_backend_label(const char *label);
 const char *ps4_metal_screen_backend_label(void);
+// Shader compiles, for the notice in the window's corner (ps4_compile_notice.h): the renderer sets
+// `read` once; it is called a few times a second on the main thread and must not block.
+typedef struct ps4_compile_counts {
+    int in_flight;          // libraries, pipelines and kernels compiling (or queued for it) now
+    unsigned warm_done;     // the start-up warm-up: shaders made ready,
+    unsigned warm_total;    // of so many (0 = no warm-up)
+    unsigned draws_waiting; // draws of the last frame left out because their shader still compiles
+} ps4_compile_counts;
+void ps4_metal_screen_set_compile_source(void (*read)(ps4_compile_counts *out));
 void *ps4_metal_screen_get_device(void);
 // The presenter's slot and held textures, for the renderer's Metal 4 residency sets: created for
 // each one made, released for each one replaced. Set once, before the first present.
