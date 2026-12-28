@@ -3,8 +3,10 @@
 package recompruntime
 
 import (
+	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -23,6 +25,14 @@ func TestMetalShaderPrepare(t *testing.T) {
 		"-framework", "Metal", "-framework", "Foundation", "-framework", "QuartzCore", "-o", bin)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build native Metal regression: %v\n%s", err, out)
+	}
+	// where binary archives do not round-trip (the hosted CI runners' virtualised GPU) the test skips:
+	// forced here, so the skip is checked on every Mac
+	probe := exec.Command(bin, t.TempDir())
+	probe.Env = append(os.Environ(), "PS4_GNM_TEST_NO_ARCHIVE=1")
+	out, err := probe.CombinedOutput()
+	if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 77 || !strings.Contains(string(out), "do not round-trip") {
+		t.Fatalf("without binary archives the test should skip (exit 77): %v\n%s", err, out)
 	}
 	runMetalTestBinary(t, bin, t.TempDir())
 	// a session's new libraries: in the store after a quit, or at the next start if it was killed
