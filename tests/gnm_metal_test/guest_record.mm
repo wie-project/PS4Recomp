@@ -21,6 +21,7 @@
 #include <string>
 #include <vector>
 
+#include "archive_probe.h"
 #include "ps4_gnm_compile_options.h"
 #include "ps4_gnm_guest_record.h"
 #include "ps4_gnm_library_store.h"
@@ -745,6 +746,8 @@ void TestResolve() {
     Check(Res(b, ls::kKernel, &al) == ka && al, "learnt from it");
     // damage
     std::vector<uint8_t> bytes = Bytes(ls::Dir() + "/aliases.bin");
+    Check(bytes.size() > 7, "the list was written");
+    if (bytes.size() <= 7) return; // nothing to cut (a store that kept nothing): the checks above failed already
     bytes.resize(bytes.size() - 7);
     WriteBytes(ls::Dir() + "/aliases.bin", bytes);
     Check(OpenStore(dir) && Res(b, ls::kKernel, &al) != ka, "a cut-off list is read up to the cut");
@@ -1095,7 +1098,7 @@ int main(int argc, char** argv) {
     if (argc < 2) return 2;
     g_dir = argv[1];
     @autoreleasepool {
-        if (!Dev()) return 77;
+        if (!Dev() || !DeviceKeepsBinaryArchives(Dev())) return 77;
         if (argc > 2) ArchiveChild(g_dir, argv[2]);
         const struct {
             const char* name;

@@ -125,6 +125,13 @@ static void stuck(void) { // a title that never lets its save go
   CHECK(w >= PS4_QUIT_SAVE_CAP_S && w < PS4_QUIT_SAVE_CAP_S + 2.0);
 }
 
+// A signal that reaches the sleeping thread ends sleep() and usleep() early (SA_RESTART does not
+// restart them), so the child would end by itself, before the second SIGTERM: sleep the whole time.
+static void sleep_full(double s) {
+  const double end = now_s() + s;
+  for (double left = s; left > 0; left = end - now_s()) usleep(left > 0.05 ? 50000 : (useconds_t)(left * 1e6) + 1);
+}
+
 static void quit_after_save(int code) {
   ps4_quit_wait_for_saves(&g_saves);
   char p[128];
@@ -134,7 +141,7 @@ static void quit_after_save(int code) {
 
 static void quit_never(int code) {
   (void)code;
-  sleep(30);
+  sleep_full(30);
 }
 
 // A child whose save is being written (for write_ms) gets `terms` SIGTERMs; its exit status and how long
@@ -149,14 +156,14 @@ static int term_child(void (*quit)(int), int write_ms, int terms, double *took) 
     atomic_store(&g_writing, 1);
     ps4_quit_on_term(quit);
     CHECK(write(ready[1], "r", 1) == 1);
-    usleep((useconds_t)write_ms * 1000);
+    sleep_full(write_ms / 1000.0);
     char p[128];
     snprintf(p, sizeof(p), "%s/complete", g_dir);
     FILE *f = fopen(p, "w");
     CHECK(f);
     fclose(f);
     atomic_store(&g_writing, 0);
-    sleep(30);
+    sleep_full(30);
     _exit(98);
   }
   char c;
