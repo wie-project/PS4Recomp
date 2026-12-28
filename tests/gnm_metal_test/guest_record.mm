@@ -746,6 +746,8 @@ void TestResolve() {
     Check(Res(b, ls::kKernel, &al) == ka && al, "learnt from it");
     // damage
     std::vector<uint8_t> bytes = Bytes(ls::Dir() + "/aliases.bin");
+    Check(bytes.size() > 7, "the list was written");
+    if (bytes.size() <= 7) return; // nothing to cut (a store that kept nothing): the checks above failed already
     bytes.resize(bytes.size() - 7);
     WriteBytes(ls::Dir() + "/aliases.bin", bytes);
     Check(OpenStore(dir) && Res(b, ls::kKernel, &al) != ka, "a cut-off list is read up to the cut");
